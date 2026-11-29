@@ -1,0 +1,16 @@
+[package]
+name = "yular-cli"
+description = "The yular command-line entry point."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "yular"
+path = "src/main.rs"

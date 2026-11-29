@@ -1,0 +1,12 @@
+[package]
+name = "yular-permissions"
+description = "Permission rules and per-platform sandboxing for tool calls."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
