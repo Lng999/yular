@@ -1,0 +1,12 @@
+[package]
+name = "yular-tools"
+description = "Built-in tools the agent can call: read, write, edit, shell, search."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
