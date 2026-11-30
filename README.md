@@ -9,13 +9,15 @@ interface and a desktop app on top of it.
 horse. A harness does the same job for a language model: it gives the model
 tools, memory and limits, and keeps it pointed at the task.
 
-> **Status: stage 1 of the [roadmap](docs/ROADMAP.md) is implemented.** The
-> `yular` command line can already run a model in a loop with four tools. It
-> has so far been tested only against local mock servers that imitate the
-> provider APIs, **not yet against the live Anthropic or OpenAI APIs** (nor
-> against a real ChatGPT sign-in), so expect rough edges when you point it at a
-> real one. There is **no sandbox
-> yet**: tool calls run with your own user's permissions.
+> **Status: stage 1 of the [roadmap](docs/ROADMAP.md) is done.** The `yular`
+> command line runs a model in a loop with four tools. On 2026-11-30 it ran
+> against a live model for the first time, on macOS, signed in with a ChatGPT
+> plan: in a real three-step task it read a file, found the bug, fixed it with
+> `edit`, ran the test with `shell` and reported. **Not yet tried live:** the
+> Anthropic API, the OpenAI API-key path, and any live run on Linux or
+> Windows. Those are covered only by tests against local mock servers. There
+> is **no sandbox yet**: tool calls run with your own user's permissions (see
+> [Security notes](#security-notes)).
 
 ## What works today
 
@@ -50,6 +52,16 @@ cargo test
 
 The binary is `target/release/yular`. You can also run it straight from the
 source tree with `cargo run -p yular-cli -- <options>`.
+
+To have `yular` on your `PATH`, install it from the cloned repository:
+
+```sh
+cargo install --path crates/yular-cli
+```
+
+This builds a release binary and puts it in Cargo's bin directory
+(`~/.cargo/bin`, or `%USERPROFILE%\.cargo\bin` on Windows), which rustup adds
+to your `PATH`. Run the same command again to update it after a `git pull`.
 
 ### Environment variables
 
@@ -155,9 +167,15 @@ profile's permissions. Keeping them in the operating system's keychain is
 planned for a later stage. Next to it, `host-id` holds a random identifier
 for this computer, which the sign-in flow requires; it is not a secret.
 
-**Not yet tested against the live service.** The sign-in has so far been
-tested only against local mock servers that imitate OpenAI's; it has not been
-tried with a real ChatGPT account.
+**Your email address in the output.** yular shows the account's email
+address shortened, for example `m…@example.com`, and paths in your home
+directory starting with `~`, so that its output can be pasted into a bug
+report. The full address is stored only in the credentials file.
+
+**Tried against the live service on macOS only.** On 2026-11-30 yular
+signed in with a real ChatGPT account on macOS and completed a real task with
+it. On Linux and Windows the sign-in has been tested only against local mock
+servers that imitate OpenAI's.
 
 Signing in with a Claude subscription is not offered; Anthropic is used with
 an API key.
@@ -188,6 +206,18 @@ At an approval prompt, `y` allows the call, `a` allows every later call of the
 same tool in this session, and `n` denies it. Anything else you type also
 denies it and is passed to the model as your reason, so you can say what to do
 instead.
+
+## Security notes
+
+- **There is no sandbox yet.** Tool calls run with your own user's
+  permissions: `shell` can run any command you could run, and `write` and
+  `edit` can change any file you can change.
+- **The stored sign-in is a plain-text file.** yular's own `read` and `shell`
+  tools could read it if a model were tricked into doing so, for example by
+  instructions hidden in a file it reads. The approval prompts are what stand
+  in the way, so do not use `--yes` on content you do not trust.
+- **Planned:** keeping the sign-in in the operating system's keychain, and
+  running tools in a sandbox.
 
 ## What it is going to be
 

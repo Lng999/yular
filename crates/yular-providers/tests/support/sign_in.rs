@@ -27,10 +27,10 @@ const TEST_KEY_DER: &[u8] = include_bytes!("../fixtures/id_token_test_key.der");
 
 /// The public modulus of the test key, base64url-encoded, as a JWK carries
 /// it.
-const TEST_KEY_MODULUS: &str = "tlTdRSQCvcLwtBJ-uqSRZH-alzH_BvtDMLrMyN7Bsc9EGJusu3LSxHKUWT_4qUtLh5KKmYsVwqtjA_MotpGXNJAvJHigS46v021dPYzDuyyp5iT9CKETItunemyAHARfnrQ2GKOgv2c1jc31rI7UUxk1lrQ9pJKSy02vp8OY8xkHyAmJo8O-QO1jMcC3peH9h_pEPSPSbSpFtJJrHw2qIp_CDcs61SYrVbPbdXKorJ_D-o6bM_yAQr8y9eTdeMXD97eulpxJBrJ9bZEx-xbr0TfPE8ljfq6NjbAKk_bm_OS5UQN6BO6FOl4zIXO_AJElVVZ9VtfFVIGLVDw2JeHLXw";
+pub const TEST_KEY_MODULUS: &str = "tlTdRSQCvcLwtBJ-uqSRZH-alzH_BvtDMLrMyN7Bsc9EGJusu3LSxHKUWT_4qUtLh5KKmYsVwqtjA_MotpGXNJAvJHigS46v021dPYzDuyyp5iT9CKETItunemyAHARfnrQ2GKOgv2c1jc31rI7UUxk1lrQ9pJKSy02vp8OY8xkHyAmJo8O-QO1jMcC3peH9h_pEPSPSbSpFtJJrHw2qIp_CDcs61SYrVbPbdXKorJ_D-o6bM_yAQr8y9eTdeMXD97eulpxJBrJ9bZEx-xbr0TfPE8ljfq6NjbAKk_bm_OS5UQN6BO6FOl4zIXO_AJElVVZ9VtfFVIGLVDw2JeHLXw";
 
 /// The key ID the mock JWKS and the fake tokens use.
-const KEY_ID: &str = "test-key-1";
+pub const KEY_ID: &str = "test-key-1";
 
 /// The client ID the mock server "issues" on first registration.
 pub const ISSUED_CLIENT_ID: &str = "oaiapp_test_client";
@@ -64,26 +64,16 @@ impl MockSignIn {
     /// revocation endpoint that accepts everything.
     pub async fn start() -> Self {
         let server = MockServer::start().await;
-        let issuer = server.uri();
         Mock::given(method("GET"))
             .and(path("/.well-known/openid-configuration"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "issuer": issuer,
-                "authorization_endpoint": format!("{issuer}/api/accounts/authorize"),
-                "token_endpoint": format!("{issuer}/api/accounts/oauth/token"),
-                "jwks_uri": format!("{issuer}/.well-known/jwks.json"),
-                "revocation_endpoint": format!("{issuer}/oauth/revoke"),
-            })))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(discovery_document(&server.uri())),
+            )
             .mount(&server)
             .await;
         Mock::given(method("GET"))
             .and(path("/.well-known/jwks.json"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "keys": [{
-                    "kty": "RSA", "use": "sig", "alg": "RS256", "kid": KEY_ID,
-                    "n": TEST_KEY_MODULUS, "e": "AQAB",
-                }]
-            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(key_set()))
             .mount(&server)
             .await;
         // The docs: an empty 200 is the revocation success response.
@@ -93,6 +83,33 @@ impl MockSignIn {
             .mount(&server)
             .await;
         Self { server }
+    }
+
+    /// Answers discovery requests with `response` (instead of the default
+    /// document).
+    pub async fn on_discovery(&self, response: ResponseTemplate) {
+        Mock::given(method("GET"))
+            .and(path("/.well-known/openid-configuration"))
+            .respond_with(response)
+            .with_priority(1)
+            .mount(&self.server)
+            .await;
+    }
+
+    /// Answers key set requests with `response` (instead of the default
+    /// key set).
+    pub async fn on_key_set(&self, response: ResponseTemplate) {
+        Mock::given(method("GET"))
+            .and(path("/.well-known/jwks.json"))
+            .respond_with(response)
+            .with_priority(1)
+            .mount(&self.server)
+            .await;
+    }
+
+    /// How many requests the server has received.
+    pub async fn request_count(&self) -> usize {
+        self.server.received_requests().await.unwrap().len()
     }
 
     /// The issuer, which stands in for `https://auth.openai.com`.
@@ -168,6 +185,29 @@ impl MockSignIn {
     }
 }
 
+/// The discovery document the mock serves by default, shaped like
+/// OpenAI's.
+pub fn discovery_document(issuer: &str) -> Value {
+    json!({
+        "issuer": issuer,
+        "authorization_endpoint": format!("{issuer}/api/accounts/authorize"),
+        "token_endpoint": format!("{issuer}/api/accounts/oauth/token"),
+        "jwks_uri": format!("{issuer}/.well-known/jwks.json"),
+        "revocation_endpoint": format!("{issuer}/oauth/revoke"),
+        "id_token_signing_alg_values_supported": ["RS256"],
+    })
+}
+
+/// The key set the mock serves by default: the test key's public half.
+pub fn key_set() -> Value {
+    json!({
+        "keys": [{
+            "kty": "RSA", "use": "sig", "alg": "RS256", "kid": KEY_ID,
+            "n": TEST_KEY_MODULUS, "e": "AQAB",
+        }]
+    })
+}
+
 /// Decodes a form body or a query string.
 pub fn url_form(text: &str) -> HashMap<String, String> {
     reqwest::Url::parse(&format!("http://x/?{text}"))
@@ -193,8 +233,20 @@ pub fn sign(claims: &Value) -> String {
         kid: Some(KEY_ID.to_owned()),
         ..Header::default()
     };
-    let key = EncodingKey::from_rsa_der(TEST_KEY_DER);
-    jsonwebtoken::encode(&header, claims, &key).unwrap()
+    sign_with(&header, claims)
+}
+
+/// A token with this header and these claims, signed with the test RSA key
+/// (or, for an HMAC algorithm in the header, with the test key's public
+/// modulus as the shared secret, the way an attacker would try it).
+pub fn sign_with(header: &Header, claims: &Value) -> String {
+    let key = match header.alg {
+        Algorithm::HS256 | Algorithm::HS384 | Algorithm::HS512 => {
+            EncodingKey::from_secret(TEST_KEY_MODULUS.as_bytes())
+        }
+        _ => EncodingKey::from_rsa_der(TEST_KEY_DER),
+    };
+    jsonwebtoken::encode(header, claims, &key).unwrap()
 }
 
 /// The claims of a valid ID token from `issuer` for `audience` and `nonce`.
