@@ -225,8 +225,13 @@ pub struct Invocation<'a> {
 /// Runs the real `yular` binary against the fake API.
 pub async fn run_yular(invocation: Invocation<'_>) -> Run {
     let provider = invocation.api.provider;
+    // yular reads the stored ChatGPT sign-in at startup even when an API key
+    // is set. An empty configuration directory keeps a real sign-in on the
+    // developer's machine out of these tests.
+    let config_dir = tempfile::tempdir().expect("a temporary directory");
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_yular"));
     command
+        .env("YULAR_TEST_CONFIG_DIR", config_dir.path())
         .arg("--provider")
         .arg(provider.name())
         .args(invocation.args)
