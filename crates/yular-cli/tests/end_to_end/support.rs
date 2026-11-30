@@ -122,6 +122,8 @@ impl FakeApi {
     }
 
     /// The server's address.
+    // Only the sign-in tests use it, and they exist in debug builds only.
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
     pub fn uri(&self) -> String {
         self.server.uri()
     }
