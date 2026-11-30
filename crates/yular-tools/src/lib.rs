@@ -11,6 +11,17 @@ use async_trait::async_trait;
 use serde_json::Value;
 use yular_protocol::ToolSpec;
 
+mod args;
+mod edit;
+mod read;
+mod shell;
+mod write;
+
+pub use edit::EditTool;
+pub use read::ReadTool;
+pub use shell::ShellTool;
+pub use write::WriteTool;
+
 /// What a tool knows about the session it runs in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolContext {
@@ -73,5 +84,29 @@ pub trait Tool: Send + Sync {
 
 /// Every tool that ships with yular, in the order they are shown to the model.
 pub fn builtin_tools() -> Vec<Arc<dyn Tool>> {
-    Vec::new()
+    vec![
+        Arc::new(ReadTool),
+        Arc::new(WriteTool),
+        Arc::new(EditTool),
+        Arc::new(ShellTool),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_tools_come_in_order_and_only_read_is_read_only() {
+        let tools = builtin_tools();
+        let names: Vec<String> = tools.iter().map(|tool| tool.spec().name).collect();
+        assert_eq!(names, ["read", "write", "edit", "shell"]);
+        let read_only: Vec<bool> = tools.iter().map(|tool| tool.is_read_only()).collect();
+        assert_eq!(read_only, [true, false, false, false]);
+        for tool in &tools {
+            let spec = tool.spec();
+            assert_eq!(spec.input_schema["type"], "object", "{}", spec.name);
+            assert!(!spec.description.is_empty());
+        }
+    }
 }
