@@ -3,6 +3,7 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use tokio::sync::Mutex;
 
@@ -163,6 +164,14 @@ impl ChatGptSession {
             scopes: response.scopes().unwrap_or_else(|| tokens.scopes.clone()),
             saved_at: now_unix(),
         };
+        if !new_tokens.times_in_range() {
+            // Not saved: the old tokens stay, and the next request tries
+            // again.
+            return Err(ProviderError::Protocol(format!(
+                "could not renew the ChatGPT sign-in: {}",
+                super::login::EXPIRY_OUT_OF_RANGE
+            )));
+        }
         let grants_plan_usage = new_tokens.grants_plan_usage();
         record.tokens = Some(new_tokens);
         self.inner.store.save(&record).map_err(store_failure)?;
@@ -184,8 +193,15 @@ fn current_tokens(record: &SignInRecord) -> Result<&Tokens, ProviderError> {
 }
 
 /// Whether an access token expires soon enough to be refreshed now.
+///
+/// An expiry that cannot be represented counts as expired. (The store
+/// refuses such tokens, so this is only a safe default.)
 fn needs_refresh(tokens: &Tokens) -> bool {
-    now_unix().saturating_add(REFRESH_MARGIN_SECONDS) >= tokens.expires_at()
+    let soon = SystemTime::now().checked_add(Duration::from_secs(REFRESH_MARGIN_SECONDS));
+    match (soon, tokens.expires_at()) {
+        (Some(soon), Some(expires_at)) => soon >= expires_at,
+        _ => true,
+    }
 }
 
 /// Maps a refresh failure that does not mean "sign in again".

@@ -164,11 +164,9 @@ fn error_message_from_body(body: &str, status: StatusCode) -> String {
 /// a value is treated as absent rather than guessed at.
 fn parse_retry_after(value: &str) -> Option<Duration> {
     let seconds: f64 = value.trim().parse().ok()?;
-    if seconds.is_finite() && seconds >= 0.0 {
-        Some(Duration::from_secs_f64(seconds))
-    } else {
-        None
-    }
+    // `try_from_secs_f64` rejects negative, infinite, NaN and absurdly large
+    // values instead of panicking like `from_secs_f64` would.
+    Duration::try_from_secs_f64(seconds).ok()
 }
 
 /// Formats an error together with its chain of causes.
@@ -199,6 +197,9 @@ mod tests {
         );
         assert_eq!(parse_retry_after("Wed, 21 Oct 2026 07:28:00 GMT"), None);
         assert_eq!(parse_retry_after("-1"), None);
+        // Too large for a `Duration`: ignored, not a panic.
+        assert_eq!(parse_retry_after("1e300"), None);
+        assert_eq!(parse_retry_after("inf"), None);
     }
 
     #[test]

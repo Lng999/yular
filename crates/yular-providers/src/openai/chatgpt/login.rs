@@ -45,6 +45,10 @@ const MAX_REQUEST_BYTES: usize = 16 * 1024;
 /// process's file handles.
 const MAX_PENDING_CONNECTIONS: usize = 32;
 
+/// The error for a token response whose `expires_in` cannot be turned into
+/// a time.
+pub(crate) const EXPIRY_OUT_OF_RANGE: &str = "the token response's expires_in is out of range";
+
 /// How many times signing out tries to reach the revocation endpoint when
 /// the network or the server fails, and how long it waits in between.
 const REVOKE_ATTEMPTS: u32 = 3;
@@ -361,6 +365,9 @@ impl SignInAttempt {
             scopes: response.scopes().unwrap_or_default(),
             saved_at,
         };
+        if !tokens.times_in_range() {
+            return Err(SignInError::Protocol(EXPIRY_OUT_OF_RANGE.to_owned()));
+        }
         let grants_plan_usage = tokens.grants_plan_usage();
         let email = identity
             .email
