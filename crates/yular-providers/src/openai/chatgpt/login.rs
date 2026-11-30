@@ -498,16 +498,17 @@ async fn respond(connection: &mut TcpStream, status: &str, body: &str) -> std::i
 }
 
 /// How signing out ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SignOutOutcome {
     /// There was no stored sign-in with tokens.
     NotSignedIn,
-    /// The tokens were removed. `revoked` says whether OpenAI confirmed that
-    /// the renewable session is over; if not, the user can disconnect yular
-    /// in their ChatGPT settings.
+    /// The tokens were removed. `revocation_error` is `None` if OpenAI
+    /// confirmed that the renewable session is over; otherwise it says why
+    /// that could not be confirmed, and the user can disconnect yular in
+    /// their ChatGPT settings.
     SignedOut {
-        /// Whether OpenAI confirmed the revocation.
-        revoked: bool,
+        /// Why the revocation was not confirmed, or `None` if it was.
+        revocation_error: Option<String>,
     },
 }
 
@@ -535,14 +536,16 @@ pub async fn sign_out(
     let outcome = match record.tokens.take() {
         None => SignOutOutcome::NotSignedIn,
         Some(tokens) => {
-            let revoked = match &tokens.refresh_token {
+            let revocation = match &tokens.refresh_token {
                 Some(refresh_token) => {
                     revoke_with_retries(endpoints, &record.client_id, refresh_token).await
                 }
                 // Without a refresh token there is no renewable session.
-                None => true,
+                None => Ok(()),
             };
-            SignOutOutcome::SignedOut { revoked }
+            SignOutOutcome::SignedOut {
+                revocation_error: revocation.err(),
+            }
         }
     };
     if forget {
@@ -554,13 +557,15 @@ pub async fn sign_out(
 }
 
 /// Tries to revoke the refresh token, retrying temporary failures with a
-/// growing pause, as the docs ask. Returns whether revocation was confirmed.
+/// growing pause, as the docs ask. Returns `Ok` if the revocation was
+/// confirmed, or a description of the last failure.
 async fn revoke_with_retries(
     endpoints: &Endpoints,
     client_id: &str,
     refresh_token: &Secret,
-) -> bool {
+) -> Result<(), String> {
     let client = oauth::http_client();
+    let mut last_error = String::new();
     for attempt in 0..REVOKE_ATTEMPTS {
         if attempt > 0 {
             tokio::time::sleep(REVOKE_BACKOFF * attempt).await;
@@ -574,10 +579,10 @@ async fn revoke_with_retries(
         }
         .await;
         match result {
-            Ok(()) => return true,
-            Err(error) if error.is_temporary() => continue,
-            Err(_) => return false,
+            Ok(()) => return Ok(()),
+            Err(error) if error.is_temporary() => last_error = error.describe(),
+            Err(error) => return Err(error.describe()),
         }
     }
-    false
+    Err(last_error)
 }

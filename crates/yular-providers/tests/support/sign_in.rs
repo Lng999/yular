@@ -64,26 +64,16 @@ impl MockSignIn {
     /// revocation endpoint that accepts everything.
     pub async fn start() -> Self {
         let server = MockServer::start().await;
-        let issuer = server.uri();
         Mock::given(method("GET"))
             .and(path("/.well-known/openid-configuration"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "issuer": issuer,
-                "authorization_endpoint": format!("{issuer}/api/accounts/authorize"),
-                "token_endpoint": format!("{issuer}/api/accounts/oauth/token"),
-                "jwks_uri": format!("{issuer}/.well-known/jwks.json"),
-                "revocation_endpoint": format!("{issuer}/oauth/revoke"),
-            })))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(discovery_document(&server.uri())),
+            )
             .mount(&server)
             .await;
         Mock::given(method("GET"))
             .and(path("/.well-known/jwks.json"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "keys": [{
-                    "kty": "RSA", "use": "sig", "alg": "RS256", "kid": KEY_ID,
-                    "n": TEST_KEY_MODULUS, "e": "AQAB",
-                }]
-            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(key_set()))
             .mount(&server)
             .await;
         // The docs: an empty 200 is the revocation success response.
@@ -93,6 +83,33 @@ impl MockSignIn {
             .mount(&server)
             .await;
         Self { server }
+    }
+
+    /// Answers discovery requests with `response` (instead of the default
+    /// document).
+    pub async fn on_discovery(&self, response: ResponseTemplate) {
+        Mock::given(method("GET"))
+            .and(path("/.well-known/openid-configuration"))
+            .respond_with(response)
+            .with_priority(1)
+            .mount(&self.server)
+            .await;
+    }
+
+    /// Answers key set requests with `response` (instead of the default
+    /// key set).
+    pub async fn on_key_set(&self, response: ResponseTemplate) {
+        Mock::given(method("GET"))
+            .and(path("/.well-known/jwks.json"))
+            .respond_with(response)
+            .with_priority(1)
+            .mount(&self.server)
+            .await;
+    }
+
+    /// How many requests the server has received.
+    pub async fn request_count(&self) -> usize {
+        self.server.received_requests().await.unwrap().len()
     }
 
     /// The issuer, which stands in for `https://auth.openai.com`.
@@ -166,6 +183,29 @@ impl MockSignIn {
             .filter(|request| request.url.path() == "/v1/responses")
             .collect()
     }
+}
+
+/// The discovery document the mock serves by default, shaped like
+/// OpenAI's.
+pub fn discovery_document(issuer: &str) -> Value {
+    json!({
+        "issuer": issuer,
+        "authorization_endpoint": format!("{issuer}/api/accounts/authorize"),
+        "token_endpoint": format!("{issuer}/api/accounts/oauth/token"),
+        "jwks_uri": format!("{issuer}/.well-known/jwks.json"),
+        "revocation_endpoint": format!("{issuer}/oauth/revoke"),
+        "id_token_signing_alg_values_supported": ["RS256"],
+    })
+}
+
+/// The key set the mock serves by default: the test key's public half.
+pub fn key_set() -> Value {
+    json!({
+        "keys": [{
+            "kty": "RSA", "use": "sig", "alg": "RS256", "kid": KEY_ID,
+            "n": TEST_KEY_MODULUS, "e": "AQAB",
+        }]
+    })
 }
 
 /// Decodes a form body or a query string.

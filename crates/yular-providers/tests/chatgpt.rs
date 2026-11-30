@@ -659,6 +659,58 @@ async fn no_answer_from_the_browser_times_out() {
     assert!(matches!(outcome, Err(SignInError::TimedOut)), "{outcome:?}");
 }
 
+// ----- The discovery document --------------------------------------------------
+
+#[tokio::test]
+async fn a_key_set_address_off_the_issuer_is_never_contacted() {
+    let mock = MockSignIn::start().await;
+    // Another server that would serve perfectly good keys.
+    let elsewhere = MockSignIn::start().await;
+    let mut document = discovery_document(&mock.issuer());
+    document["jwks_uri"] = json!(format!("{}/.well-known/jwks.json", elsewhere.issuer()));
+    mock.on_discovery(ResponseTemplate::new(200).set_body_json(document))
+        .await;
+    let (_dir, store) = new_store();
+
+    let (outcome, _, page) = successful_sign_in(&mock, &store, ALL_SCOPES).await;
+
+    assert!(
+        matches!(&outcome, Err(SignInError::Protocol(reason)) if reason.contains("key set address")),
+        "{outcome:?}"
+    );
+    assert_eq!(page, (200, FAILURE_PAGE.to_owned()));
+    assert!(!store.credentials_path().exists());
+    assert_eq!(elsewhere.request_count().await, 0);
+}
+
+#[tokio::test]
+async fn a_revocation_endpoint_off_the_issuer_is_never_sent_the_token() {
+    let mock = MockSignIn::start().await;
+    let elsewhere = MockSignIn::start().await;
+    let (_dir, store) = new_store();
+    write_credentials(&store, &mock, now());
+    let mut document = discovery_document(&mock.issuer());
+    document["revocation_endpoint"] = json!(format!("{}/oauth/revoke", elsewhere.issuer()));
+    mock.on_discovery(ResponseTemplate::new(200).set_body_json(document))
+        .await;
+
+    let outcome = sign_out(&store, &endpoints(&mock), false).await.unwrap();
+
+    assert!(
+        matches!(
+            &outcome,
+            SignOutOutcome::SignedOut { revocation_error: Some(reason) }
+                if reason.contains("revocation endpoint")
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(elsewhere.request_count().await, 0);
+    assert!(mock.forms("/oauth/revoke").await.is_empty());
+    // The tokens are removed locally all the same.
+    let text = std::fs::read_to_string(store.credentials_path()).unwrap();
+    assert!(!text.contains("refresh-old"));
+}
+
 // ----- Using the sign-in -----------------------------------------------------
 
 fn write_credentials(store: &CredentialStore, mock: &MockSignIn, saved_at: u64) {
@@ -1085,7 +1137,12 @@ async fn signing_out_revokes_the_refresh_token_and_removes_the_tokens() {
 
     let outcome = sign_out(&store, &endpoints(&mock), false).await.unwrap();
 
-    assert_eq!(outcome, SignOutOutcome::SignedOut { revoked: true });
+    assert_eq!(
+        outcome,
+        SignOutOutcome::SignedOut {
+            revocation_error: None
+        }
+    );
     let forms = mock.forms("/oauth/revoke").await;
     assert_eq!(forms.len(), 1);
     assert_eq!(forms[0]["token"], "refresh-old");
@@ -1123,7 +1180,13 @@ async fn an_unconfirmed_revocation_still_removes_the_tokens() {
 
     let outcome = sign_out(&store, &endpoints(&mock), false).await.unwrap();
 
-    assert_eq!(outcome, SignOutOutcome::SignedOut { revoked: false });
+    assert!(
+        matches!(
+            &outcome,
+            SignOutOutcome::SignedOut { revocation_error: Some(reason) } if reason == "http_400"
+        ),
+        "{outcome:?}"
+    );
     let text = std::fs::read_to_string(store.credentials_path()).unwrap();
     assert!(!text.contains("refresh-old"));
 }
