@@ -11,14 +11,21 @@ use crate::setup::{ProviderKind, SetupError};
 
 // --- Command-line help -------------------------------------------------------
 
+/// The one-line description in `--help`.
 pub const ABOUT: &str = "A coding agent that works in your terminal.";
+/// Help for the prompt argument.
 pub const HELP_PROMPT: &str =
     "Run this one prompt and exit. Without it, yular reads prompts line by line until /exit";
+/// Help for `--provider`.
 pub const HELP_PROVIDER: &str =
     "The model provider to use [default: Anthropic if ANTHROPIC_API_KEY is set, otherwise OpenAI]";
+/// Help for `--model`.
 pub const HELP_MODEL: &str = "The model to use [default: the provider's default model]";
+/// Help for `--yes`.
 pub const HELP_YES: &str = "Approve every tool call without asking";
+/// Help for `--max-steps`.
 pub const HELP_MAX_STEPS: &str = "The most model calls one turn may make";
+/// Help for `--cwd`.
 pub const HELP_CWD: &str = "The directory to work in [default: the current directory]";
 
 // --- Interactive session -----------------------------------------------------
@@ -36,10 +43,12 @@ pub const EXIT_COMMAND: &str = "/exit";
 
 // --- Progress ----------------------------------------------------------------
 
+/// The progress line shown when a tool call starts.
 pub fn tool_started(summary: &str) -> String {
     format!("* {summary}")
 }
 
+/// The progress line shown when a tool call ends.
 pub fn tool_finished(content: &str, is_error: bool) -> String {
     if !is_error {
         return "  done".to_owned();
@@ -67,6 +76,7 @@ pub fn turn_usage(usage: &Usage) -> String {
 
 // --- Approval ----------------------------------------------------------------
 
+/// The question asked before a tool call that changes something.
 pub fn approval_prompt(summary: &str) -> String {
     format!("Allow {summary}? [y]es / [n]o / [a]lways: ")
 }
@@ -83,8 +93,10 @@ calls that change anything.";
 
 // --- Errors ------------------------------------------------------------------
 
+/// Shown when the one-shot prompt is empty.
 pub const EMPTY_PROMPT: &str = "error: the prompt is empty.";
 
+/// Explains why yular could not start.
 pub fn setup_error(error: &SetupError) -> String {
     match error {
         SetupError::NoApiKey => format!(
@@ -106,6 +118,7 @@ pub fn setup_error(error: &SetupError) -> String {
     }
 }
 
+/// Explains why a turn failed, and what the user can do about it.
 pub fn agent_error(error: &AgentError, provider: ProviderKind) -> String {
     let message = match error {
         AgentError::StepLimit { max_steps } => format!(

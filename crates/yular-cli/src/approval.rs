@@ -85,6 +85,8 @@ pub struct TerminalApprover {
 }
 
 impl TerminalApprover {
+    /// Creates an approver. `approve_all` is `--yes`; `can_ask` says whether
+    /// stdin is a terminal, so that a person can answer.
     pub fn new(
         approve_all: bool,
         can_ask: bool,
@@ -166,6 +168,7 @@ pub mod testing {
     pub struct ScriptedLines(Mutex<VecDeque<String>>);
 
     impl ScriptedLines {
+        /// A source that returns `lines`, then end of input.
         pub fn new(lines: &[&str]) -> Self {
             Self(Mutex::new(lines.iter().map(|s| s.to_string()).collect()))
         }
