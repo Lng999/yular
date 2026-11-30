@@ -19,8 +19,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use yular_protocol::{Message, SessionId, Usage};
 
 mod memory;
+mod sqlite;
 
 pub use memory::MemoryStore;
+pub use sqlite::SqliteStore;
 
 /// The shortest prefix [`SessionStore::resolve_id`] accepts, so that a
 /// typing slip of one or two characters cannot pick a session at random.
