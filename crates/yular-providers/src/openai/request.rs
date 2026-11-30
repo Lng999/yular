@@ -68,11 +68,24 @@ fn function_tool(tool: &ToolSpec) -> Value {
 fn input_items(messages: &[Message]) -> Vec<Value> {
     let mut items = Vec::new();
     for message in messages {
-        for block in &message.content {
-            if let Some(item) = input_item(message.role, block) {
-                items.push(item);
-            }
+        let mut message_items: Vec<Value> = message
+            .content
+            .iter()
+            .filter_map(|block| input_item(message.role, block))
+            .collect();
+        // A reasoning item must be followed by the output it led to (a
+        // message or a function call). One that ends the assistant's turn,
+        // because the response was cut off during reasoning, would make
+        // the API reject this request and every later one, so it is
+        // dropped. Leaving reasoning out is always allowed: the model just
+        // does not see its earlier thoughts.
+        while message_items
+            .last()
+            .is_some_and(|item| item["type"] == "reasoning")
+        {
+            message_items.pop();
         }
+        items.extend(message_items);
     }
     items
 }
@@ -81,6 +94,10 @@ fn input_items(messages: &[Message]) -> Vec<Value> {
 /// not see.
 fn input_item(role: Role, block: &ContentBlock) -> Option<Value> {
     match block {
+        // An empty text block carries nothing, and an empty message is not
+        // something the API is guaranteed to accept. Such blocks appear, for
+        // example, when another provider streamed an empty text block.
+        ContentBlock::Text { text } if text.is_empty() => None,
         ContentBlock::Text { text } => Some(match role {
             Role::User => json!({
                 "type": "message",
@@ -175,6 +192,96 @@ mod tests {
                 "parameters": { "type": "object", "properties": { "path": { "type": "string" } } },
                 "strict": false,
             }])
+        );
+    }
+
+    #[test]
+    fn assistant_messages_left_without_content_produce_no_items() {
+        let openai_reasoning = json!({ "type": "reasoning", "id": "rs_1", "summary": [],
+            "encrypted_content": "gAAAA" });
+        let messages = vec![
+            Message::user_text("first"),
+            // Only an empty text block, as a provider may stream one.
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: String::new(),
+                }],
+            },
+            Message::user_text("second"),
+            // Only another provider's reasoning.
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Reasoning(Reasoning {
+                    provider: "anthropic".to_owned(),
+                    text: "hmm".to_owned(),
+                    opaque: json!({ "type": "thinking", "signature": "sig" }),
+                })],
+            },
+            Message::user_text("third"),
+            // This provider's reasoning with nothing after it, as when the
+            // response was cut off while the model was still reasoning.
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Reasoning(Reasoning {
+                    provider: "openai".to_owned(),
+                    text: String::new(),
+                    opaque: openai_reasoning,
+                })],
+            },
+            Message::user_text("fourth"),
+        ];
+        let body = build_body(&request(messages));
+        let user = |text: &str| {
+            json!({ "type": "message", "role": "user",
+                    "content": [{ "type": "input_text", "text": text }] })
+        };
+        assert_eq!(
+            body["input"],
+            json!([user("first"), user("second"), user("third"), user("fourth")])
+        );
+    }
+
+    #[test]
+    fn tool_results_followed_by_text_in_one_user_message_keep_their_order() {
+        // After a failed turn the core adds the next input to the user
+        // message that already holds the tool results.
+        let messages = vec![
+            Message::user_text("read a.txt"),
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolUse(ToolUse {
+                    id: "call_1".to_owned(),
+                    name: "read".to_owned(),
+                    input: json!({ "path": "a.txt" }),
+                })],
+            },
+            Message {
+                role: Role::User,
+                content: vec![
+                    ContentBlock::ToolResult(ToolResult {
+                        tool_use_id: "call_1".to_owned(),
+                        content: "1\thello".to_owned(),
+                        is_error: false,
+                    }),
+                    ContentBlock::Text {
+                        text: "try again".to_owned(),
+                    },
+                ],
+            },
+        ];
+        let body = build_body(&request(messages));
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input.len(), 4);
+        assert_eq!(input[1]["type"], "function_call");
+        assert_eq!(
+            input[2],
+            json!({ "type": "function_call_output", "call_id": "call_1", "output": "1\thello" })
+        );
+        assert_eq!(
+            input[3],
+            json!({ "type": "message", "role": "user",
+                    "content": [{ "type": "input_text", "text": "try again" }] })
         );
     }
 
