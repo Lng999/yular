@@ -311,6 +311,16 @@ pub(crate) async fn discover(
             endpoints.issuer()
         )));
     }
+    // Nothing is sent to an address from the document unless it is on the
+    // provider's own domain: see `Endpoints::check_discovered_url`.
+    endpoints
+        .check_discovered_url(&discovery.jwks_uri)
+        .map_err(|reason| OAuthError::Protocol(format!("the key set address {reason}")))?;
+    if let Some(revocation_endpoint) = &discovery.revocation_endpoint {
+        endpoints
+            .check_discovered_url(revocation_endpoint)
+            .map_err(|reason| OAuthError::Protocol(format!("the revocation endpoint {reason}")))?;
+    }
     Ok(discovery)
 }
 

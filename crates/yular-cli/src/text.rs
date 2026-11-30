@@ -201,7 +201,7 @@ pub fn store_error(error: &StoreError) -> String {
 }
 
 /// Confirms signing out.
-pub fn signed_out(outcome: SignOutOutcome, forget: bool) -> String {
+pub fn signed_out(outcome: &SignOutOutcome, forget: bool) -> String {
     let forgotten = if forget {
         " yular's registration with this account was forgotten too."
     } else {
@@ -213,12 +213,14 @@ pub fn signed_out(outcome: SignOutOutcome, forget: bool) -> String {
                 .to_owned()
         }
         SignOutOutcome::NotSignedIn => "You were not signed in with ChatGPT.".to_owned(),
-        SignOutOutcome::SignedOut { revoked: true } => {
-            format!("Signed out: the stored tokens were revoked and removed.{forgotten}")
-        }
-        SignOutOutcome::SignedOut { revoked: false } => format!(
+        SignOutOutcome::SignedOut {
+            revocation_error: None,
+        } => format!("Signed out: the stored tokens were revoked and removed.{forgotten}"),
+        SignOutOutcome::SignedOut {
+            revocation_error: Some(reason),
+        } => format!(
             "Signed out: the stored tokens were removed, but OpenAI did not confirm that they \
-             were revoked. You can disconnect yular in your ChatGPT settings: \
+             were revoked ({reason}). You can disconnect yular in your ChatGPT settings: \
              {USAGE_SETTINGS_URL}{forgotten}"
         ),
     }

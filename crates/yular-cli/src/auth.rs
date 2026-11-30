@@ -81,7 +81,7 @@ pub async fn logout(env: &Environment, forget: bool, printer: &Printer) -> ExitC
     };
     match sign_out(&store, &sign_in_endpoints(env), forget).await {
         Ok(outcome) => {
-            printer.line(&text::signed_out(outcome, forget));
+            printer.line(&text::signed_out(&outcome, forget));
             ExitCode::SUCCESS
         }
         Err(error) => fail(printer, &format!("error: {}", text::store_error(&error))),
