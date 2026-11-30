@@ -5,6 +5,7 @@
 //! its doc comment.
 
 use std::fmt;
+use std::time::Duration;
 
 use reqwest::Url;
 use serde::Deserialize;
@@ -24,6 +25,25 @@ const UNUSABLE_REFRESH_TOKEN_CODES: [&str; 6] = [
     "refresh_token_invalidated",
     "refresh_token_reused",
 ];
+
+/// The longest one request to OpenAI's sign-in server may take. A refresh
+/// and a sign-out hold the credentials lock while they wait for an answer,
+/// and other processes treat a lock as abandoned after a while (see
+/// `store::STALE_LOCK_AGE`); without a limit, a connection that hangs would
+/// keep the lock until it is taken over, and two processes would refresh at
+/// once.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The HTTP client for the sign-in's OAuth requests, with
+/// [`REQUEST_TIMEOUT`] on each request.
+pub(crate) fn http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(REQUEST_TIMEOUT)
+        .build()
+        // `Client::new` fails in the same rare case (no TLS backend could
+        // be set up), and panics there too.
+        .expect("the HTTP client can be built")
+}
 
 /// The query parameters of one authorization request.
 ///

@@ -774,6 +774,141 @@ async fn a_temporary_refresh_failure_keeps_the_credentials() {
     );
 }
 
+/// A refresh that succeeds with `access-new` and `refresh-new`.
+fn refreshed() -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_json(json!({
+        "access_token": "access-new", "refresh_token": "refresh-new",
+        "token_type": "Bearer", "expires_in": 3600, "scope": ALL_SCOPES,
+    }))
+}
+
+#[tokio::test]
+async fn a_sign_out_in_another_process_is_not_undone_by_a_running_session() {
+    for forget in [false, true] {
+        let mock = MockSignIn::start().await;
+        let (_dir, store) = new_store();
+        write_credentials(&store, &mock, now() - 7200);
+        mock.on_refresh(refreshed()).await;
+        mount_responses(&mock, completed_hello()).await;
+        // A long-running yular loaded the sign-in, then the user signed out
+        // from another terminal.
+        let provider = provider(session(&store, &mock));
+        sign_out(&store, &endpoints(&mock), forget).await.unwrap();
+
+        let error = run(&provider).await.unwrap_err();
+
+        assert!(matches!(error, ProviderError::Auth(_)), "{error:?}");
+        assert!(mock.token_forms().await.is_empty(), "forget: {forget}");
+        assert!(mock.responses_requests().await.is_empty());
+        if forget {
+            assert!(!store.credentials_path().exists());
+        } else {
+            let record = &saved(&store)["openai_chatgpt"];
+            assert!(record["tokens"].is_null(), "{record:#}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_refresh_token_rotated_by_another_process_is_the_one_used() {
+    let mock = MockSignIn::start().await;
+    let (_dir, store) = new_store();
+    write_credentials(&store, &mock, now() - 7200);
+    let provider = provider(session(&store, &mock));
+    // Another yular process refreshed since (rotating the refresh token),
+    // and that access token has expired too by now.
+    std::fs::write(
+        store.credentials_path(),
+        credentials_file(&mock.issuer(), "access-mid", "refresh-mid", now() - 3500).to_string(),
+    )
+    .unwrap();
+    // The server refuses the replaced refresh token as reused, which would
+    // end the sign-in.
+    mock.on_refresh(ResponseTemplate::new(400).set_body_json(json!({
+        "error": "refresh_token_reused"
+    })))
+    .await;
+    Mock::given(method("POST"))
+        .and(path("/api/accounts/oauth/token"))
+        .and(wiremock::matchers::body_string_contains(
+            "refresh_token=refresh-mid",
+        ))
+        .respond_with(refreshed())
+        .with_priority(1)
+        .mount(&mock.server)
+        .await;
+    mount_responses(&mock, completed_hello()).await;
+
+    run(&provider).await.unwrap();
+
+    let forms = mock.token_forms().await;
+    assert_eq!(forms.len(), 1);
+    assert_eq!(forms[0]["refresh_token"], "refresh-mid");
+    assert_eq!(
+        saved(&store)["openai_chatgpt"]["tokens"]["refresh_token"],
+        "refresh-new"
+    );
+}
+
+#[tokio::test]
+async fn a_sign_out_waits_for_a_refresh_in_progress_and_revokes_its_result() {
+    let mock = MockSignIn::start().await;
+    let (_dir, store) = new_store();
+    write_credentials(&store, &mock, now() - 7200);
+    mock.on_refresh(refreshed().set_delay(Duration::from_millis(1500)))
+        .await;
+    mount_responses(&mock, completed_hello()).await;
+    let provider = provider(session(&store, &mock));
+
+    // The refresh starts first and holds the lock while it waits.
+    let running = tokio::spawn(async move { run(&provider).await });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    sign_out(&store, &endpoints(&mock), false).await.unwrap();
+    running.await.unwrap().unwrap();
+
+    // The refresh token revoked is the one the refresh received, and the
+    // refreshed tokens did not survive the sign-out.
+    let forms = mock.forms("/oauth/revoke").await;
+    assert_eq!(forms.len(), 1);
+    assert_eq!(forms[0]["token"], "refresh-new");
+    let record = &saved(&store)["openai_chatgpt"];
+    assert!(record["tokens"].is_null(), "{record:#}");
+}
+
+#[tokio::test]
+async fn a_refresh_that_hangs_fails_instead_of_holding_the_lock() {
+    let mock = MockSignIn::start().await;
+    let (dir, store) = new_store();
+    write_credentials(&store, &mock, now() - 7200);
+    mock.on_refresh(refreshed().set_delay(Duration::from_secs(300)))
+        .await;
+    let provider = provider(session(&store, &mock));
+
+    let outcome = tokio::time::timeout(Duration::from_secs(60), run(&provider))
+        .await
+        .expect("the refresh is given up within a minute");
+
+    assert!(
+        matches!(outcome, Err(ProviderError::Network(_))),
+        "{outcome:?}"
+    );
+    // The lock was released and the old tokens kept.
+    let leftovers: Vec<_> = std::fs::read_dir(dir.path().join("yular"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert!(
+        !leftovers
+            .iter()
+            .any(|name| name.to_string_lossy().ends_with(".lock")),
+        "{leftovers:?}"
+    );
+    assert_eq!(
+        saved(&store)["openai_chatgpt"]["tokens"]["refresh_token"],
+        "refresh-old"
+    );
+}
+
 #[tokio::test]
 async fn usage_limits_are_reported_as_rate_limits() {
     // Before the stream starts, as an HTTP error with the documented code.

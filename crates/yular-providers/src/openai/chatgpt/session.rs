@@ -62,7 +62,7 @@ impl ChatGptSession {
             inner: Arc::new(Inner {
                 store,
                 endpoints,
-                client: reqwest::Client::new(),
+                client: oauth::http_client(),
                 email: record.email.clone(),
                 record: Mutex::new(record),
             }),
@@ -93,18 +93,32 @@ impl ChatGptSession {
         }
 
         // Another yular process may be refreshing the same tokens; wait for
-        // it, then look at what it saved before deciding to refresh.
+        // it. While the lock is held, the file is the truth, not the copy
+        // this process read at startup: since then another process may have
+        // refreshed (which rotates the refresh token, so the old one would be
+        // refused as reused), signed out, or signed in to another account.
         let _lock = self.inner.store.lock().await.map_err(store_failure)?;
-        if let Some(saved) = self.inner.store.load().map_err(store_failure)? {
-            let refreshed_elsewhere = saved.client_id == record.client_id
-                && saved
-                    .tokens
-                    .as_ref()
-                    .is_some_and(|saved| *saved != tokens && !needs_refresh(saved));
-            if refreshed_elsewhere {
+        match self.inner.store.load().map_err(store_failure)? {
+            Some(saved)
+                if saved.client_id == record.client_id && saved.subject == record.subject =>
+            {
                 *record = saved;
-                return Ok(current_tokens(&record)?.access_token.clone());
             }
+            // Signed out with `--forget`, or replaced by another account's
+            // sign-in: this process must not bring its old tokens back.
+            _ => record.tokens = None,
+        }
+        // Signed out elsewhere: missing tokens fail here, before any refresh
+        // could write the old ones back to the file.
+        let tokens = current_tokens(&record)?.clone();
+        if !tokens.grants_plan_usage() {
+            return Err(ProviderError::Auth(
+                "the ChatGPT sign-in no longer allows yular to use your ChatGPT plan".to_owned(),
+            ));
+        }
+        if !needs_refresh(&tokens) {
+            // Another process refreshed or signed in again meanwhile.
+            return Ok(tokens.access_token.clone());
         }
 
         let Some(refresh_token) = tokens.refresh_token.clone() else {
