@@ -143,8 +143,22 @@ pub fn choose_provider(
     Ok(ProviderChoice {
         kind,
         api_key: api_key.to_owned(),
-        base_url: env.get(kind.base_url_var()).map(str::to_owned),
+        base_url: env.get(kind.base_url_var()).map(normalize_base_url),
     })
+}
+
+/// Brings a base URL from the environment into the form the provider clients
+/// expect: no trailing slash and no `/v1` at the end (they add `/v1/...`
+/// themselves).
+///
+/// OpenAI's own tools document `OPENAI_BASE_URL` with the `/v1` included
+/// (`https://api.openai.com/v1`), while Anthropic's leave it out. Accepting
+/// both spellings means a value copied from either provider's documentation
+/// works, instead of producing requests to `/v1/v1/...`.
+fn normalize_base_url(url: &str) -> String {
+    let url = url.trim_end_matches('/');
+    let url = url.strip_suffix("/v1").unwrap_or(url);
+    url.trim_end_matches('/').to_owned()
 }
 
 /// Creates the client for the chosen provider.
@@ -249,6 +263,29 @@ mod tests {
         ]);
         let choice = choose_provider(None, &env).unwrap();
         assert_eq!(choice.base_url.as_deref(), Some("http://localhost:8080"));
+    }
+
+    #[test]
+    fn a_base_url_may_end_in_v1_or_a_slash() {
+        for url in [
+            "http://localhost:8080",
+            "http://localhost:8080/",
+            "http://localhost:8080/v1",
+            "http://localhost:8080/v1/",
+        ] {
+            let env = Environment::from_pairs(&[("OPENAI_API_KEY", "k"), ("OPENAI_BASE_URL", url)]);
+            let choice = choose_provider(None, &env).unwrap();
+            assert_eq!(
+                choice.base_url.as_deref(),
+                Some("http://localhost:8080"),
+                "{url}"
+            );
+        }
+        // Only a final `/v1` is removed; a proxy path before it is kept.
+        assert_eq!(
+            normalize_base_url("https://proxy.example/openai/v1"),
+            "https://proxy.example/openai"
+        );
     }
 
     #[test]
