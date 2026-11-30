@@ -17,8 +17,8 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use tokio_util::sync::CancellationToken;
 use yular_protocol::{
-    AgentEvent, ApprovalDecision, ApprovalRequest, ContentBlock, Message, Role, StopReason,
-    ToolResult, ToolSpec, ToolStatus, ToolUse, Usage,
+    AgentEvent, ApprovalDecision, ApprovalRequest, ContentBlock, HistoryError, Message, Role,
+    StopReason, ToolResult, ToolSpec, ToolStatus, ToolUse, Usage, validate_history,
 };
 use yular_providers::{Completion, Provider, ProviderError, Request, StreamEvent};
 use yular_tools::{Tool, ToolContext};
@@ -95,6 +95,12 @@ pub enum AgentError {
         /// The limit that was reached (see [`AgentConfig::max_steps`]).
         max_steps: usize,
     },
+    /// The conversation would have broken the rules of [`validate_history`],
+    /// so no request was sent. This is a bug in the core, except for one
+    /// case: input with no visible text, which is refused before it is added
+    /// to the history.
+    #[error("the conversation history is invalid: {0}")]
+    InvalidHistory(#[from] HistoryError),
 }
 
 /// One conversation with a model, plus the tools it may use.
@@ -126,9 +132,9 @@ impl Agent {
 
     /// The conversation so far.
     ///
-    /// It is always valid to send to a provider: roles alternate, and every
-    /// tool use is answered in the message right after it. This holds after a
-    /// failed turn too.
+    /// It is always valid in the sense of [`validate_history`], except that it
+    /// is empty before the first turn and may end with an assistant message.
+    /// This holds after a failed turn too.
     pub fn history(&self) -> &[Message] {
         &self.history
     }
@@ -137,13 +143,16 @@ impl Agent {
     ///
     /// Progress is reported to `sink` as it happens. Tool calls that are not
     /// read-only are submitted to `approver` before they run.
+    ///
+    /// Input that is empty or only whitespace is refused with
+    /// [`AgentError::InvalidHistory`] and leaves the history unchanged.
     pub async fn run_turn(
         &mut self,
         input: String,
         sink: &dyn EventSink,
         approver: &dyn Approver,
     ) -> Result<TurnOutcome, AgentError> {
-        self.add_user_input(input);
+        self.add_user_input(input)?;
         // One token for the whole turn, handed to every tool call. Nothing
         // cancels it yet; interrupting a turn will, and the tools already
         // know how to stop when it does.
@@ -166,10 +175,17 @@ impl Agent {
             usage.add(&completion.usage);
 
             let Completion {
-                message,
+                mut message,
                 stop_reason,
                 ..
             } = completion;
+            // Providers may produce text blocks with nothing visible in them
+            // (an empty block before a tool call, a lone newline). They carry
+            // nothing, and a valid history has none, so they go.
+            message.content.retain(|block| match block {
+                ContentBlock::Text { text, .. } => !text.trim().is_empty(),
+                _ => true,
+            });
             let tool_uses: Vec<ToolUse> = message.tool_uses().cloned().collect();
 
             if !tool_uses.is_empty() && stop_reason == StopReason::ToolUse {
@@ -228,7 +244,17 @@ impl Agent {
     }
 
     /// Adds the user's input to the history, keeping roles alternating.
-    fn add_user_input(&mut self, input: String) {
+    fn add_user_input(&mut self, input: String) -> Result<(), HistoryError> {
+        if input.trim().is_empty() {
+            // A valid history has no blank text. Refusing the input here,
+            // before it is stored, keeps one bad line from making every
+            // later turn fail too.
+            let index = match self.history.last() {
+                Some(last) if last.role == Role::User => self.history.len() - 1,
+                _ => self.history.len(),
+            };
+            return Err(HistoryError::BlankText { index });
+        }
         let text = ContentBlock::text(input);
         match self.history.last_mut() {
             // After a failed turn the history already ends with a user message
@@ -240,11 +266,15 @@ impl Agent {
                 content: vec![text],
             }),
         }
+        Ok(())
     }
 
     /// Makes one model call, forwarding streamed text to `sink`, and returns
     /// the finished response.
-    async fn call_model(&self, sink: &dyn EventSink) -> Result<Completion, ProviderError> {
+    async fn call_model(&self, sink: &dyn EventSink) -> Result<Completion, AgentError> {
+        // Providers may rely on a valid history. Sending an invalid one would
+        // only earn a rejection from the provider, with a less clear message.
+        validate_history(&self.history)?;
         let request = Request {
             model: self.config.model.clone(),
             system: if self.config.system_prompt.is_empty() {
@@ -270,9 +300,9 @@ impl Agent {
                 }
             }
         }
-        Err(ProviderError::Protocol(
+        Err(AgentError::Provider(ProviderError::Protocol(
             "the response ended before it was complete".to_owned(),
-        ))
+        )))
     }
 
     /// Decides what to do with one tool use and returns the result that will

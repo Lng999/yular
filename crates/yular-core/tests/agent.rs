@@ -10,8 +10,8 @@ use yular_core::{
     Agent, AgentConfig, AgentError, Approver, EventSink, TurnOutcome, default_system_prompt,
 };
 use yular_protocol::{
-    AgentEvent, ApprovalDecision, ApprovalRequest, ContentBlock, Message, Role, StopReason,
-    ToolResult, ToolSpec, ToolStatus, ToolUse, Usage,
+    AgentEvent, ApprovalDecision, ApprovalRequest, ContentBlock, HistoryError, Message, Role,
+    StopReason, ToolResult, ToolSpec, ToolStatus, ToolUse, Usage, validate_history,
 };
 use yular_providers::{Completion, EventStream, Provider, ProviderError, Request, StreamEvent};
 use yular_tools::{Access, Tool, ToolContext, ToolOutput};
@@ -307,51 +307,7 @@ fn tool_results(message: &Message) -> Vec<ToolResult> {
 
 /// Checks the rules every history must follow to be sendable to a provider.
 fn assert_valid_history(history: &[Message]) {
-    assert!(!history.is_empty(), "history is empty");
-    assert_eq!(
-        history[0].role,
-        Role::User,
-        "history must start with the user"
-    );
-    for pair in history.windows(2) {
-        assert_ne!(
-            pair[0].role, pair[1].role,
-            "roles must alternate: {history:#?}"
-        );
-    }
-    for (index, message) in history.iter().enumerate() {
-        let use_ids: Vec<&str> = message.tool_uses().map(|u| u.id.as_str()).collect();
-        if message.role == Role::Assistant {
-            if use_ids.is_empty() {
-                continue;
-            }
-            let next = history
-                .get(index + 1)
-                .unwrap_or_else(|| panic!("tool uses at the end are unanswered: {history:#?}"));
-            let answered: Vec<String> = tool_results(next)
-                .into_iter()
-                .map(|r| r.tool_use_id)
-                .collect();
-            assert_eq!(
-                answered, use_ids,
-                "every tool use must be answered in order"
-            );
-        } else {
-            assert!(use_ids.is_empty(), "a user message cannot hold tool uses");
-            let results = tool_results(message);
-            if !results.is_empty() {
-                let previous: Vec<&str> = history[index - 1]
-                    .tool_uses()
-                    .map(|u| u.id.as_str())
-                    .collect();
-                let answered: Vec<&str> = results.iter().map(|r| r.tool_use_id.as_str()).collect();
-                assert_eq!(
-                    answered, previous,
-                    "results must answer the previous message"
-                );
-            }
-        }
-    }
+    assert_eq!(validate_history(history), Ok(()), "{history:#?}");
 }
 
 // ---------------------------------------------------------------------------
@@ -1174,6 +1130,100 @@ fn the_default_system_prompt_names_yular_the_directory_and_the_system() {
     assert!(prompt.contains(&cwd.display().to_string()));
     assert!(prompt.contains("Operating system:"));
     assert!(prompt.contains("edit"));
+}
+
+#[tokio::test]
+async fn text_without_visible_characters_is_dropped_from_the_answer() {
+    let read = FakeTool::new("read", true, ToolOutput::ok("contents"));
+    let provider = ScriptedProvider::new(vec![
+        Script::Stream(vec![Ok(completed(
+            vec![
+                text_block("\n"),
+                tool_use_block("call_1", "read", json!({ "path": "a" })),
+                text_block(""),
+            ],
+            StopReason::ToolUse,
+            usage(1, 1),
+        ))]),
+        Script::Stream(vec![Ok(completed(
+            vec![text_block("  \t ")],
+            StopReason::EndTurn,
+            usage(1, 1),
+        ))]),
+    ]);
+    let mut agent = agent(&provider, vec![read]);
+
+    agent
+        .run_turn(
+            "read a".into(),
+            &RecordingSink::default(),
+            &ScriptedApprover::default(),
+        )
+        .await
+        .unwrap();
+
+    let history = agent.history();
+    // The tool call stays; the blank text around it is gone. The final
+    // answer had nothing visible at all, so it was not stored.
+    assert_eq!(history.len(), 3);
+    assert_eq!(
+        history[1].content,
+        vec![tool_use_block("call_1", "read", json!({ "path": "a" }))]
+    );
+    assert_valid_history(history);
+}
+
+#[tokio::test]
+async fn blank_input_is_refused_and_leaves_the_history_alone() {
+    let provider = ScriptedProvider::new(vec![]);
+    let mut agent = agent(&provider, vec![]);
+
+    let error = agent
+        .run_turn(
+            " \n ".into(),
+            &RecordingSink::default(),
+            &ScriptedApprover::default(),
+        )
+        .await
+        .unwrap_err();
+
+    assert_eq!(
+        error,
+        AgentError::InvalidHistory(HistoryError::BlankText { index: 0 })
+    );
+    assert!(agent.history().is_empty());
+    assert!(provider.requests().is_empty());
+}
+
+#[tokio::test]
+async fn an_invalid_history_is_never_sent() {
+    // A provider that reuses a tool-use id produces a history no provider
+    // accepts. The core notices before the next request instead of sending
+    // it.
+    let read = FakeTool::new("read", true, ToolOutput::ok("contents"));
+    let provider = ScriptedProvider::new(vec![
+        tool_reply(&[("call_1", "read", json!({}))], usage(1, 1)),
+        tool_reply(&[("call_1", "read", json!({}))], usage(1, 1)),
+    ]);
+    let mut agent = agent(&provider, vec![read]);
+
+    let error = agent
+        .run_turn(
+            "go".into(),
+            &RecordingSink::default(),
+            &ScriptedApprover::default(),
+        )
+        .await
+        .unwrap_err();
+
+    assert_eq!(
+        error,
+        AgentError::InvalidHistory(HistoryError::DuplicateToolUseId {
+            index: 3,
+            id: "call_1".into(),
+        })
+    );
+    assert_eq!(provider.requests().len(), 2);
 }
 
 #[tokio::test]

@@ -407,6 +407,7 @@ pub fn agent_error(error: &AgentError, credentials: impl Into<CredentialKind>) -
             "stopped after {max_steps} model calls without finishing. Send another message to \
              let it continue, or allow more with --max-steps."
         ),
+        AgentError::InvalidHistory(error) => format!("internal error: {error}"),
         AgentError::Provider(error) => match credentials.into() {
             CredentialKind::ApiKey(provider) => provider_error(error, provider),
             CredentialKind::ChatGptSignIn => sign_in_provider_error(error),
