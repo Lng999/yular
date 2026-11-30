@@ -458,6 +458,31 @@ async fn a_registration_without_an_issued_client_id_is_incomplete() {
 }
 
 #[tokio::test]
+async fn a_registration_that_returns_the_dynamic_client_id_is_incomplete() {
+    let mock = MockSignIn::start().await;
+    let (_dir, store) = new_store();
+
+    let (outcome, _, _) = sign_in_with(&mock, &store, |params| async move {
+        return_to(
+            &params["redirect_uri"],
+            &[
+                ("code", "c"),
+                ("state", &params["state"]),
+                ("client_id", "dynamic_agent_client"),
+            ],
+        )
+        .await
+    })
+    .await;
+
+    assert!(
+        matches!(outcome, Err(SignInError::RegistrationIncomplete)),
+        "{outcome:?}"
+    );
+    assert!(mock.token_forms().await.is_empty());
+}
+
+#[tokio::test]
 async fn a_refused_code_is_reported_as_invalid_grant() {
     let mock = MockSignIn::start().await;
     let (_dir, store) = new_store();
@@ -568,6 +593,28 @@ async fn an_id_token_that_fails_validation_saves_nothing() {
             false,
         ),
         ("bad signature", Box::new(|_| {}), true),
+        (
+            "missing expiry",
+            Box::new(|c| {
+                c.as_object_mut().unwrap().remove("exp");
+            }),
+            false,
+        ),
+        (
+            "missing issuer",
+            Box::new(|c| {
+                c.as_object_mut().unwrap().remove("iss");
+            }),
+            false,
+        ),
+        (
+            "missing audience",
+            Box::new(|c| {
+                c.as_object_mut().unwrap().remove("aud");
+            }),
+            false,
+        ),
+        ("empty subject", Box::new(|c| c["sub"] = json!("")), false),
     ];
     for (name, tamper, break_signature) in cases {
         let (outcome, store, _dir) = sign_in_with_id_token(tamper, break_signature).await;
@@ -682,6 +729,16 @@ async fn only_the_advertised_signature_algorithm_is_accepted() {
             "{name}: {outcome:?}"
         );
         assert!(!stored, "{name}");
+        // A readable algorithm that is not allowed is named as the reason.
+        if name.starts_with("HS256") || name == "RS512" {
+            assert!(
+                outcome
+                    .unwrap_err()
+                    .to_string()
+                    .contains("yular does not accept"),
+                "{name}"
+            );
+        }
     }
 }
 
@@ -964,6 +1021,30 @@ async fn a_key_set_address_off_the_issuer_is_never_contacted() {
     assert_eq!(page, (200, FAILURE_PAGE.to_owned()));
     assert!(!store.credentials_path().exists());
     assert_eq!(elsewhere.request_count().await, 0);
+}
+
+#[tokio::test]
+async fn a_discovery_document_naming_another_issuer_is_refused() {
+    let mock = MockSignIn::start().await;
+    // The document, and an ID token that agrees with it, name another
+    // issuer. Without the pin, the token's issuer would be checked against
+    // the document's and pass.
+    let other_issuer = "https://auth.evil.example";
+    let mut document = discovery_document(&mock.issuer());
+    document["issuer"] = json!(other_issuer);
+    mock.on_discovery(ResponseTemplate::new(200).set_body_json(document))
+        .await;
+
+    let (outcome, stored) = sign_in_returning(&mock, move |nonce| {
+        sign(&id_claims(other_issuer, ISSUED_CLIENT_ID, nonce))
+    })
+    .await;
+
+    assert!(
+        matches!(&outcome, Err(SignInError::Protocol(reason)) if reason.contains("issuer")),
+        "{outcome:?}"
+    );
+    assert!(!stored);
 }
 
 #[tokio::test]
@@ -1259,6 +1340,68 @@ async fn a_refresh_with_an_absurd_or_wrongly_typed_answer_keeps_the_old_tokens()
             saved(&store)["openai_chatgpt"]["tokens"]["refresh_token"],
             "refresh-old"
         );
+    }
+}
+
+#[tokio::test]
+async fn a_running_session_does_not_refresh_another_accounts_sign_in() {
+    let mock = MockSignIn::start().await;
+    let (_dir, store) = new_store();
+    write_credentials(&store, &mock, now() - 7200);
+    let provider = provider(session(&store, &mock));
+    // Meanwhile, another terminal signed in to another account.
+    let mut other = credentials_file(
+        &mock.issuer(),
+        "access-other",
+        "refresh-other",
+        now() - 7200,
+    );
+    other["openai_chatgpt"]["subject"] = json!("another-user");
+    std::fs::write(store.credentials_path(), other.to_string()).unwrap();
+    mock.on_refresh(refreshed()).await;
+    mount_responses(&mock, completed_hello()).await;
+
+    let error = run(&provider).await.unwrap_err();
+
+    assert!(matches!(error, ProviderError::Auth(_)), "{error:?}");
+    assert!(mock.token_forms().await.is_empty());
+    assert!(mock.responses_requests().await.is_empty());
+    // The other account's sign-in is left as it was.
+    assert_eq!(saved(&store), other);
+}
+
+#[tokio::test]
+async fn a_sign_in_that_lost_the_plan_permission_is_not_used() {
+    // Lost in another process (found when the file is read again before a
+    // refresh), or lost in this process's own refresh.
+    for in_refresh in [false, true] {
+        let mock = MockSignIn::start().await;
+        let (_dir, store) = new_store();
+        write_credentials(&store, &mock, now() - 7200);
+        let provider = provider(session(&store, &mock));
+        if in_refresh {
+            mock.on_refresh(ResponseTemplate::new(200).set_body_json(json!({
+                "access_token": "access-new", "refresh_token": "refresh-new",
+                "token_type": "Bearer", "expires_in": 3600, "scope": IDENTITY_SCOPES,
+            })))
+            .await;
+        } else {
+            let mut file =
+                credentials_file(&mock.issuer(), "access-mid", "refresh-mid", now() - 7200);
+            file["openai_chatgpt"]["tokens"]["scopes"] = json!(["openid", "email"]);
+            std::fs::write(store.credentials_path(), file.to_string()).unwrap();
+            mock.on_refresh(refreshed()).await;
+        }
+        mount_responses(&mock, completed_hello()).await;
+
+        let error = run(&provider).await.unwrap_err();
+
+        assert!(
+            matches!(&error, ProviderError::Auth(m) if m.contains("ChatGPT plan")),
+            "in refresh: {in_refresh}: {error:?}"
+        );
+        assert!(mock.responses_requests().await.is_empty(), "{in_refresh}");
+        assert_eq!(mock.token_forms().await.len(), usize::from(in_refresh));
     }
 }
 
