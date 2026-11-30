@@ -15,6 +15,10 @@ serde_json.workspace = true
 tokio.workspace = true
 yular-protocol.workspace = true
 
+# Used only to kill the whole process group of a timed-out shell command.
+[target.'cfg(unix)'.dependencies]
+nix.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true
 tokio.workspace = true
