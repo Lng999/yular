@@ -50,6 +50,7 @@ pub async fn login(env: &Environment, printer: &Printer) -> ExitCode {
     let pages = BrowserPages {
         success: text::BROWSER_PAGE_SUCCESS.to_owned(),
         failure: text::BROWSER_PAGE_FAILURE.to_owned(),
+        wrong_attempt: text::BROWSER_PAGE_WRONG_ATTEMPT.to_owned(),
     };
     match attempt.finish(SIGN_IN_TIMEOUT, &pages).await {
         Ok(SignInOutcome::SignedIn { email, first_time }) => {

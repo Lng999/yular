@@ -24,11 +24,13 @@ use yular_providers::{OpenAiProvider, Provider, ProviderError, Request, StreamEv
 
 const SUCCESS_PAGE: &str = "signed in";
 const FAILURE_PAGE: &str = "sign-in failed";
+const WRONG_ATTEMPT_PAGE: &str = "not this sign-in";
 
 fn pages() -> BrowserPages {
     BrowserPages {
         success: SUCCESS_PAGE.to_owned(),
         failure: FAILURE_PAGE.to_owned(),
+        wrong_attempt: WRONG_ATTEMPT_PAGE.to_owned(),
     }
 }
 
@@ -73,18 +75,8 @@ async fn successful_sign_in(
     HashMap<String, String>,
     (u16, String),
 ) {
-    let issuer = mock.issuer();
-    let server = &mock.server;
     sign_in_with(mock, store, |params| async move {
-        let id_token = sign(&id_claims(&issuer, ISSUED_CLIENT_ID, &params["nonce"]));
-        let response = token_response(&id_token, "access-1", "refresh-1", scope);
-        Mock::given(method("POST"))
-            .and(path("/api/accounts/oauth/token"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(response))
-            // Each sign-in gets a token for its own nonce.
-            .up_to_n_times(1)
-            .mount(server)
-            .await;
+        answer_code_exchange(mock, &params["nonce"], scope).await;
         let mut back = vec![("code", "the-code"), ("state", params["state"].as_str())];
         if params["client_id"] == "dynamic_agent_client" {
             back.push(("client_id", ISSUED_CLIENT_ID));
@@ -93,6 +85,30 @@ async fn successful_sign_in(
         return_to(&params["redirect_uri"], &back).await
     })
     .await
+}
+
+/// Makes the mock answer the next code exchange with valid tokens for
+/// `nonce`.
+async fn answer_code_exchange(mock: &MockSignIn, nonce: &str, scope: &str) {
+    let id_token = sign(&id_claims(&mock.issuer(), ISSUED_CLIENT_ID, nonce));
+    let response = token_response(&id_token, "access-1", "refresh-1", scope);
+    Mock::given(method("POST"))
+        .and(path("/api/accounts/oauth/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(response))
+        // Each sign-in gets a token for its own nonce.
+        .up_to_n_times(1)
+        .mount(&mock.server)
+        .await;
+}
+
+/// The callback parameters OpenAI's redirect brings on a first sign-in.
+fn real_callback(state: &str) -> Vec<(&str, &str)> {
+    vec![
+        ("code", "the-code"),
+        ("state", state),
+        ("client_id", ISSUED_CLIENT_ID),
+        ("scope", ALL_SCOPES),
+    ]
 }
 
 fn new_store() -> (tempfile::TempDir, CredentialStore) {
@@ -282,36 +298,142 @@ async fn a_declined_sign_in_exchanges_nothing_and_saves_nothing() {
 }
 
 #[tokio::test]
-async fn a_callback_with_the_wrong_state_is_rejected_before_anything_else() {
+async fn a_callback_with_the_wrong_state_is_ignored_and_the_sign_in_continues() {
     let mock = MockSignIn::start().await;
     let (_dir, store) = new_store();
+    // The browser below borrows the mock; `async move` moves only this
+    // reference into it.
+    let mock_ref = &mock;
 
-    let (outcome, _, _) = sign_in_with(&mock, &store, |params| async move {
-        // Another browser tab, or an attacker, sends a code.
-        let other = return_to(
-            &params["redirect_uri"].replace("/auth/callback", "/favicon.ico"),
-            &[],
-        )
-        .await;
+    let (outcome, _, page) = sign_in_with(&mock, &store, |params| async move {
+        let redirect = params["redirect_uri"].as_str();
+        let other = return_to(&redirect.replace("/auth/callback", "/favicon.ico"), &[]).await;
         assert_eq!(other.0, 404);
-        return_to(
-            &params["redirect_uri"],
-            &[
-                ("code", "c"),
+        // Another browser tab, a web page or a local process sends requests
+        // to the callback address: a forged code, a forged cancellation and
+        // one without any state. None of them may end the sign-in.
+        for stray in [
+            vec![
+                ("code", "forged"),
                 ("state", "forged"),
                 ("client_id", ISSUED_CLIENT_ID),
             ],
-        )
-        .await
+            vec![("error", "access_denied"), ("state", "forged")],
+            vec![("code", "forged")],
+        ] {
+            assert_eq!(
+                return_to(redirect, &stray).await,
+                (400, WRONG_ATTEMPT_PAGE.to_owned()),
+                "{stray:?}"
+            );
+        }
+        // Then the real browser comes back.
+        answer_code_exchange(mock_ref, &params["nonce"], ALL_SCOPES).await;
+        return_to(redirect, &real_callback(&params["state"])).await
     })
     .await;
 
     assert!(
-        matches!(outcome, Err(SignInError::StateMismatch)),
+        matches!(outcome, Ok(SignInOutcome::SignedIn { .. })),
         "{outcome:?}"
     );
-    assert!(mock.token_forms().await.is_empty());
-    assert!(!store.credentials_path().exists());
+    assert_eq!(page, (200, SUCCESS_PAGE.to_owned()));
+    // Only the real code was exchanged.
+    let forms = mock.token_forms().await;
+    assert_eq!(forms.len(), 1);
+    assert_eq!(forms[0]["code"], "the-code");
+}
+
+#[tokio::test]
+async fn the_real_callback_is_handled_only_once() {
+    let mock = MockSignIn::start().await;
+    let (_dir, store) = new_store();
+    let attempt = SignInAttempt::start(store.clone(), endpoints(&mock))
+        .await
+        .unwrap();
+    let params = query(attempt.authorization_url());
+    answer_code_exchange(&mock, &params["nonce"], ALL_SCOPES).await;
+    let waiting =
+        tokio::spawn(async move { attempt.finish(Duration::from_secs(30), &pages()).await });
+
+    let callback =
+        reqwest::Url::parse_with_params(&params["redirect_uri"], &real_callback(&params["state"]))
+            .unwrap();
+    assert_eq!(reqwest::get(callback.clone()).await.unwrap().status(), 200);
+    assert!(waiting.await.unwrap().is_ok());
+
+    // The listener is gone once the sign-in is complete: the same callback
+    // again reaches nothing, and nothing is exchanged a second time.
+    assert!(reqwest::get(callback).await.is_err());
+    assert_eq!(mock.token_forms().await.len(), 1);
+}
+
+/// Opens a raw connection to the listener and sends `bytes`, ignoring
+/// errors: the listener may close the connection before reading it all.
+async fn send_raw(redirect_uri: &str, bytes: &[u8]) -> tokio::net::TcpStream {
+    use tokio::io::AsyncWriteExt;
+    let url = reqwest::Url::parse(redirect_uri).unwrap();
+    let address = (url.host_str().unwrap(), url.port().unwrap());
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    let _ = stream.write_all(bytes).await;
+    stream
+}
+
+#[tokio::test]
+async fn broken_requests_neither_crash_nor_stop_the_listener() {
+    let mock = MockSignIn::start().await;
+    let (_dir, store) = new_store();
+    // The browser below borrows the mock; `async move` moves only this
+    // reference into it.
+    let mock_ref = &mock;
+
+    let started = std::time::Instant::now();
+    let (outcome, _, page) = sign_in_with(&mock, &store, |params| async move {
+        let redirect = params["redirect_uri"].as_str();
+        let state = params["state"].as_str();
+        // A client that connects and sends nothing, kept open throughout.
+        let _silent = send_raw(redirect, b"").await;
+        // A request head far larger than the listener reads.
+        let mut huge = b"GET /auth/callback?code=x&pad=".to_vec();
+        huge.extend(std::iter::repeat_n(b'a', 200 * 1024));
+        let _huge = send_raw(redirect, &huge).await;
+        // Malformed request lines, including ones that carry the real state.
+        let malformed: Vec<Vec<u8>> = vec![
+            b"\r\n\r\n".to_vec(),
+            b"NOT-HTTP\r\n\r\n".to_vec(),
+            b"GET\r\n\r\n".to_vec(),
+            format!("POST /auth/callback?code=x&state={state} HTTP/1.1\r\n\r\n").into_bytes(),
+            format!("GET auth/callback?code=x&state={state} HTTP/1.1\r\n\r\n").into_bytes(),
+            format!("GET http://evil.example/auth/callback?state={state} HTTP/1.1\r\n\r\n")
+                .into_bytes(),
+            b"GET /\xff\xfe%zz?state=\xc3 HTTP/1.1\r\n\r\n".to_vec(),
+            b"GET /auth/callback?state=%ff%fe HTTP/1.1\r\n\r\n".to_vec(),
+        ];
+        let mut open = Vec::new();
+        for request in &malformed {
+            open.push(send_raw(redirect, request).await);
+        }
+        // The real callback still gets through, without waiting for the
+        // silent client's read to time out.
+        answer_code_exchange(mock_ref, &params["nonce"], ALL_SCOPES).await;
+        return_to(redirect, &real_callback(state)).await
+    })
+    .await;
+
+    assert!(
+        matches!(outcome, Ok(SignInOutcome::SignedIn { .. })),
+        "{outcome:?}"
+    );
+    assert_eq!(page, (200, SUCCESS_PAGE.to_owned()));
+    // Well under the listener's 5-second read timeout for one connection.
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
+    let forms = mock.token_forms().await;
+    assert_eq!(forms.len(), 1);
+    assert_eq!(forms[0]["code"], "the-code");
 }
 
 #[tokio::test]
