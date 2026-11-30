@@ -95,6 +95,11 @@ pub const BROWSER_PAGE_SUCCESS: &str =
 pub const BROWSER_PAGE_FAILURE: &str =
     "The sign-in did not complete. Return to the terminal to see why.";
 
+/// The page shown for a request to yular's sign-in address that does not
+/// belong to the sign-in in progress. The sign-in keeps waiting.
+pub const BROWSER_PAGE_WRONG_ATTEMPT: &str = "This page does not belong to the sign-in yular is \
+waiting for, so it was ignored. If you are signing in, finish in the tab yular opened.";
+
 /// Confirms a sign-in.
 pub fn signed_in(email: Option<&str>, credentials_path: &Path) -> String {
     let who = email.map_or_else(String::new, |email| format!(" as {email}"));
@@ -138,9 +143,6 @@ pub fn sign_in_error(error: &SignInError) -> String {
         SignInError::TimedOut => {
             "the sign-in timed out. Run `yular login openai` to try again.".to_owned()
         }
-        SignInError::StateMismatch => "the browser returned from a different sign-in attempt, \
-            so the result was not used. Run `yular login openai` to try again."
-            .to_owned(),
         SignInError::Denied => "the sign-in was cancelled in the browser. Nothing was saved. To \
             use yular with OpenAI, run `yular login openai` again, or set OPENAI_API_KEY."
             .to_owned(),
