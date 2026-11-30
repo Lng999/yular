@@ -6,6 +6,7 @@
 
 mod approval;
 mod args;
+mod auth;
 mod output;
 mod setup;
 mod text;
@@ -19,9 +20,12 @@ use yular_core::{Agent, AgentConfig, default_system_prompt};
 use yular_tools::builtin_tools;
 
 use crate::approval::{LineSource, StdinLines, TerminalApprover};
-use crate::args::Args;
+use crate::args::{Args, Command};
 use crate::output::Printer;
-use crate::setup::{Environment, ProviderKind, build_provider, choose_provider, resolve_cwd};
+use crate::setup::{
+    CredentialKind, Credentials, Environment, StoredSignIn, build_provider, choose_provider,
+    credential_store, resolve_cwd, sign_in_endpoints,
+};
 
 /// The most tokens the model may write in one model call. Large enough for a
 /// model to write a whole source file in one tool call, and within the
@@ -36,7 +40,22 @@ async fn main() -> ExitCode {
 }
 
 async fn run(args: Args, printer: Arc<Printer>) -> ExitCode {
-    let choice = match choose_provider(args.provider, &Environment::from_process()) {
+    let env = Environment::from_process();
+    // `login` and `logout` take a provider argument for the future; today
+    // the only value clap accepts is `openai`.
+    match &args.command {
+        Some(Command::Login { provider: _ }) => return auth::login(&env, &printer).await,
+        Some(Command::Logout {
+            provider: _,
+            forget,
+        }) => return auth::logout(&env, *forget, &printer).await,
+        Some(Command::Auth) => return auth::status(&env, &printer),
+        None => {}
+    }
+
+    let store = credential_store(&env);
+    let sign_in = StoredSignIn::load(store.as_ref(), sign_in_endpoints(&env));
+    let choice = match choose_provider(args.provider, &env, &sign_in) {
         Ok(choice) => choice,
         Err(error) => return fail(&printer, &text::setup_error(&error)),
     };
@@ -66,6 +85,11 @@ async fn run(args: Args, printer: Arc<Printer>) -> ExitCode {
     };
     let mut agent = Agent::new(provider, builtin_tools(), config);
 
+    // Say once, in one line, that requests will use the ChatGPT plan.
+    if let Credentials::ChatGptSignIn(session) = &choice.credentials {
+        printer.line(&text::using_chatgpt_plan(session.email()));
+    }
+
     // Approval questions need someone to answer them. With piped input there
     // is no one, and the "answer" would be the next line of the pipe.
     let stdin_is_terminal = std::io::stdin().is_terminal();
@@ -75,7 +99,7 @@ async fn run(args: Args, printer: Arc<Printer>) -> ExitCode {
     let session = Session {
         printer: &printer,
         approver: &approver,
-        provider: choice.kind,
+        credentials: choice.credential_kind(),
     };
 
     if let Some(prompt) = args.prompt() {
@@ -119,7 +143,7 @@ async fn run(args: Args, printer: Arc<Printer>) -> ExitCode {
 struct Session<'a> {
     printer: &'a Printer,
     approver: &'a TerminalApprover,
-    provider: ProviderKind,
+    credentials: CredentialKind,
 }
 
 impl Session<'_> {
@@ -131,7 +155,8 @@ impl Session<'_> {
         {
             Ok(_) => true,
             Err(error) => {
-                self.printer.line(&text::agent_error(&error, self.provider));
+                self.printer
+                    .line(&text::agent_error(&error, self.credentials));
                 false
             }
         }
@@ -308,7 +333,7 @@ mod tests {
             let session = Session {
                 printer: &printer,
                 approver: &approver,
-                provider: ProviderKind::Anthropic,
+                credentials: CredentialKind::ApiKey(crate::setup::ProviderKind::Anthropic),
             };
 
             assert!(session.run_turn(&mut agent, "write a.txt").await);
