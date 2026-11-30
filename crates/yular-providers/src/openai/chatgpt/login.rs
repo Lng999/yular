@@ -233,7 +233,7 @@ impl SignInAttempt {
         Ok(Self {
             store,
             endpoints,
-            client: reqwest::Client::new(),
+            client: oauth::http_client(),
             listener,
             redirect_uri,
             url,
@@ -479,6 +479,11 @@ pub async fn sign_out(
     endpoints: &Endpoints,
     forget: bool,
 ) -> Result<SignOutOutcome, StoreError> {
+    // Hold the refresh lock throughout, so that a refresh running in
+    // another yular process finishes first. Otherwise this would revoke the
+    // refresh token that refresh is replacing, and the refresh would then
+    // save fresh, unrevoked tokens after the sign-out.
+    let _lock = store.lock().await?;
     let Some(mut record) = store.load()? else {
         return Ok(SignOutOutcome::NotSignedIn);
     };
@@ -510,7 +515,7 @@ async fn revoke_with_retries(
     client_id: &str,
     refresh_token: &Secret,
 ) -> bool {
-    let client = reqwest::Client::new();
+    let client = oauth::http_client();
     for attempt in 0..REVOKE_ATTEMPTS {
         if attempt > 0 {
             tokio::time::sleep(REVOKE_BACKOFF * attempt).await;

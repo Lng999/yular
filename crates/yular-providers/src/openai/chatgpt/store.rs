@@ -43,7 +43,12 @@ const REFRESH_TOKEN_LIFETIME: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// How long to wait for another yular process that is refreshing the tokens.
 const LOCK_WAIT: Duration = Duration::from_secs(30);
 /// A lock file older than this was left behind by a process that crashed.
-const STALE_LOCK_AGE: Duration = Duration::from_secs(60);
+///
+/// It must be longer than any holder can keep the lock, or a slow holder
+/// would be taken over while it still works. The longest holder is a
+/// sign-out: up to three attempts of two requests of at most ten seconds
+/// each (see `oauth::REQUEST_TIMEOUT`), plus the pauses in between.
+const STALE_LOCK_AGE: Duration = Duration::from_secs(120);
 
 /// A string that must never be shown: a token or a PKCE verifier.
 ///
@@ -338,7 +343,7 @@ impl CredentialStore {
     /// working, so two processes refreshing at once would lock each other
     /// out. The docs ask to serialise refreshes for this reason. The lock is
     /// a file that only one process can create; it is removed when the
-    /// guard is dropped, or treated as abandoned once it is a minute old.
+    /// guard is dropped, or treated as abandoned once it is two minutes old.
     pub(crate) async fn lock(&self) -> Result<StoreLock, StoreError> {
         let path = self.dir.join(LOCK_FILE);
         self.create_dir()?;
@@ -431,7 +436,7 @@ pub(crate) struct StoreLock {
 
 impl Drop for StoreLock {
     fn drop(&mut self) {
-        // If removal fails the lock goes stale and is ignored after a minute.
+        // If removal fails the lock goes stale and is ignored after two minutes.
         let _ = std::fs::remove_file(&self.path);
     }
 }
