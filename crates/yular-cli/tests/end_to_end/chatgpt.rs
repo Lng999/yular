@@ -318,6 +318,34 @@ async fn a_sign_in_that_cannot_be_renewed_asks_to_sign_in_again() {
 }
 
 #[tokio::test]
+async fn auth_reports_absurd_or_damaged_credentials_without_a_panic_or_a_leak() {
+    let mock = MockSignIn::start().await;
+    let project = Project::new();
+    let config = tempfile::tempdir().unwrap();
+    let path = config.path().join("credentials.json");
+    for (field, value) in [
+        ("expires_in", json!(u64::MAX)),
+        ("saved_at", json!(u64::MAX)),
+        // A token where a number belongs.
+        ("expires_in", json!("access-old")),
+    ] {
+        let mut file = credentials_file(&mock.issuer(), "access-old", "refresh-old", now());
+        file["openai_chatgpt"]["tokens"][field] = value;
+        std::fs::write(&path, file.to_string()).unwrap();
+
+        let mut command = yular(&mock, config.path(), project.path());
+        command.arg("auth");
+        let run = finish(command).await;
+
+        // An error exit with a message, not a panic (exit code 101).
+        assert_eq!(run.status.code(), Some(1), "{field}: {run:?}");
+        assert!(run.stdout.contains("is damaged"), "{field}: {}", run.stdout);
+        assert!(!run.stderr.contains("panicked"), "{field}: {}", run.stderr);
+        assert_no_secrets(&run);
+    }
+}
+
+#[tokio::test]
 async fn login_status_and_logout() {
     let mock = MockSignIn::start().await;
     let project = Project::new();

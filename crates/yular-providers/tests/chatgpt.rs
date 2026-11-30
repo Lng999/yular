@@ -798,6 +798,70 @@ async fn a_broken_or_hostile_key_set_or_discovery_document_stores_nothing() {
     }
 }
 
+/// Signs in once, answering the code exchange with `body` as it is.
+async fn sign_in_with_token_response(
+    body: impl FnOnce(&str, &str) -> Value + Send + 'static,
+) -> (Result<SignInOutcome, SignInError>, bool) {
+    let mock = MockSignIn::start().await;
+    let (_dir, store) = new_store();
+    let issuer = mock.issuer();
+    let server = &mock.server;
+    let (outcome, _, _) = sign_in_with(&mock, &store, |params| async move {
+        let id_token = sign(&id_claims(&issuer, ISSUED_CLIENT_ID, &params["nonce"]));
+        Mock::given(method("POST"))
+            .and(path("/api/accounts/oauth/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body(&id_token, &issuer)))
+            .mount(server)
+            .await;
+        return_to(&params["redirect_uri"], &real_callback(&params["state"])).await
+    })
+    .await;
+    (outcome, store.credentials_path().exists())
+}
+
+#[tokio::test]
+async fn an_absurd_expires_in_is_refused_not_a_panic() {
+    let (outcome, stored) = sign_in_with_token_response(|id_token, _| {
+        let mut body = token_response(id_token, "a", "r", ALL_SCOPES);
+        body["expires_in"] = json!(u64::MAX);
+        body
+    })
+    .await;
+    assert!(
+        matches!(&outcome, Err(SignInError::Protocol(reason)) if reason.contains("expires_in")),
+        "{outcome:?}"
+    );
+    assert!(!stored);
+}
+
+#[tokio::test]
+async fn a_token_in_a_wrongly_typed_field_is_not_quoted_in_the_error() {
+    let (outcome, stored) = sign_in_with_token_response(|id_token, _| {
+        let mut body = token_response(id_token, "a", "r", ALL_SCOPES);
+        // A token where a number belongs.
+        body["expires_in"] = json!("leaked-token-1");
+        body
+    })
+    .await;
+    let error = outcome.unwrap_err();
+    assert!(matches!(error, SignInError::Protocol(_)), "{error:?}");
+    assert!(!error.to_string().contains("leaked-token-1"), "{error}");
+    assert!(!format!("{error:?}").contains("leaked-token-1"));
+    assert!(!stored);
+
+    let (outcome, _) = sign_in_with_token_response(|id_token, _| {
+        let mut body = token_response(id_token, "a", "r", ALL_SCOPES);
+        body["scope"] = json!(["leaked-token-2"]);
+        body
+    })
+    .await;
+    let error = outcome.unwrap_err();
+    assert!(
+        !format!("{error} {error:?}").contains("leaked-token-2"),
+        "{error}"
+    );
+}
+
 #[tokio::test]
 async fn signing_in_again_as_another_account_is_rejected() {
     let mock = MockSignIn::start().await;
@@ -1165,6 +1229,37 @@ async fn a_temporary_refresh_failure_keeps_the_credentials() {
         saved(&store)["openai_chatgpt"]["tokens"]["refresh_token"],
         "refresh-old"
     );
+}
+
+#[tokio::test]
+async fn a_refresh_with_an_absurd_or_wrongly_typed_answer_keeps_the_old_tokens() {
+    for (expires_in, secret) in [
+        (json!(u64::MAX), None),
+        (json!("leaked-access-token"), Some("leaked-access-token")),
+    ] {
+        let mock = MockSignIn::start().await;
+        let (_dir, store) = new_store();
+        write_credentials(&store, &mock, now() - 7200);
+        mock.on_refresh(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "access-new", "refresh_token": "refresh-new",
+            "token_type": "Bearer", "expires_in": expires_in, "scope": ALL_SCOPES,
+        })))
+        .await;
+        mount_responses(&mock, completed_hello()).await;
+        let provider = provider(session(&store, &mock));
+
+        let error = run(&provider).await.unwrap_err();
+
+        assert!(matches!(error, ProviderError::Protocol(_)), "{error:?}");
+        if let Some(secret) = secret {
+            assert!(!format!("{error} {error:?}").contains(secret), "{error}");
+        }
+        assert!(mock.responses_requests().await.is_empty());
+        assert_eq!(
+            saved(&store)["openai_chatgpt"]["tokens"]["refresh_token"],
+            "refresh-old"
+        );
+    }
 }
 
 /// A refresh that succeeds with `access-new` and `refresh-new`.
