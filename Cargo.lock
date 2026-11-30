@@ -2034,6 +2034,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "wiremock",
  "yular-core",
  "yular-protocol",
  "yular-providers",
