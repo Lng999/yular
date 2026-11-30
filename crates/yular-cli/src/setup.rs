@@ -17,6 +17,8 @@ use yular_providers::openai::chatgpt::{
 };
 use yular_providers::{AnthropicProvider, OpenAiProvider, Provider};
 
+use crate::text;
+
 /// Environment variables that only debug builds read, so the end-to-end
 /// tests can point the sign-in at a local mock server and keep it away from
 /// the real configuration directory and browser.
@@ -185,7 +187,9 @@ impl StoredSignIn {
         let Some(store) = store else {
             return StoredSignIn::Missing;
         };
-        let unreadable = |error: StoreError| StoredSignIn::Unreadable(error.to_string());
+        // `store_error` shows the file's path with `~` for the home
+        // directory, like every other line yular prints.
+        let unreadable = |error: StoreError| StoredSignIn::Unreadable(text::store_error(&error));
         match store.summary() {
             Err(error) => return unreadable(error),
             Ok(Some(summary)) if summary.state == SignInState::PlanUsageNotGranted => {

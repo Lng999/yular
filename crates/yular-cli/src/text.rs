@@ -45,6 +45,42 @@ pub const HELP_SIGN_IN_PROVIDER: &str = "The provider to sign in to (only OpenAI
 pub const HELP_FORGET: &str = "Also forget yular's registration with this account, so the next \
 sign-in registers yular again (needed to switch to another ChatGPT account)";
 
+// --- Privacy in printed lines -------------------------------------------------
+
+/// An email address as yular prints it: the first character, an ellipsis
+/// and the domain, such as `m…@example.com`.
+///
+/// People paste terminal output into bug reports, so the full address is
+/// never printed; it stays in the credentials file. Something without an
+/// `@` is not shown at all.
+pub fn masked_email(email: &str) -> String {
+    match email.rsplit_once('@') {
+        Some((local, domain)) => match local.chars().next() {
+            Some(first) => format!("{first}…@{domain}"),
+            None => format!("…@{domain}"),
+        },
+        None => "…".to_owned(),
+    }
+}
+
+/// A path as yular prints it: inside the user's home directory it starts
+/// with `~`, so the user name in the home directory's path is not shown.
+pub fn display_path(path: &Path) -> String {
+    home_relative(path, dirs::home_dir().as_deref())
+}
+
+/// [`display_path`] with the home directory given, so it can be tested.
+fn home_relative(path: &Path, home: Option<&Path>) -> String {
+    let rest = home
+        .filter(|home| !home.as_os_str().is_empty())
+        .and_then(|home| path.strip_prefix(home).ok());
+    match rest {
+        Some(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
+        Some(rest) => format!("~{}{}", std::path::MAIN_SEPARATOR, rest.display()),
+        None => path.display().to_string(),
+    }
+}
+
 // --- Interactive session -----------------------------------------------------
 
 /// Shown once at the start of an interactive session.
@@ -63,7 +99,10 @@ pub const EXIT_COMMAND: &str = "/exit";
 /// a "Manage usage" link wherever requests use the plan.
 pub fn using_chatgpt_plan(email: Option<&str>) -> String {
     match email {
-        Some(email) => format!("Using ChatGPT plan ({email}). Manage usage: {USAGE_SETTINGS_URL}"),
+        Some(email) => format!(
+            "Using ChatGPT plan ({}). Manage usage: {USAGE_SETTINGS_URL}",
+            masked_email(email)
+        ),
         None => format!("Using ChatGPT plan. Manage usage: {USAGE_SETTINGS_URL}"),
     }
 }
@@ -102,10 +141,10 @@ waiting for, so it was ignored. If you are signing in, finish in the tab yular o
 
 /// Confirms a sign-in.
 pub fn signed_in(email: Option<&str>, credentials_path: &Path) -> String {
-    let who = email.map_or_else(String::new, |email| format!(" as {email}"));
+    let who = email.map_or_else(String::new, |email| format!(" as {}", masked_email(email)));
     format!(
         "Signed in with ChatGPT{who}. The tokens are stored in {}.",
-        credentials_path.display()
+        display_path(credentials_path)
     )
 }
 
@@ -125,7 +164,7 @@ for OpenAI instead of this sign-in until you unset it.";
 /// Shown when the user signed in but did not grant the ChatGPT plan
 /// permission. OpenAI's docs ask apps to offer a clear choice here.
 pub fn plan_usage_not_granted(email: Option<&str>) -> String {
-    let who = email.map_or_else(String::new, |email| format!(" as {email}"));
+    let who = email.map_or_else(String::new, |email| format!(" as {}", masked_email(email)));
     format!(
         "error: you signed in{who}, but did not allow yular to use your ChatGPT plan, so this \
          sign-in cannot be used for model requests. To use your plan, run `yular login openai` \
@@ -187,15 +226,15 @@ pub fn sign_in_error(error: &SignInError) -> String {
 pub fn store_error(error: &StoreError) -> String {
     match error {
         StoreError::Io { path, source } => {
-            format!("could not use {}: {source}", path.display())
+            format!("could not use {}: {source}", display_path(path))
         }
         StoreError::Corrupt { path, reason } => format!(
             "{} is damaged ({reason}). Delete it and run `yular login openai` again.",
-            path.display()
+            display_path(path)
         ),
         StoreError::Locked { path } => format!(
             "{} is locked by another yular process. Try again in a moment.",
-            path.display()
+            display_path(path)
         ),
     }
 }
@@ -254,7 +293,7 @@ pub fn status_sign_in(
     let who = summary
         .email
         .as_deref()
-        .map_or_else(String::new, |email| format!(" as {email}"));
+        .map_or_else(String::new, |email| format!(" as {}", masked_email(email)));
     let state = match &summary.state {
         SignInState::SignedOut => {
             "signed out (run `yular login openai` to sign in again)".to_owned()
@@ -283,7 +322,7 @@ pub fn status_sign_in(
     };
     format!(
         "  ChatGPT sign-in: {state}\n  Credentials file: {}",
-        credentials_path.display()
+        display_path(credentials_path)
     )
 }
 
@@ -399,7 +438,7 @@ pub fn setup_error(error: &SetupError) -> String {
             format!("error: cannot determine the current directory: {reason}")
         }
         SetupError::NotADirectory(path) => {
-            format!("error: {} is not a directory.", path.display())
+            format!("error: {} is not a directory.", display_path(path))
         }
     }
 }
@@ -610,8 +649,8 @@ mod tests {
     #[test]
     fn the_sign_in_line_names_the_plan_and_the_usage_page() {
         let line = using_chatgpt_plan(Some("user@example.com"));
-        assert!(line.starts_with("Using ChatGPT plan"));
-        assert!(line.contains("user@example.com"));
+        assert!(line.starts_with("Using ChatGPT plan (u…@example.com)"));
+        assert!(!line.contains("user@"));
         assert!(line.contains("Manage usage: https://chatgpt.com/settings/usage"));
         assert!(!line.contains('\n'));
     }
@@ -633,7 +672,7 @@ mod tests {
             path,
             now,
         );
-        assert!(text.contains("signed in as user@example.com"), "{text}");
+        assert!(text.contains("signed in as u…@example.com"), "{text}");
         assert!(text.contains("valid for 42 minutes"), "{text}");
         assert!(text.contains("about 29 days"), "{text}");
         assert!(text.contains("creds.json"), "{text}");
@@ -650,6 +689,47 @@ mod tests {
         assert!(text.contains("may not use your ChatGPT plan"), "{text}");
         let text = status_sign_in(Some(&summary(SignInState::SignedOut)), path, now);
         assert!(text.contains("signed out"), "{text}");
+    }
+
+    #[test]
+    fn emails_keep_only_the_first_character_and_the_domain() {
+        assert_eq!(masked_email("mary.smith@example.com"), "m…@example.com");
+        assert_eq!(masked_email("a@b.example"), "a…@b.example");
+        // Multi-byte first characters are kept whole.
+        assert_eq!(masked_email("ömer@example.com"), "ö…@example.com");
+        assert_eq!(masked_email("@example.com"), "…@example.com");
+        assert_eq!(masked_email("not-an-email"), "…");
+        let line = signed_in(Some("mary.smith@example.com"), Path::new("c.json"));
+        assert!(line.contains("as m…@example.com"), "{line}");
+        assert!(!line.contains("mary"), "{line}");
+        assert!(!plan_usage_not_granted(Some("mary@example.com")).contains("mary"));
+    }
+
+    #[test]
+    fn paths_in_the_home_directory_start_with_a_tilde() {
+        let home = std::env::temp_dir().join("home-of-someone");
+        let file = home.join("config").join("credentials.json");
+        let sep = std::path::MAIN_SEPARATOR;
+        assert_eq!(
+            home_relative(&file, Some(&home)),
+            format!("~{sep}config{sep}credentials.json")
+        );
+        assert_eq!(home_relative(&home, Some(&home)), "~");
+        // Only whole path components count: a sibling is not inside.
+        let sibling = std::env::temp_dir().join("home-of-someone-else").join("x");
+        assert_eq!(
+            home_relative(&sibling, Some(&home)),
+            sibling.display().to_string()
+        );
+        assert_eq!(home_relative(&file, None), file.display().to_string());
+        // The real home directory, as yular uses it.
+        if let Some(real_home) = dirs::home_dir() {
+            let inside = real_home.join("project");
+            assert_eq!(display_path(&inside), format!("~{sep}project"));
+            let text = setup_error(&SetupError::NotADirectory(inside));
+            assert!(text.contains(&format!("~{sep}project")), "{text}");
+            assert!(!text.contains(&real_home.display().to_string()), "{text}");
+        }
     }
 
     #[test]
