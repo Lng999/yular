@@ -27,10 +27,10 @@ const TEST_KEY_DER: &[u8] = include_bytes!("../fixtures/id_token_test_key.der");
 
 /// The public modulus of the test key, base64url-encoded, as a JWK carries
 /// it.
-const TEST_KEY_MODULUS: &str = "tlTdRSQCvcLwtBJ-uqSRZH-alzH_BvtDMLrMyN7Bsc9EGJusu3LSxHKUWT_4qUtLh5KKmYsVwqtjA_MotpGXNJAvJHigS46v021dPYzDuyyp5iT9CKETItunemyAHARfnrQ2GKOgv2c1jc31rI7UUxk1lrQ9pJKSy02vp8OY8xkHyAmJo8O-QO1jMcC3peH9h_pEPSPSbSpFtJJrHw2qIp_CDcs61SYrVbPbdXKorJ_D-o6bM_yAQr8y9eTdeMXD97eulpxJBrJ9bZEx-xbr0TfPE8ljfq6NjbAKk_bm_OS5UQN6BO6FOl4zIXO_AJElVVZ9VtfFVIGLVDw2JeHLXw";
+pub const TEST_KEY_MODULUS: &str = "tlTdRSQCvcLwtBJ-uqSRZH-alzH_BvtDMLrMyN7Bsc9EGJusu3LSxHKUWT_4qUtLh5KKmYsVwqtjA_MotpGXNJAvJHigS46v021dPYzDuyyp5iT9CKETItunemyAHARfnrQ2GKOgv2c1jc31rI7UUxk1lrQ9pJKSy02vp8OY8xkHyAmJo8O-QO1jMcC3peH9h_pEPSPSbSpFtJJrHw2qIp_CDcs61SYrVbPbdXKorJ_D-o6bM_yAQr8y9eTdeMXD97eulpxJBrJ9bZEx-xbr0TfPE8ljfq6NjbAKk_bm_OS5UQN6BO6FOl4zIXO_AJElVVZ9VtfFVIGLVDw2JeHLXw";
 
 /// The key ID the mock JWKS and the fake tokens use.
-const KEY_ID: &str = "test-key-1";
+pub const KEY_ID: &str = "test-key-1";
 
 /// The client ID the mock server "issues" on first registration.
 pub const ISSUED_CLIENT_ID: &str = "oaiapp_test_client";
@@ -233,8 +233,20 @@ pub fn sign(claims: &Value) -> String {
         kid: Some(KEY_ID.to_owned()),
         ..Header::default()
     };
-    let key = EncodingKey::from_rsa_der(TEST_KEY_DER);
-    jsonwebtoken::encode(&header, claims, &key).unwrap()
+    sign_with(&header, claims)
+}
+
+/// A token with this header and these claims, signed with the test RSA key
+/// (or, for an HMAC algorithm in the header, with the test key's public
+/// modulus as the shared secret, the way an attacker would try it).
+pub fn sign_with(header: &Header, claims: &Value) -> String {
+    let key = match header.alg {
+        Algorithm::HS256 | Algorithm::HS384 | Algorithm::HS512 => {
+            EncodingKey::from_secret(TEST_KEY_MODULUS.as_bytes())
+        }
+        _ => EncodingKey::from_rsa_der(TEST_KEY_DER),
+    };
+    jsonwebtoken::encode(header, claims, &key).unwrap()
 }
 
 /// The claims of a valid ID token from `issuer` for `audience` and `nonce`.

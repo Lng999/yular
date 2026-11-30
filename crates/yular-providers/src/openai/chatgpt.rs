@@ -72,6 +72,29 @@ pub(crate) const DYNAMIC_CLIENT_ID: &str = "dynamic_agent_client";
 /// response ever leaves out `expires_in`.
 pub(crate) const DEFAULT_ACCESS_TOKEN_LIFETIME: u64 = 3600;
 
+/// Describes why a JSON document could not be decoded, without quoting any
+/// of it.
+///
+/// serde_json's own messages quote the values they reject (`invalid type:
+/// string "...", expected u64`), so a token in a field of the wrong type
+/// would end up in the error message. This keeps only the kind of problem
+/// and its position. `what` names the document, such as "the token
+/// response".
+pub(crate) fn json_error(what: &str, err: &serde_json::Error) -> String {
+    use serde_json::error::Category;
+    let problem = match err.classify() {
+        Category::Io => "could not be read",
+        Category::Syntax => "is not valid JSON",
+        Category::Data => "has a field that is missing or has the wrong type",
+        Category::Eof => "ends too early",
+    };
+    format!(
+        "{what} {problem} (line {}, column {})",
+        err.line(),
+        err.column()
+    )
+}
+
 /// The production issuer, which hosts the sign-in endpoints.
 const PRODUCTION_ISSUER: &str = "https://auth.openai.com";
 
@@ -200,6 +223,22 @@ mod tests {
             endpoints.responses_url(),
             "https://api.openai.com/v1/responses"
         );
+    }
+
+    #[test]
+    fn json_errors_never_quote_the_document() {
+        let wrong_type: Result<u64, _> = serde_json::from_str(r#""tok-secret""#);
+        let err = wrong_type.unwrap_err();
+        // serde_json itself would quote the value.
+        assert!(err.to_string().contains("tok-secret"));
+        let message = json_error("the token response", &err);
+        assert!(!message.contains("tok-secret"), "{message}");
+        assert!(
+            message.starts_with("the token response has a field"),
+            "{message}"
+        );
+        let syntax = serde_json::from_str::<u64>("{tok-secret").unwrap_err();
+        assert!(!json_error("x", &syntax).contains("tok-secret"));
     }
 
     #[test]
