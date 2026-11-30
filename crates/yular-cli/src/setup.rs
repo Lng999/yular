@@ -19,8 +19,13 @@ use yular_providers::{AnthropicProvider, OpenAiProvider, Provider};
 
 /// Environment variables that only debug builds read, so the end-to-end
 /// tests can point the sign-in at a local mock server and keep it away from
-/// the real configuration directory and browser. Release builds ignore them:
-/// they are a testing aid, not a feature.
+/// the real configuration directory and browser.
+///
+/// The module, and every line that reads these variables, is compiled only
+/// into debug builds (`#[cfg(debug_assertions)]`). A release binary does not
+/// contain the code at all, so setting the variables cannot redirect a real
+/// user's sign-in: they are a testing aid, not a feature.
+#[cfg(debug_assertions)]
 pub mod test_overrides {
     /// Replaces the per-user configuration directory.
     pub const CONFIG_DIR: &str = "YULAR_TEST_CONFIG_DIR";
@@ -82,18 +87,15 @@ pub struct Environment {
 impl Environment {
     /// Reads the relevant variables from the real process environment.
     pub fn from_process() -> Self {
+        let read = |name: &str| Some((name.to_owned(), std::env::var(name).ok()?));
         let names = [ProviderKind::Anthropic, ProviderKind::OpenAi]
             .into_iter()
             .flat_map(|kind| [kind.api_key_var(), kind.base_url_var()]);
-        // `cfg!(debug_assertions)` is false in release builds, so they never
-        // even read the testing variables.
-        let test_names = test_overrides::ALL
-            .into_iter()
-            .filter(|_| cfg!(debug_assertions));
-        let variables = names
-            .chain(test_names)
-            .filter_map(|name| Some((name.to_owned(), std::env::var(name).ok()?)))
-            .collect();
+        // Release builds do not contain this line, so they never even read
+        // the testing variables.
+        #[cfg(debug_assertions)]
+        let names = names.chain(test_overrides::ALL);
+        let variables = names.filter_map(read).collect();
         Self { variables }
     }
 
@@ -123,23 +125,43 @@ impl Environment {
 /// `~/Library/Application Support/yular` on macOS and
 /// `%APPDATA%\\yular` on Windows. `None` if the system has no such directory.
 pub fn credential_store(env: &Environment) -> Option<CredentialStore> {
-    let dir = match env.get(test_overrides::CONFIG_DIR) {
-        Some(dir) => PathBuf::from(dir),
-        None => dirs::config_dir()?.join("yular"),
-    };
-    Some(CredentialStore::new(dir))
+    #[cfg(debug_assertions)]
+    if let Some(dir) = env.get(test_overrides::CONFIG_DIR) {
+        return Some(CredentialStore::new(dir));
+    }
+    // Release builds have no test overrides, so they do not look at `env`.
+    #[cfg(not(debug_assertions))]
+    let _ = env;
+    Some(CredentialStore::new(dirs::config_dir()?.join("yular")))
 }
 
 /// Where the sign-in and its model requests go: OpenAI's real servers,
-/// except in the end-to-end tests.
+/// except in the end-to-end tests of a debug build.
 pub fn sign_in_endpoints(env: &Environment) -> Endpoints {
-    match (
+    #[cfg(debug_assertions)]
+    if let (Some(issuer), Some(api_base)) = (
         env.get(test_overrides::OPENAI_ISSUER),
         env.get(test_overrides::OPENAI_API_BASE),
     ) {
-        (Some(issuer), Some(api_base)) => Endpoints::custom(issuer, api_base),
-        _ => Endpoints::production(),
+        return Endpoints::custom(issuer, api_base);
     }
+    #[cfg(not(debug_assertions))]
+    let _ = env;
+    Endpoints::production()
+}
+
+/// Whether `yular login` should open the browser. Always, except in the
+/// end-to-end tests of a debug build, which play the browser themselves.
+#[cfg(debug_assertions)]
+pub fn opens_browser(env: &Environment) -> bool {
+    env.get(test_overrides::NO_BROWSER).is_none()
+}
+
+/// Whether `yular login` should open the browser: always, in a release
+/// build.
+#[cfg(not(debug_assertions))]
+pub fn opens_browser(_env: &Environment) -> bool {
+    true
 }
 
 /// What is stored of a ChatGPT sign-in, as far as choosing credentials is
@@ -604,6 +626,28 @@ mod tests {
         assert_eq!(build_provider(&choice).id(), "openai");
     }
 
+    /// Release builds have no test overrides. This test only runs in a
+    /// release build (`cargo test --release`), where the variables must
+    /// change nothing.
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn release_builds_ignore_the_test_variables() {
+        let env = Environment::from_pairs(&[
+            ("YULAR_TEST_CONFIG_DIR", "/tmp/yular-test"),
+            ("YULAR_TEST_OPENAI_ISSUER", "http://127.0.0.1:1"),
+            ("YULAR_TEST_OPENAI_API_BASE", "http://127.0.0.1:1/v1"),
+            ("YULAR_TEST_NO_BROWSER", "1"),
+        ]);
+        assert_eq!(sign_in_endpoints(&env), Endpoints::production());
+        assert!(opens_browser(&env));
+        // Only the path is computed; nothing is read.
+        assert_ne!(
+            credential_store(&env).unwrap().credentials_path(),
+            PathBuf::from("/tmp/yular-test").join("credentials.json")
+        );
+    }
+
+    #[cfg(debug_assertions)]
     #[test]
     fn the_test_overrides_choose_the_store_and_endpoints() {
         let env = Environment::from_pairs(&[
@@ -616,6 +660,9 @@ mod tests {
             PathBuf::from("/tmp/yular-test").join("credentials.json")
         );
         assert_ne!(sign_in_endpoints(&env), Endpoints::production());
+        assert!(opens_browser(&env));
+        let env = Environment::from_pairs(&[(test_overrides::NO_BROWSER, "1")]);
+        assert!(!opens_browser(&env));
         let env = Environment::from_pairs(&[]);
         assert_eq!(sign_in_endpoints(&env), Endpoints::production());
         assert!(
