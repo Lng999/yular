@@ -261,11 +261,10 @@ async fn token_request(
     if !status.is_success() {
         return Err(rejection(status.as_u16(), &body));
     }
-    serde_json::from_str(&body).map_err(|err| {
-        // The body holds tokens, so only serde's position-based message is
-        // kept, never the body itself.
-        OAuthError::Protocol(format!("unreadable token response: {err}"))
-    })
+    // The body holds tokens, so the error says what is wrong and where,
+    // never what the body contains.
+    serde_json::from_str(&body)
+        .map_err(|err| OAuthError::Protocol(super::json_error("the token response", &err)))
 }
 
 /// The parts of OpenAI's OpenID Connect discovery document yular reads.
@@ -300,7 +299,7 @@ pub(crate) async fn discover(
         return Err(rejection(status.as_u16(), &body));
     }
     let discovery: Discovery = serde_json::from_str(&body)
-        .map_err(|err| OAuthError::Protocol(format!("unreadable discovery document: {err}")))?;
+        .map_err(|err| OAuthError::Protocol(super::json_error("the discovery document", &err)))?;
     // The docs require the ID token's issuer to match the one discovery
     // returns; yular also pins the issuer it expects, so a discovery
     // document from somewhere else cannot change who is trusted.

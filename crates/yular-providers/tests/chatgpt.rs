@@ -579,6 +579,225 @@ async fn an_id_token_that_fails_validation_saves_nothing() {
     }
 }
 
+/// Signs in once against `mock`, answering the code exchange with the ID
+/// token that `id_token` makes from the attempt's nonce. Returns the
+/// outcome and whether a credentials file was written.
+async fn sign_in_returning(
+    mock: &MockSignIn,
+    id_token: impl FnOnce(&str) -> String + Send + 'static,
+) -> (Result<SignInOutcome, SignInError>, bool) {
+    let (_dir, store) = new_store();
+    let server = &mock.server;
+    let (outcome, _, _) = sign_in_with(mock, &store, |params| async move {
+        let token = id_token(&params["nonce"]);
+        Mock::given(method("POST"))
+            .and(path("/api/accounts/oauth/token"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(token_response(&token, "a", "r", ALL_SCOPES)),
+            )
+            .mount(server)
+            .await;
+        return_to(&params["redirect_uri"], &real_callback(&params["state"])).await
+    })
+    .await;
+    (outcome, store.credentials_path().exists())
+}
+
+/// Base64url without padding, as JWTs encode their parts.
+fn b64(bytes: &[u8]) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+#[tokio::test]
+async fn only_the_advertised_signature_algorithm_is_accepted() {
+    use jsonwebtoken::{Algorithm, Header};
+    let header = |alg, kid: Option<&str>| Header {
+        alg,
+        kid: kid.map(str::to_owned),
+        ..Header::default()
+    };
+    type MakeToken = Box<dyn FnOnce(&str, &str) -> String + Send>;
+    let cases: Vec<(&str, MakeToken)> = vec![
+        (
+            "HS256 signed with the public key",
+            Box::new(move |issuer, nonce| {
+                sign_with(
+                    &header(Algorithm::HS256, Some(KEY_ID)),
+                    &id_claims(issuer, ISSUED_CLIENT_ID, nonce),
+                )
+            }),
+        ),
+        (
+            "alg none",
+            Box::new(|issuer, nonce| {
+                let head = json!({ "alg": "none", "typ": "JWT", "kid": KEY_ID });
+                let claims = id_claims(issuer, ISSUED_CLIENT_ID, nonce);
+                format!(
+                    "{}.{}.",
+                    b64(head.to_string().as_bytes()),
+                    b64(claims.to_string().as_bytes())
+                )
+            }),
+        ),
+        (
+            // A real RSA signature with the right key, but not with the
+            // algorithm OpenAI advertises.
+            "RS512",
+            Box::new(move |issuer, nonce| {
+                sign_with(
+                    &header(Algorithm::RS512, Some(KEY_ID)),
+                    &id_claims(issuer, ISSUED_CLIENT_ID, nonce),
+                )
+            }),
+        ),
+        (
+            // The key set holds a single key, so the old code used it.
+            "missing key ID",
+            Box::new(move |issuer, nonce| {
+                sign_with(
+                    &header(Algorithm::RS256, None),
+                    &id_claims(issuer, ISSUED_CLIENT_ID, nonce),
+                )
+            }),
+        ),
+        (
+            "unknown key ID",
+            Box::new(move |issuer, nonce| {
+                sign_with(
+                    &header(Algorithm::RS256, Some("another-key")),
+                    &id_claims(issuer, ISSUED_CLIENT_ID, nonce),
+                )
+            }),
+        ),
+    ];
+    for (name, make_token) in cases {
+        let mock = MockSignIn::start().await;
+        let issuer = mock.issuer();
+        let (outcome, stored) =
+            sign_in_returning(&mock, move |nonce| make_token(&issuer, nonce)).await;
+        assert!(
+            matches!(outcome, Err(SignInError::IdToken(_))),
+            "{name}: {outcome:?}"
+        );
+        assert!(!stored, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn a_broken_or_hostile_key_set_or_discovery_document_stores_nothing() {
+    let shared_secret_key_set = json!({ "keys": [{
+        "kty": "oct", "kid": KEY_ID, "alg": "HS256",
+        "k": b64(TEST_KEY_MODULUS.as_bytes()),
+    }] });
+    // (case, discovery answer, key set answer, whether the token uses HS256)
+    let cases: Vec<(
+        &str,
+        Option<ResponseTemplate>,
+        Option<ResponseTemplate>,
+        bool,
+    )> = vec![
+        (
+            "key set unreachable",
+            None,
+            Some(ResponseTemplate::new(503)),
+            false,
+        ),
+        (
+            "key set missing",
+            None,
+            Some(ResponseTemplate::new(404)),
+            false,
+        ),
+        (
+            "key set not JSON",
+            None,
+            Some(ResponseTemplate::new(200).set_body_string("<html>")),
+            false,
+        ),
+        (
+            "key set of the wrong shape",
+            None,
+            Some(ResponseTemplate::new(200).set_body_json(json!({ "keys": "none" }))),
+            false,
+        ),
+        (
+            "empty key set",
+            None,
+            Some(ResponseTemplate::new(200).set_body_json(json!({ "keys": [] }))),
+            false,
+        ),
+        (
+            // The key ID names a shared secret: an RSA-signed token must not
+            // be checked with it...
+            "shared secret in the key set, RS256 token",
+            None,
+            Some(ResponseTemplate::new(200).set_body_json(shared_secret_key_set.clone())),
+            false,
+        ),
+        (
+            // ...and an HMAC token signed with that secret must not pass.
+            "shared secret in the key set, HS256 token",
+            None,
+            Some(ResponseTemplate::new(200).set_body_json(shared_secret_key_set)),
+            true,
+        ),
+        (
+            "discovery unreachable",
+            Some(ResponseTemplate::new(500)),
+            None,
+            false,
+        ),
+        (
+            "discovery not JSON",
+            Some(ResponseTemplate::new(200).set_body_string("{")),
+            None,
+            false,
+        ),
+        (
+            "discovery without a key set",
+            Some(ResponseTemplate::new(200).set_body_json(json!({ "issuer": "x" }))),
+            None,
+            false,
+        ),
+    ];
+    for (name, discovery, keys, hmac) in cases {
+        let mock = MockSignIn::start().await;
+        if let Some(response) = discovery {
+            mock.on_discovery(response).await;
+        }
+        if let Some(response) = keys {
+            mock.on_key_set(response).await;
+        }
+        let issuer = mock.issuer();
+        let (outcome, stored) = sign_in_returning(&mock, move |nonce| {
+            let alg = if hmac {
+                jsonwebtoken::Algorithm::HS256
+            } else {
+                jsonwebtoken::Algorithm::RS256
+            };
+            let header = jsonwebtoken::Header {
+                alg,
+                kid: Some(KEY_ID.to_owned()),
+                ..jsonwebtoken::Header::default()
+            };
+            sign_with(&header, &id_claims(&issuer, ISSUED_CLIENT_ID, nonce))
+        })
+        .await;
+        assert!(
+            matches!(
+                outcome,
+                Err(SignInError::IdToken(_)
+                    | SignInError::Protocol(_)
+                    | SignInError::TokenRequest(_))
+            ),
+            "{name}: {outcome:?}"
+        );
+        assert!(!stored, "{name}");
+    }
+}
+
 #[tokio::test]
 async fn signing_in_again_as_another_account_is_rejected() {
     let mock = MockSignIn::start().await;
