@@ -3,7 +3,12 @@
 //! Each call is stateless: yular sends the whole conversation every time and
 //! asks the API not to store the response. The request is built in the
 //! `request` submodule, and the streamed reply is read in `stream`.
+//!
+//! Requests are authenticated in one of two ways (see [`OpenAiCredentials`]):
+//! with an API key, or with a ChatGPT sign-in, whose differences live in the
+//! [`chatgpt`] module.
 
+pub mod chatgpt;
 mod request;
 mod stream;
 
@@ -16,6 +21,8 @@ use reqwest::header::{ACCEPT, HeaderMap, RETRY_AFTER};
 
 use crate::{EventStream, Provider, ProviderError, Request};
 
+pub use chatgpt::ChatGptSession;
+
 /// The public OpenAI API endpoint.
 pub const DEFAULT_BASE_URL: &str = "https://api.openai.com";
 
@@ -27,30 +34,53 @@ const DEFAULT_MODEL: &str = "gpt-6.2-astra";
 /// unexpected HTML error page does not flood the user's screen.
 const MAX_ERROR_BODY_CHARS: usize = 500;
 
-/// A client for the OpenAI Responses API, authenticated with an API key.
+/// How a request to OpenAI is authenticated.
 #[derive(Clone)]
-pub struct OpenAiProvider {
-    api_key: String,
-    base_url: String,
-    client: reqwest::Client,
+pub enum OpenAiCredentials {
+    /// An API key from the OpenAI platform, billed to that API account.
+    ApiKey(String),
+    /// A ChatGPT sign-in, billed to the user's ChatGPT plan.
+    ChatGpt(ChatGptSession),
 }
 
 // Written by hand instead of derived so that the API key can never end up in
 // a log line or panic message through `{:?}`.
+impl fmt::Debug for OpenAiCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            OpenAiCredentials::ApiKey(_) => f.write_str("ApiKey([redacted])"),
+            OpenAiCredentials::ChatGpt(session) => f.debug_tuple("ChatGpt").field(session).finish(),
+        }
+    }
+}
+
+/// A client for the OpenAI Responses API.
+#[derive(Clone)]
+pub struct OpenAiProvider {
+    credentials: OpenAiCredentials,
+    base_url: String,
+    client: reqwest::Client,
+}
+
 impl fmt::Debug for OpenAiProvider {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OpenAiProvider")
-            .field("api_key", &"[redacted]")
+            .field("credentials", &self.credentials)
             .field("base_url", &self.base_url)
             .finish_non_exhaustive()
     }
 }
 
 impl OpenAiProvider {
-    /// Creates a client that talks to the public OpenAI API.
+    /// Creates a client that talks to the public OpenAI API with an API key.
     pub fn new(api_key: impl Into<String>) -> Self {
+        Self::with_credentials(OpenAiCredentials::ApiKey(api_key.into()))
+    }
+
+    /// Creates a client with the given credentials.
+    pub fn with_credentials(credentials: OpenAiCredentials) -> Self {
         Self {
-            api_key: api_key.into(),
+            credentials,
             base_url: DEFAULT_BASE_URL.to_owned(),
             client: reqwest::Client::new(),
         }
@@ -58,20 +88,23 @@ impl OpenAiProvider {
 
     /// Points the client at another server, such as a proxy or a test double.
     /// `base_url` has no trailing slash and no `/v1` suffix.
+    ///
+    /// Applies to API keys only. A ChatGPT sign-in always uses the endpoint
+    /// its docs prescribe, held by its [`ChatGptSession`].
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
         self.base_url = base_url.into();
         self
     }
+}
 
-    /// Removes the API key from a message before it is shown anywhere. The
-    /// key is never put into messages on purpose, but a server or proxy may
-    /// echo it back in an error.
-    fn redact(&self, message: String) -> String {
-        if self.api_key.is_empty() {
-            message
-        } else {
-            message.replace(&self.api_key, "[redacted]")
-        }
+/// Removes a secret from a message before it is shown anywhere. The secret
+/// is never put into messages on purpose, but a server or proxy may echo it
+/// back in an error.
+fn redact(message: String, secret: &str) -> String {
+    if secret.is_empty() {
+        message
+    } else {
+        message.replace(secret, "[redacted]")
     }
 }
 
@@ -82,29 +115,50 @@ impl Provider for OpenAiProvider {
     }
 
     fn default_model(&self) -> &'static str {
-        DEFAULT_MODEL
+        match self.credentials {
+            OpenAiCredentials::ApiKey(_) => DEFAULT_MODEL,
+            OpenAiCredentials::ChatGpt(_) => chatgpt::DEFAULT_MODEL,
+        }
     }
 
     async fn stream(&self, request: Request) -> Result<EventStream, ProviderError> {
-        let body = request::build_body(&request);
-        let url = format!("{}/v1/responses", self.base_url);
+        // Everything that depends on how the request is authenticated is
+        // decided here; the rest is the same for both.
+        let (url, token, body) = match &self.credentials {
+            OpenAiCredentials::ApiKey(api_key) => (
+                format!("{}/v1/responses", self.base_url),
+                api_key.clone(),
+                request::build_body(&request),
+            ),
+            OpenAiCredentials::ChatGpt(session) => (
+                session.endpoints().responses_url(),
+                session.access_token().await?.expose().to_owned(),
+                chatgpt::request::build_body(&request),
+            ),
+        };
         let response = self
             .client
             .post(url)
-            .bearer_auth(&self.api_key)
+            .bearer_auth(&token)
             .header(ACCEPT, "text/event-stream")
             .json(&body)
             .send()
             .await
-            .map_err(|err| ProviderError::Network(self.redact(err.to_string())))?;
+            .map_err(|err| ProviderError::Network(redact(err.to_string(), &token)))?;
 
         let status = response.status();
         if !status.is_success() {
             let retry_after = retry_after(response.headers());
+            let headers = response.headers().clone();
             // If the body cannot be read, the status alone still says enough.
             let body = response.text().await.unwrap_or_default();
-            let message = self.redact(error_message(status, &body));
-            return Err(http_error(status, retry_after, message));
+            let message = match self.credentials {
+                OpenAiCredentials::ApiKey(_) => error_message(status, &body),
+                OpenAiCredentials::ChatGpt(_) => {
+                    chatgpt::request::error_message(status, &headers, &body)
+                }
+            };
+            return Err(http_error(status, retry_after, redact(message, &token)));
         }
         Ok(stream::event_stream(response))
     }
@@ -146,7 +200,7 @@ fn retry_after(headers: &HeaderMap) -> Option<Duration> {
 /// The API's errors look like `{"error": {"message": "...", "type": "...",
 /// "code": "..."}}`. Bodies from proxies or gateways may be anything, so the
 /// raw body (shortened) or the status text is used instead.
-fn error_message(status: StatusCode, body: &str) -> String {
+pub(crate) fn error_message(status: StatusCode, body: &str) -> String {
     let from_json = serde_json::from_str::<serde_json::Value>(body)
         .ok()
         .and_then(|json| json["error"]["message"].as_str().map(str::to_owned))
@@ -174,6 +228,11 @@ mod tests {
     fn debug_output_hides_the_api_key() {
         let provider = OpenAiProvider::new("sk-secret");
         assert!(!format!("{provider:?}").contains("sk-secret"));
+    }
+
+    #[test]
+    fn the_default_model_depends_on_the_credentials() {
+        assert_eq!(OpenAiProvider::new("k").default_model(), DEFAULT_MODEL);
     }
 
     #[test]

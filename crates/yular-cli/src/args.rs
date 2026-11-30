@@ -2,16 +2,30 @@
 
 use std::path::PathBuf;
 
-use clap::Parser;
+use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::setup::ProviderKind;
 use crate::text;
 
 // Help texts come from `text` instead of doc comments, so that they live with
 // every other user-facing string and can be translated in one place.
+//
+// `args_conflicts_with_subcommands` keeps the two ways of using yular apart:
+// either `yular [OPTIONS] [PROMPT]` runs the agent, or `yular <COMMAND>`
+// runs a command, never both at once. A prompt that is exactly a command's
+// name (`yular auth`) runs the command; any longer prompt is unaffected.
 #[derive(Debug, Parser)]
-#[command(name = "yular", version, about = text::ABOUT)]
+#[command(
+    name = "yular",
+    version,
+    about = text::ABOUT,
+    args_conflicts_with_subcommands = true,
+    subcommand_value_name = "COMMAND"
+)]
 pub struct Args {
+    #[command(subcommand)]
+    pub command: Option<Command>,
+
     #[arg(value_name = "PROMPT", help = text::HELP_PROMPT)]
     positional_prompt: Option<String>,
 
@@ -45,6 +59,39 @@ pub struct Args {
 
     #[arg(short = 'C', long, value_name = "DIR", help = text::HELP_CWD)]
     pub cwd: Option<PathBuf>,
+}
+
+/// The commands besides running the agent.
+// Plain comments on the variants, as for `ProviderKind`: clap would show doc
+// comments in `--help`.
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum Command {
+    // `yular login openai`
+    #[command(about = text::HELP_LOGIN)]
+    Login {
+        #[arg(value_enum, help = text::HELP_SIGN_IN_PROVIDER)]
+        provider: SignInProvider,
+    },
+    // `yular logout openai [--forget]`
+    #[command(about = text::HELP_LOGOUT)]
+    Logout {
+        #[arg(value_enum, help = text::HELP_SIGN_IN_PROVIDER)]
+        provider: SignInProvider,
+        #[arg(long, help = text::HELP_FORGET)]
+        forget: bool,
+    },
+    // `yular auth`
+    #[command(about = text::HELP_AUTH)]
+    Auth,
+}
+
+/// The providers yular can sign in to. Only OpenAI offers a sign-in flow
+/// for open-source apps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SignInProvider {
+    // Sign in with ChatGPT.
+    #[value(name = "openai")]
+    OpenAi,
 }
 
 impl Args {
@@ -152,6 +199,58 @@ mod tests {
             parse(&["--help"]).unwrap_err().kind(),
             ErrorKind::DisplayHelp
         );
+    }
+
+    #[test]
+    fn the_commands_are_recognised() {
+        assert_eq!(
+            parse(&["login", "openai"]).unwrap().command,
+            Some(Command::Login {
+                provider: SignInProvider::OpenAi
+            })
+        );
+        assert_eq!(
+            parse(&["logout", "openai"]).unwrap().command,
+            Some(Command::Logout {
+                provider: SignInProvider::OpenAi,
+                forget: false
+            })
+        );
+        assert_eq!(
+            parse(&["logout", "openai", "--forget"]).unwrap().command,
+            Some(Command::Logout {
+                provider: SignInProvider::OpenAi,
+                forget: true
+            })
+        );
+        assert_eq!(parse(&["auth"]).unwrap().command, Some(Command::Auth));
+    }
+
+    #[test]
+    fn prompts_still_work_next_to_the_commands() {
+        let args = parse(&["login to the server and fix the bug"]).unwrap();
+        assert_eq!(args.command, None);
+        assert_eq!(args.prompt(), Some("login to the server and fix the bug"));
+        let args = parse(&["--provider", "openai", "-p", "auth"]).unwrap();
+        assert_eq!(args.command, None);
+        assert_eq!(args.prompt(), Some("auth"));
+    }
+
+    #[test]
+    fn only_openai_can_be_signed_in_to() {
+        assert_eq!(
+            parse(&["login", "anthropic"]).unwrap_err().kind(),
+            ErrorKind::InvalidValue
+        );
+        assert_eq!(
+            parse(&["login"]).unwrap_err().kind(),
+            ErrorKind::MissingRequiredArgument
+        );
+    }
+
+    #[test]
+    fn options_and_commands_do_not_mix() {
+        assert!(parse(&["--yes", "login", "openai"]).is_err());
     }
 
     #[test]

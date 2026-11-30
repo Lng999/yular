@@ -388,6 +388,23 @@ pub(crate) fn stream_error(code: Option<&str>, message: Option<String>) -> Provi
             message,
         },
         "server_is_overloaded" | "service_unavailable" => ProviderError::Overloaded(message),
+        // The error codes of ChatGPT plan usage, from "Structured Responses
+        // errors" in the sign-in docs
+        // (https://developers.openai.com/siwc/token-sharing-open-source/errors-and-recovery).
+        // A usage limit can arrive mid-stream as `response.failed`.
+        "subscription_sharing_usage_limit_exceeded" => ProviderError::RateLimited {
+            retry_after: None,
+            message,
+        },
+        "subscription_sharing_usage_unavailable" | "subscription_sharing_user_unavailable" => {
+            ProviderError::Overloaded(message)
+        }
+        "subscription_sharing_user_not_eligible"
+        | "subscription_sharing_invalid_user"
+        | "subscription_sharing_route_not_supported"
+        | "chatpass_v2_scope_not_authorized"
+        | "chatpass_v2_invalid_authorization_context" => ProviderError::Auth(message),
+        "subscription_sharing_unsupported_capability" => ProviderError::InvalidRequest(message),
         // Problems with the input itself (bad prompt, bad image, too long,
         // blocked by a usage policy): sending it again unchanged cannot work.
         _ if code.starts_with("invalid_")
@@ -552,6 +569,22 @@ mod tests {
         ));
         assert!(matches!(
             stream_error(Some("invalid_prompt"), None),
+            ProviderError::InvalidRequest(_)
+        ));
+        assert!(matches!(
+            stream_error(Some("subscription_sharing_usage_limit_exceeded"), None),
+            ProviderError::RateLimited { .. }
+        ));
+        assert!(matches!(
+            stream_error(Some("subscription_sharing_usage_unavailable"), None),
+            ProviderError::Overloaded(_)
+        ));
+        assert!(matches!(
+            stream_error(Some("subscription_sharing_user_not_eligible"), None),
+            ProviderError::Auth(_)
+        ));
+        assert!(matches!(
+            stream_error(Some("subscription_sharing_unsupported_capability"), None),
             ProviderError::InvalidRequest(_)
         ));
         assert_eq!(

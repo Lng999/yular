@@ -35,7 +35,7 @@ pub const SHELL_COMMAND: &str = "cat math_utils.py";
 /// How long one run of the binary may take before the test gives up. Far
 /// more than a run needs; it exists so that a hang fails the test instead of
 /// blocking CI forever.
-const RUN_TIMEOUT: Duration = Duration::from_secs(60);
+pub const RUN_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Which provider a test drives, and the provider-specific details of
 /// reaching it.
@@ -79,7 +79,14 @@ impl Provider {
 
 /// Answers the requests to the model endpoint with a fixed list of
 /// responses, one per request, in order.
-struct Script(Mutex<VecDeque<ResponseTemplate>>);
+pub struct Script(Mutex<VecDeque<ResponseTemplate>>);
+
+impl Script {
+    /// A script that plays `responses` in order.
+    pub fn new(responses: Vec<ResponseTemplate>) -> Self {
+        Self(Mutex::new(responses.into()))
+    }
+}
 
 impl Respond for Script {
     fn respond(&self, _request: &wiremock::Request) -> ResponseTemplate {
@@ -108,10 +115,15 @@ impl FakeApi {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path(provider.endpoint()))
-            .respond_with(Script(Mutex::new(responses.into())))
+            .respond_with(Script::new(responses))
             .mount(&server)
             .await;
         Self { server, provider }
+    }
+
+    /// The server's address.
+    pub fn uri(&self) -> String {
+        self.server.uri()
     }
 
     /// The JSON bodies of every request the server received, in order.

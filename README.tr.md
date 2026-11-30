@@ -12,14 +12,17 @@ odaklı tutar.
 > **Durum: [yol haritasının](docs/ROADMAP.tr.md) 1. aşaması uygulandı.**
 > `yular` komutu bir modeli dört araçla döngü içinde çalıştırabiliyor. Ancak
 > şimdiye kadar yalnızca sağlayıcı API'lerini taklit eden yerel sahte
-> sunuculara karşı test edildi; **canlı Anthropic ve OpenAI API'leriyle henüz
-> denenmedi**. Gerçek bir API'ye bağladığınızda pürüzler çıkabilir. Ayrıca
+> sunuculara karşı test edildi; **canlı Anthropic ve OpenAI API'leriyle (ve
+> gerçek bir ChatGPT girişiyle) henüz denenmedi**. Gerçek bir API'ye
+> bağladığınızda pürüzler çıkabilir. Ayrıca
 > **henüz sandbox yok**: araç çağrıları sizin kullanıcı yetkilerinizle çalışır.
 
 ## Bugün neler çalışıyor
 
 - **API anahtarıyla iki sağlayıcı:** Anthropic (Messages API) ve OpenAI
   (Responses API); ikisi de yanıtı akış hâlinde alır.
+- **ChatGPT aboneliğiyle OpenAI:** API anahtarı yerine ChatGPT Plus ya da Pro
+  hesabınızla giriş yapabilirsiniz ([aşağıya bakın](#api-anahtarı-yerine-chatgpt-aboneliği)).
 - **Dört araç:** dosya okuma (`read`), dosya yazma (`write`), dosyanın bir
   kısmını değiştirme (`edit`) ve komut çalıştırma (`shell`; macOS ve Linux'ta
   bash ya da sh, Windows'ta PowerShell).
@@ -60,8 +63,9 @@ doğrudan `cargo run -p yular-cli -- <seçenekler>` ile de çalıştırabilirsin
 | `OPENAI_BASE_URL` | `https://api.openai.com` yerine kullanılacak başka bir sunucu; sonda `/v1` olması sorun değil |
 
 `--provider` verilmezse yular, `ANTHROPIC_API_KEY` tanımlıysa Anthropic'i,
-değilse OpenAI'ı kullanır. yular anahtarı hiçbir zaman yazdırmaz; bir sunucu
-anahtarı hata mesajında geri gönderse bile onu mesajdan çıkarır.
+`OPENAI_API_KEY` tanımlıysa OpenAI'ı, hiçbiri yoksa kayıtlı ChatGPT girişiyle
+OpenAI'ı kullanır. yular hiçbir anahtarı yazdırmaz; bir sunucu anahtarı hata
+mesajında geri gönderse bile onu mesajdan çıkarır.
 
 ### Seçenekler
 
@@ -69,7 +73,7 @@ anahtarı hata mesajında geri gönderse bile onu mesajdan çıkarır.
 |---|---|
 | `PROMPT` ya da `-p, --prompt PROMPT` | Yalnızca bu istemi çalıştırıp çıkar. Verilmezse yular, `/exit` yazılana ya da girdi bitene kadar istemleri satır satır okur |
 | `--provider anthropic\|openai` | Kullanılacak sağlayıcı |
-| `--model ID` | Kullanılacak model. Varsayılanlar: Anthropic için `claude-opus-5-5`, OpenAI için `gpt-6.2-astra` |
+| `--model ID` | Kullanılacak model. Varsayılanlar: Anthropic için `claude-opus-5-5`, API anahtarıyla OpenAI için `gpt-6.2-astra`, ChatGPT girişiyle OpenAI için `gpt-6.2-sol` |
 | `-y, --yes` | Hiç sormadan bütün araç çağrılarına izin verir |
 | `--max-steps N` | Tek bir istemin yol açabileceği en fazla model çağrısı (varsayılan 50) |
 | `-C, --cwd DIR` | Çalışılacak dizin (varsayılan: bulunduğunuz dizin) |
@@ -77,6 +81,91 @@ anahtarı hata mesajında geri gönderse bile onu mesajdan çıkarır.
 Modelin yanıtı standart çıktıya; ilerleme satırları, sorular, token sayısı ve
 hatalar standart hataya yazılır. Son istem yanıtlandıysa çıkış kodu 0'dır;
 istem başarısız olduysa ya da yular başlayamadıysa 0'dan farklıdır.
+
+### Komutlar
+
+| Komut | Anlamı |
+|---|---|
+| `yular login openai` | ChatGPT aboneliğinizi kullanmak için ChatGPT ile giriş yapar |
+| `yular logout openai` | Çıkış yapar: kayıtlı token'ları iptal edip siler |
+| `yular logout openai --forget` | yular'ın hesabınızdaki kaydını da unutur |
+| `yular auth` | Hangi kimlik bilgilerinin hazır olduğunu, hiçbir gizli bilgiyi göstermeden listeler |
+
+### API anahtarı yerine ChatGPT aboneliği
+
+OpenAI API anahtarı yerine ChatGPT Plus ya da Pro hesabınızla giriş
+yapabilirsiniz. yular bunun için OpenAI'ın açık kaynak ve yerelde çalışan
+uygulamalar için belgelediği "Sign in with ChatGPT" akışını kullanır
+([OpenAI'ın belgeleri](https://developers.openai.com/siwc/token-sharing-open-source));
+OpenAI bu akışı önizleme (preview) olarak tanımlıyor. Bu yolla yapılan
+istekler bir API hesabından değil, ChatGPT aboneliğinizin kullanım
+sınırlarından düşer. Bu kullanımı
+[ChatGPT ayarları → Kullanım](https://chatgpt.com/settings/usage) sayfasında
+görebilir, sınırlayabilir ya da yular'ın bağlantısını kesebilirsiniz.
+
+```sh
+yular login openai     # tarayıcıyı açar; giriş yapıp yular'ın aboneliğinizi kullanmasına izin verin
+yular auth             # neyin hazır olduğunu gösterir
+yular "fix the bug"    # API anahtarı yoksa girişi kullanır
+yular logout openai    # token'ları iptal edip siler
+```
+
+- **Giriş.** İlk seferde yular kendini hesabınıza `yular` adıyla kaydeder
+  (onaylamadan önce adını değiştirebilirsiniz). Ardından tarayıcı
+  `127.0.0.1` üzerinde geçici olarak dinleyen yular'a geri döner; bu yüzden
+  girişin aynı bilgisayardaki bir tarayıcıda tamamlanması gerekir. Tarayıcı
+  kendiliğinden açılmazsa yular açmanız gereken adresi yazdırır.
+- **İzin.** Giriş sayfası, yular'ın ChatGPT aboneliğinizi kullanıp
+  kullanamayacağını sorar. İzin vermezseniz giriş kaydedilir ama
+  kullanılmaz; izin vermek için `yular login openai` komutunu yeniden
+  çalıştırın ya da onun yerine `OPENAI_API_KEY` tanımlayın.
+- **Hangi kimlik bilgisi kullanılır.** `--provider openai` ile: tanımlıysa
+  `OPENAI_API_KEY`, değilse giriş. `--provider` olmadan sırasıyla
+  `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, giriş. Giriş kullanıldığında yular
+  bunu standart hataya tek satırla yazar.
+- **Modeller.** Varsayılan model, OpenAI'ın bu akış için verdiği örneklerdeki
+  `gpt-6.2-sol`'dür; yalnızca aboneliğinizin kapsadığı modeller
+  kullanılabilir. `OPENAI_BASE_URL` burada geçerli değildir: istekler her
+  zaman `https://api.openai.com/v1/responses` adresine gider.
+- **Girişin sürmesi.** Erişim token'ları bir saat geçerlidir ve kendiliğinden
+  yenilenir. Her yenileme girişi 30 gün daha geçerli kılar. Giriş artık
+  yenilenemiyorsa (örneğin 30 gün hiç kullanılmadığında ya da ChatGPT'de
+  yular'ın bağlantısını kestiğinizde) yular sizden `yular login openai`
+  komutunu yeniden çalıştırmanızı ister.
+- **Çıkış.** `yular logout openai` token'ları iptal edip siler, ama yular'ın
+  hesabınızdaki kaydını (gizli bir bilgi değildir) saklar; böylece bir
+  sonraki girişte yular ikinci kez kaydedilmez. `--forget` bu kaydı da
+  siler. yular aynı anda tek bir ChatGPT hesabı tutar; hesap değiştirmek için
+  `--forget` ile çıkış yapıp yeniden giriş yapın.
+
+**OpenAI'ın belgelerine göre sınırlar.** Akış bir önizlemedir ve açık kaynak,
+yerelde çalışan uygulamalar içindir. Aboneliğini bu yolla yalnızca uygun Plus
+ve Pro kullanıcıları kullanabilir. Plus kullanıcıları için beş saatlik kullanım
+sınırı, aboneliği kullanan diğer bütün uygulamalarla ortaktır. İstekler akış
+hâlinde yapılmalıdır ve OpenAI tarafından saklanmaz; bazı istek seçenekleri
+kullanılamaz (örneğin temperature ya da en fazla çıktı uzunluğu; yular bu
+yolda bunları göndermez); görsel üretimi, dosya arama ve code interpreter gibi
+OpenAI'ın kendi sunucusunda çalışan araçlar kullanılamaz (yular bunları
+kullanmıyor); ses ve video girdisi desteklenmez. Ayrıntılar için OpenAI'ın
+[önizleme sınırlamaları](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations)
+sayfasına bakın.
+
+**Kimlik bilgilerinin saklandığı yer.** yular'ın yapılandırma dizinindeki
+`credentials.json` dosyası: Linux'ta `~/.config/yular` (ya da
+`$XDG_CONFIG_HOME/yular`), macOS'te `~/Library/Application Support/yular`,
+Windows'ta `%APPDATA%\yular`. Tam yolu `yular auth` gösterir. Dosya,
+token'ları diğer komut satırı araçlarında olduğu gibi düz metin olarak tutar.
+macOS ve Linux'ta dosyayı yalnızca sizin kullanıcınız okuyabilir; Windows'ta
+kullanıcı profilinizin izinleriyle korunur. Token'ları işletim sisteminin
+anahtar zincirinde (keychain) saklamak sonraki bir aşamada planlanıyor.
+Yanındaki `host-id` dosyası, giriş akışının istediği ve bu bilgisayarı
+tanımlayan rastgele bir kimliği tutar; gizli bir bilgi değildir.
+
+**Canlı hizmetle henüz denenmedi.** Giriş şimdiye kadar yalnızca OpenAI'ın
+sunucularını taklit eden yerel sahte sunuculara karşı test edildi; gerçek bir
+ChatGPT hesabıyla denenmedi.
+
+Claude aboneliğiyle giriş sunulmuyor; Anthropic API anahtarıyla kullanılır.
 
 ### Örnek oturum
 
