@@ -2752,6 +2752,12 @@ dependencies = [
 [[package]]
 name = "yular-store"
 version = "0.0.1"
+dependencies = [
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "yular-protocol",
+]
 
 [[package]]
 name = "yular-tools"
