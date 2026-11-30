@@ -2030,6 +2030,7 @@ version = "0.0.1"
 dependencies = [
  "async-trait",
  "clap",
+ "futures",
  "serde_json",
  "tempfile",
  "tokio",
@@ -2046,7 +2047,6 @@ dependencies = [
  "async-trait",
  "futures",
  "serde_json",
- "tempfile",
  "thiserror",
  "tokio",
  "yular-protocol",
