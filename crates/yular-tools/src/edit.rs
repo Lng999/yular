@@ -5,11 +5,11 @@ use serde_json::{Value, json};
 use yular_protocol::ToolSpec;
 
 use crate::args::{
-    as_object, optional_bool, required_non_empty_string, required_string, resolve_path,
-    summary_field,
+    as_object, optional_bool, path_argument, required_non_empty_string, required_string,
+    resolve_path, summary_field,
 };
 use crate::read::io_error;
-use crate::{Tool, ToolContext, ToolOutput};
+use crate::{Access, Tool, ToolContext, ToolOutput};
 
 /// Replaces an exact, unique occurrence of some text in a file.
 #[derive(Debug, Default, Clone, Copy)]
@@ -64,7 +64,17 @@ impl Tool for EditTool {
         format!("edit {}", summary_field(input, "path"))
     }
 
+    fn access(&self, input: &Value, ctx: &ToolContext) -> Access {
+        match path_argument(input, ctx) {
+            Some(path) => Access::Write { path },
+            None => Access::Unknown,
+        }
+    }
+
     async fn call(&self, input: Value, ctx: &ToolContext) -> ToolOutput {
+        if ctx.cancel.is_cancelled() {
+            return ToolOutput::cancelled();
+        }
         edit_file(&input, ctx).await.unwrap_or_else(|error| error)
     }
 }
@@ -132,6 +142,11 @@ async fn edit_file(input: &Value, ctx: &ToolContext) -> Result<ToolOutput, ToolO
         }
     };
 
+    // Checked again here because this is the last moment the edit can still
+    // be called off without changing anything.
+    if ctx.cancel.is_cancelled() {
+        return Err(ToolOutput::cancelled());
+    }
     tokio::fs::write(&path, &edited.content)
         .await
         .map_err(|error| io_error(path_arg, &error))?;
@@ -223,9 +238,7 @@ mod tests {
     use super::*;
 
     fn context(dir: &tempfile::TempDir) -> ToolContext {
-        ToolContext {
-            cwd: dir.path().to_path_buf(),
-        }
+        ToolContext::new(dir.path())
     }
 
     /// Writes `original` to a file, runs one edit on it, and returns the tool
@@ -394,5 +407,41 @@ mod tests {
             "edit src/main.rs"
         );
         assert_eq!(EditTool.summarize(&json!("garbage")), "edit ?");
+    }
+
+    #[tokio::test]
+    async fn does_nothing_once_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "old\n").unwrap();
+        let ctx = context(&dir);
+        ctx.cancel.cancel();
+        let output = EditTool
+            .call(
+                json!({ "path": "a.txt", "old_string": "old", "new_string": "new" }),
+                &ctx,
+            )
+            .await;
+        assert_eq!(output, ToolOutput::cancelled());
+        assert_eq!(std::fs::read(&file).unwrap(), b"old\n");
+    }
+
+    #[test]
+    fn access_is_a_write_of_the_normalized_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(&dir);
+        assert_eq!(
+            EditTool.access(&json!({ "path": "a/b/../../c.txt" }), &ctx),
+            Access::Write {
+                path: dir.path().join("c.txt")
+            }
+        );
+        for malformed in [json!({}), json!({ "path": false }), json!(7)] {
+            assert_eq!(
+                EditTool.access(&malformed, &ctx),
+                Access::Unknown,
+                "{malformed}"
+            );
+        }
     }
 }

@@ -2699,6 +2699,7 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
+ "tokio-util",
  "yular-protocol",
  "yular-providers",
  "yular-tools",
@@ -2714,6 +2715,7 @@ version = "0.0.1"
 dependencies = [
  "serde",
  "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -2750,6 +2752,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-util",
  "yular-protocol",
 ]
 

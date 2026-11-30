@@ -226,7 +226,7 @@ mod tests {
         use yular_providers::{
             Completion, EventStream, Provider, ProviderError, Request, StreamEvent,
         };
-        use yular_tools::{Tool, ToolContext, ToolOutput};
+        use yular_tools::{Access, Tool, ToolContext, ToolOutput};
 
         use super::*;
         use crate::approval::testing::ScriptedLines;
@@ -264,6 +264,9 @@ mod tests {
             }
             fn summarize(&self, input: &Value) -> String {
                 format!("write {}", input["path"].as_str().unwrap_or("?"))
+            }
+            fn access(&self, _: &Value, _: &ToolContext) -> Access {
+                Access::Unknown
             }
             async fn call(&self, _: Value, _: &ToolContext) -> ToolOutput {
                 ToolOutput::ok("written")

@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::StreamExt;
+use tokio_util::sync::CancellationToken;
 use yular_protocol::{
     AgentEvent, ApprovalDecision, ApprovalRequest, ContentBlock, Message, Role, StopReason,
     ToolResult, ToolSpec, ToolUse, Usage,
@@ -143,6 +144,10 @@ impl Agent {
         approver: &dyn Approver,
     ) -> Result<TurnOutcome, AgentError> {
         self.add_user_input(input);
+        // One token for the whole turn, handed to every tool call. Nothing
+        // cancels it yet; interrupting a turn will, and the tools already
+        // know how to stop when it does.
+        let cancel = CancellationToken::new();
 
         let mut usage = Usage::default();
         let mut steps = 0;
@@ -175,7 +180,9 @@ impl Agent {
                 // future is dropped while a tool or an approval is pending.
                 let mut results = Vec::with_capacity(tool_uses.len());
                 for tool_use in &tool_uses {
-                    let result = self.handle_tool_use(tool_use, sink, approver).await;
+                    let result = self
+                        .handle_tool_use(tool_use, sink, approver, &cancel)
+                        .await;
                     emit_tool_call_finished(sink, &result);
                     results.push(result);
                 }
@@ -275,6 +282,7 @@ impl Agent {
         tool_use: &ToolUse,
         sink: &dyn EventSink,
         approver: &dyn Approver,
+        cancel: &CancellationToken,
     ) -> ToolResult {
         let Some(tool) = self.find_tool(&tool_use.name) else {
             return error_result(tool_use, self.unknown_tool_message(&tool_use.name));
@@ -301,6 +309,7 @@ impl Agent {
         });
         let context = ToolContext {
             cwd: self.config.cwd.clone(),
+            cancel: cancel.clone(),
         };
         let output = tool.call(tool_use.input.clone(), &context).await;
         ToolResult {

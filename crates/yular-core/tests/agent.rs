@@ -14,7 +14,7 @@ use yular_protocol::{
     ToolResult, ToolSpec, ToolUse, Usage,
 };
 use yular_providers::{Completion, EventStream, Provider, ProviderError, Request, StreamEvent};
-use yular_tools::{Tool, ToolContext, ToolOutput};
+use yular_tools::{Access, Tool, ToolContext, ToolOutput};
 
 // ---------------------------------------------------------------------------
 // Fakes
@@ -116,6 +116,10 @@ impl Tool for FakeTool {
 
     fn summarize(&self, input: &Value) -> String {
         format!("{} {}", self.name, input["path"].as_str().unwrap_or("?"))
+    }
+
+    fn access(&self, _input: &Value, _ctx: &ToolContext) -> Access {
+        Access::Unknown
     }
 
     async fn call(&self, input: Value, ctx: &ToolContext) -> ToolOutput {
@@ -428,7 +432,8 @@ async fn a_read_only_tool_runs_without_approval() {
     let calls = read.calls();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].0, json!({ "path": "a.txt" }));
-    assert_eq!(calls[0].1, ToolContext { cwd: test_cwd() });
+    assert_eq!(calls[0].1.cwd, test_cwd());
+    assert!(!calls[0].1.cancel.is_cancelled());
 
     assert_eq!(
         sink.take(),
