@@ -24,11 +24,13 @@ use yular_providers::{OpenAiProvider, Provider, ProviderError, Request, StreamEv
 
 const SUCCESS_PAGE: &str = "signed in";
 const FAILURE_PAGE: &str = "sign-in failed";
+const WRONG_ATTEMPT_PAGE: &str = "not this sign-in";
 
 fn pages() -> BrowserPages {
     BrowserPages {
         success: SUCCESS_PAGE.to_owned(),
         failure: FAILURE_PAGE.to_owned(),
+        wrong_attempt: WRONG_ATTEMPT_PAGE.to_owned(),
     }
 }
 
@@ -73,18 +75,8 @@ async fn successful_sign_in(
     HashMap<String, String>,
     (u16, String),
 ) {
-    let issuer = mock.issuer();
-    let server = &mock.server;
     sign_in_with(mock, store, |params| async move {
-        let id_token = sign(&id_claims(&issuer, ISSUED_CLIENT_ID, &params["nonce"]));
-        let response = token_response(&id_token, "access-1", "refresh-1", scope);
-        Mock::given(method("POST"))
-            .and(path("/api/accounts/oauth/token"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(response))
-            // Each sign-in gets a token for its own nonce.
-            .up_to_n_times(1)
-            .mount(server)
-            .await;
+        answer_code_exchange(mock, &params["nonce"], scope).await;
         let mut back = vec![("code", "the-code"), ("state", params["state"].as_str())];
         if params["client_id"] == "dynamic_agent_client" {
             back.push(("client_id", ISSUED_CLIENT_ID));
@@ -93,6 +85,30 @@ async fn successful_sign_in(
         return_to(&params["redirect_uri"], &back).await
     })
     .await
+}
+
+/// Makes the mock answer the next code exchange with valid tokens for
+/// `nonce`.
+async fn answer_code_exchange(mock: &MockSignIn, nonce: &str, scope: &str) {
+    let id_token = sign(&id_claims(&mock.issuer(), ISSUED_CLIENT_ID, nonce));
+    let response = token_response(&id_token, "access-1", "refresh-1", scope);
+    Mock::given(method("POST"))
+        .and(path("/api/accounts/oauth/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(response))
+        // Each sign-in gets a token for its own nonce.
+        .up_to_n_times(1)
+        .mount(&mock.server)
+        .await;
+}
+
+/// The callback parameters OpenAI's redirect brings on a first sign-in.
+fn real_callback(state: &str) -> Vec<(&str, &str)> {
+    vec![
+        ("code", "the-code"),
+        ("state", state),
+        ("client_id", ISSUED_CLIENT_ID),
+        ("scope", ALL_SCOPES),
+    ]
 }
 
 fn new_store() -> (tempfile::TempDir, CredentialStore) {
@@ -282,36 +298,142 @@ async fn a_declined_sign_in_exchanges_nothing_and_saves_nothing() {
 }
 
 #[tokio::test]
-async fn a_callback_with_the_wrong_state_is_rejected_before_anything_else() {
+async fn a_callback_with_the_wrong_state_is_ignored_and_the_sign_in_continues() {
     let mock = MockSignIn::start().await;
     let (_dir, store) = new_store();
+    // The browser below borrows the mock; `async move` moves only this
+    // reference into it.
+    let mock_ref = &mock;
 
-    let (outcome, _, _) = sign_in_with(&mock, &store, |params| async move {
-        // Another browser tab, or an attacker, sends a code.
-        let other = return_to(
-            &params["redirect_uri"].replace("/auth/callback", "/favicon.ico"),
-            &[],
-        )
-        .await;
+    let (outcome, _, page) = sign_in_with(&mock, &store, |params| async move {
+        let redirect = params["redirect_uri"].as_str();
+        let other = return_to(&redirect.replace("/auth/callback", "/favicon.ico"), &[]).await;
         assert_eq!(other.0, 404);
-        return_to(
-            &params["redirect_uri"],
-            &[
-                ("code", "c"),
+        // Another browser tab, a web page or a local process sends requests
+        // to the callback address: a forged code, a forged cancellation and
+        // one without any state. None of them may end the sign-in.
+        for stray in [
+            vec![
+                ("code", "forged"),
                 ("state", "forged"),
                 ("client_id", ISSUED_CLIENT_ID),
             ],
-        )
-        .await
+            vec![("error", "access_denied"), ("state", "forged")],
+            vec![("code", "forged")],
+        ] {
+            assert_eq!(
+                return_to(redirect, &stray).await,
+                (400, WRONG_ATTEMPT_PAGE.to_owned()),
+                "{stray:?}"
+            );
+        }
+        // Then the real browser comes back.
+        answer_code_exchange(mock_ref, &params["nonce"], ALL_SCOPES).await;
+        return_to(redirect, &real_callback(&params["state"])).await
     })
     .await;
 
     assert!(
-        matches!(outcome, Err(SignInError::StateMismatch)),
+        matches!(outcome, Ok(SignInOutcome::SignedIn { .. })),
         "{outcome:?}"
     );
-    assert!(mock.token_forms().await.is_empty());
-    assert!(!store.credentials_path().exists());
+    assert_eq!(page, (200, SUCCESS_PAGE.to_owned()));
+    // Only the real code was exchanged.
+    let forms = mock.token_forms().await;
+    assert_eq!(forms.len(), 1);
+    assert_eq!(forms[0]["code"], "the-code");
+}
+
+#[tokio::test]
+async fn the_real_callback_is_handled_only_once() {
+    let mock = MockSignIn::start().await;
+    let (_dir, store) = new_store();
+    let attempt = SignInAttempt::start(store.clone(), endpoints(&mock))
+        .await
+        .unwrap();
+    let params = query(attempt.authorization_url());
+    answer_code_exchange(&mock, &params["nonce"], ALL_SCOPES).await;
+    let waiting =
+        tokio::spawn(async move { attempt.finish(Duration::from_secs(30), &pages()).await });
+
+    let callback =
+        reqwest::Url::parse_with_params(&params["redirect_uri"], &real_callback(&params["state"]))
+            .unwrap();
+    assert_eq!(reqwest::get(callback.clone()).await.unwrap().status(), 200);
+    assert!(waiting.await.unwrap().is_ok());
+
+    // The listener is gone once the sign-in is complete: the same callback
+    // again reaches nothing, and nothing is exchanged a second time.
+    assert!(reqwest::get(callback).await.is_err());
+    assert_eq!(mock.token_forms().await.len(), 1);
+}
+
+/// Opens a raw connection to the listener and sends `bytes`, ignoring
+/// errors: the listener may close the connection before reading it all.
+async fn send_raw(redirect_uri: &str, bytes: &[u8]) -> tokio::net::TcpStream {
+    use tokio::io::AsyncWriteExt;
+    let url = reqwest::Url::parse(redirect_uri).unwrap();
+    let address = (url.host_str().unwrap(), url.port().unwrap());
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    let _ = stream.write_all(bytes).await;
+    stream
+}
+
+#[tokio::test]
+async fn broken_requests_neither_crash_nor_stop_the_listener() {
+    let mock = MockSignIn::start().await;
+    let (_dir, store) = new_store();
+    // The browser below borrows the mock; `async move` moves only this
+    // reference into it.
+    let mock_ref = &mock;
+
+    let started = std::time::Instant::now();
+    let (outcome, _, page) = sign_in_with(&mock, &store, |params| async move {
+        let redirect = params["redirect_uri"].as_str();
+        let state = params["state"].as_str();
+        // A client that connects and sends nothing, kept open throughout.
+        let _silent = send_raw(redirect, b"").await;
+        // A request head far larger than the listener reads.
+        let mut huge = b"GET /auth/callback?code=x&pad=".to_vec();
+        huge.extend(std::iter::repeat_n(b'a', 200 * 1024));
+        let _huge = send_raw(redirect, &huge).await;
+        // Malformed request lines, including ones that carry the real state.
+        let malformed: Vec<Vec<u8>> = vec![
+            b"\r\n\r\n".to_vec(),
+            b"NOT-HTTP\r\n\r\n".to_vec(),
+            b"GET\r\n\r\n".to_vec(),
+            format!("POST /auth/callback?code=x&state={state} HTTP/1.1\r\n\r\n").into_bytes(),
+            format!("GET auth/callback?code=x&state={state} HTTP/1.1\r\n\r\n").into_bytes(),
+            format!("GET http://evil.example/auth/callback?state={state} HTTP/1.1\r\n\r\n")
+                .into_bytes(),
+            b"GET /\xff\xfe%zz?state=\xc3 HTTP/1.1\r\n\r\n".to_vec(),
+            b"GET /auth/callback?state=%ff%fe HTTP/1.1\r\n\r\n".to_vec(),
+        ];
+        let mut open = Vec::new();
+        for request in &malformed {
+            open.push(send_raw(redirect, request).await);
+        }
+        // The real callback still gets through, without waiting for the
+        // silent client's read to time out.
+        answer_code_exchange(mock_ref, &params["nonce"], ALL_SCOPES).await;
+        return_to(redirect, &real_callback(state)).await
+    })
+    .await;
+
+    assert!(
+        matches!(outcome, Ok(SignInOutcome::SignedIn { .. })),
+        "{outcome:?}"
+    );
+    assert_eq!(page, (200, SUCCESS_PAGE.to_owned()));
+    // Well under the listener's 5-second read timeout for one connection.
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
+    let forms = mock.token_forms().await;
+    assert_eq!(forms.len(), 1);
+    assert_eq!(forms[0]["code"], "the-code");
 }
 
 #[tokio::test]
@@ -323,6 +445,31 @@ async fn a_registration_without_an_issued_client_id_is_incomplete() {
         return_to(
             &params["redirect_uri"],
             &[("code", "c"), ("state", &params["state"])],
+        )
+        .await
+    })
+    .await;
+
+    assert!(
+        matches!(outcome, Err(SignInError::RegistrationIncomplete)),
+        "{outcome:?}"
+    );
+    assert!(mock.token_forms().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_registration_that_returns_the_dynamic_client_id_is_incomplete() {
+    let mock = MockSignIn::start().await;
+    let (_dir, store) = new_store();
+
+    let (outcome, _, _) = sign_in_with(&mock, &store, |params| async move {
+        return_to(
+            &params["redirect_uri"],
+            &[
+                ("code", "c"),
+                ("state", &params["state"]),
+                ("client_id", "dynamic_agent_client"),
+            ],
         )
         .await
     })
@@ -446,6 +593,28 @@ async fn an_id_token_that_fails_validation_saves_nothing() {
             false,
         ),
         ("bad signature", Box::new(|_| {}), true),
+        (
+            "missing expiry",
+            Box::new(|c| {
+                c.as_object_mut().unwrap().remove("exp");
+            }),
+            false,
+        ),
+        (
+            "missing issuer",
+            Box::new(|c| {
+                c.as_object_mut().unwrap().remove("iss");
+            }),
+            false,
+        ),
+        (
+            "missing audience",
+            Box::new(|c| {
+                c.as_object_mut().unwrap().remove("aud");
+            }),
+            false,
+        ),
+        ("empty subject", Box::new(|c| c["sub"] = json!("")), false),
     ];
     for (name, tamper, break_signature) in cases {
         let (outcome, store, _dir) = sign_in_with_id_token(tamper, break_signature).await;
@@ -455,6 +624,299 @@ async fn an_id_token_that_fails_validation_saves_nothing() {
         );
         assert!(!store.credentials_path().exists(), "{name}");
     }
+}
+
+/// Signs in once against `mock`, answering the code exchange with the ID
+/// token that `id_token` makes from the attempt's nonce. Returns the
+/// outcome and whether a credentials file was written.
+async fn sign_in_returning(
+    mock: &MockSignIn,
+    id_token: impl FnOnce(&str) -> String + Send + 'static,
+) -> (Result<SignInOutcome, SignInError>, bool) {
+    let (_dir, store) = new_store();
+    let server = &mock.server;
+    let (outcome, _, _) = sign_in_with(mock, &store, |params| async move {
+        let token = id_token(&params["nonce"]);
+        Mock::given(method("POST"))
+            .and(path("/api/accounts/oauth/token"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(token_response(&token, "a", "r", ALL_SCOPES)),
+            )
+            .mount(server)
+            .await;
+        return_to(&params["redirect_uri"], &real_callback(&params["state"])).await
+    })
+    .await;
+    (outcome, store.credentials_path().exists())
+}
+
+/// Base64url without padding, as JWTs encode their parts.
+fn b64(bytes: &[u8]) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+#[tokio::test]
+async fn only_the_advertised_signature_algorithm_is_accepted() {
+    use jsonwebtoken::{Algorithm, Header};
+    let header = |alg, kid: Option<&str>| Header {
+        alg,
+        kid: kid.map(str::to_owned),
+        ..Header::default()
+    };
+    type MakeToken = Box<dyn FnOnce(&str, &str) -> String + Send>;
+    let cases: Vec<(&str, MakeToken)> = vec![
+        (
+            "HS256 signed with the public key",
+            Box::new(move |issuer, nonce| {
+                sign_with(
+                    &header(Algorithm::HS256, Some(KEY_ID)),
+                    &id_claims(issuer, ISSUED_CLIENT_ID, nonce),
+                )
+            }),
+        ),
+        (
+            "alg none",
+            Box::new(|issuer, nonce| {
+                let head = json!({ "alg": "none", "typ": "JWT", "kid": KEY_ID });
+                let claims = id_claims(issuer, ISSUED_CLIENT_ID, nonce);
+                format!(
+                    "{}.{}.",
+                    b64(head.to_string().as_bytes()),
+                    b64(claims.to_string().as_bytes())
+                )
+            }),
+        ),
+        (
+            // A real RSA signature with the right key, but not with the
+            // algorithm OpenAI advertises.
+            "RS512",
+            Box::new(move |issuer, nonce| {
+                sign_with(
+                    &header(Algorithm::RS512, Some(KEY_ID)),
+                    &id_claims(issuer, ISSUED_CLIENT_ID, nonce),
+                )
+            }),
+        ),
+        (
+            // The key set holds a single key, so the old code used it.
+            "missing key ID",
+            Box::new(move |issuer, nonce| {
+                sign_with(
+                    &header(Algorithm::RS256, None),
+                    &id_claims(issuer, ISSUED_CLIENT_ID, nonce),
+                )
+            }),
+        ),
+        (
+            "unknown key ID",
+            Box::new(move |issuer, nonce| {
+                sign_with(
+                    &header(Algorithm::RS256, Some("another-key")),
+                    &id_claims(issuer, ISSUED_CLIENT_ID, nonce),
+                )
+            }),
+        ),
+    ];
+    for (name, make_token) in cases {
+        let mock = MockSignIn::start().await;
+        let issuer = mock.issuer();
+        let (outcome, stored) =
+            sign_in_returning(&mock, move |nonce| make_token(&issuer, nonce)).await;
+        assert!(
+            matches!(outcome, Err(SignInError::IdToken(_))),
+            "{name}: {outcome:?}"
+        );
+        assert!(!stored, "{name}");
+        // A readable algorithm that is not allowed is named as the reason.
+        if name.starts_with("HS256") || name == "RS512" {
+            assert!(
+                outcome
+                    .unwrap_err()
+                    .to_string()
+                    .contains("yular does not accept"),
+                "{name}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_broken_or_hostile_key_set_or_discovery_document_stores_nothing() {
+    let shared_secret_key_set = json!({ "keys": [{
+        "kty": "oct", "kid": KEY_ID, "alg": "HS256",
+        "k": b64(TEST_KEY_MODULUS.as_bytes()),
+    }] });
+    // (case, discovery answer, key set answer, whether the token uses HS256)
+    let cases: Vec<(
+        &str,
+        Option<ResponseTemplate>,
+        Option<ResponseTemplate>,
+        bool,
+    )> = vec![
+        (
+            "key set unreachable",
+            None,
+            Some(ResponseTemplate::new(503)),
+            false,
+        ),
+        (
+            "key set missing",
+            None,
+            Some(ResponseTemplate::new(404)),
+            false,
+        ),
+        (
+            "key set not JSON",
+            None,
+            Some(ResponseTemplate::new(200).set_body_string("<html>")),
+            false,
+        ),
+        (
+            "key set of the wrong shape",
+            None,
+            Some(ResponseTemplate::new(200).set_body_json(json!({ "keys": "none" }))),
+            false,
+        ),
+        (
+            "empty key set",
+            None,
+            Some(ResponseTemplate::new(200).set_body_json(json!({ "keys": [] }))),
+            false,
+        ),
+        (
+            // The key ID names a shared secret: an RSA-signed token must not
+            // be checked with it...
+            "shared secret in the key set, RS256 token",
+            None,
+            Some(ResponseTemplate::new(200).set_body_json(shared_secret_key_set.clone())),
+            false,
+        ),
+        (
+            // ...and an HMAC token signed with that secret must not pass.
+            "shared secret in the key set, HS256 token",
+            None,
+            Some(ResponseTemplate::new(200).set_body_json(shared_secret_key_set)),
+            true,
+        ),
+        (
+            "discovery unreachable",
+            Some(ResponseTemplate::new(500)),
+            None,
+            false,
+        ),
+        (
+            "discovery not JSON",
+            Some(ResponseTemplate::new(200).set_body_string("{")),
+            None,
+            false,
+        ),
+        (
+            "discovery without a key set",
+            Some(ResponseTemplate::new(200).set_body_json(json!({ "issuer": "x" }))),
+            None,
+            false,
+        ),
+    ];
+    for (name, discovery, keys, hmac) in cases {
+        let mock = MockSignIn::start().await;
+        if let Some(response) = discovery {
+            mock.on_discovery(response).await;
+        }
+        if let Some(response) = keys {
+            mock.on_key_set(response).await;
+        }
+        let issuer = mock.issuer();
+        let (outcome, stored) = sign_in_returning(&mock, move |nonce| {
+            let alg = if hmac {
+                jsonwebtoken::Algorithm::HS256
+            } else {
+                jsonwebtoken::Algorithm::RS256
+            };
+            let header = jsonwebtoken::Header {
+                alg,
+                kid: Some(KEY_ID.to_owned()),
+                ..jsonwebtoken::Header::default()
+            };
+            sign_with(&header, &id_claims(&issuer, ISSUED_CLIENT_ID, nonce))
+        })
+        .await;
+        assert!(
+            matches!(
+                outcome,
+                Err(SignInError::IdToken(_)
+                    | SignInError::Protocol(_)
+                    | SignInError::TokenRequest(_))
+            ),
+            "{name}: {outcome:?}"
+        );
+        assert!(!stored, "{name}");
+    }
+}
+
+/// Signs in once, answering the code exchange with `body` as it is.
+async fn sign_in_with_token_response(
+    body: impl FnOnce(&str, &str) -> Value + Send + 'static,
+) -> (Result<SignInOutcome, SignInError>, bool) {
+    let mock = MockSignIn::start().await;
+    let (_dir, store) = new_store();
+    let issuer = mock.issuer();
+    let server = &mock.server;
+    let (outcome, _, _) = sign_in_with(&mock, &store, |params| async move {
+        let id_token = sign(&id_claims(&issuer, ISSUED_CLIENT_ID, &params["nonce"]));
+        Mock::given(method("POST"))
+            .and(path("/api/accounts/oauth/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body(&id_token, &issuer)))
+            .mount(server)
+            .await;
+        return_to(&params["redirect_uri"], &real_callback(&params["state"])).await
+    })
+    .await;
+    (outcome, store.credentials_path().exists())
+}
+
+#[tokio::test]
+async fn an_absurd_expires_in_is_refused_not_a_panic() {
+    let (outcome, stored) = sign_in_with_token_response(|id_token, _| {
+        let mut body = token_response(id_token, "a", "r", ALL_SCOPES);
+        body["expires_in"] = json!(u64::MAX);
+        body
+    })
+    .await;
+    assert!(
+        matches!(&outcome, Err(SignInError::Protocol(reason)) if reason.contains("expires_in")),
+        "{outcome:?}"
+    );
+    assert!(!stored);
+}
+
+#[tokio::test]
+async fn a_token_in_a_wrongly_typed_field_is_not_quoted_in_the_error() {
+    let (outcome, stored) = sign_in_with_token_response(|id_token, _| {
+        let mut body = token_response(id_token, "a", "r", ALL_SCOPES);
+        // A token where a number belongs.
+        body["expires_in"] = json!("leaked-token-1");
+        body
+    })
+    .await;
+    let error = outcome.unwrap_err();
+    assert!(matches!(error, SignInError::Protocol(_)), "{error:?}");
+    assert!(!error.to_string().contains("leaked-token-1"), "{error}");
+    assert!(!format!("{error:?}").contains("leaked-token-1"));
+    assert!(!stored);
+
+    let (outcome, _) = sign_in_with_token_response(|id_token, _| {
+        let mut body = token_response(id_token, "a", "r", ALL_SCOPES);
+        body["scope"] = json!(["leaked-token-2"]);
+        body
+    })
+    .await;
+    let error = outcome.unwrap_err();
+    assert!(
+        !format!("{error} {error:?}").contains("leaked-token-2"),
+        "{error}"
+    );
 }
 
 #[tokio::test]
@@ -535,6 +997,82 @@ async fn no_answer_from_the_browser_times_out() {
     let attempt = SignInAttempt::start(store, endpoints(&mock)).await.unwrap();
     let outcome = attempt.finish(Duration::from_millis(200), &pages()).await;
     assert!(matches!(outcome, Err(SignInError::TimedOut)), "{outcome:?}");
+}
+
+// ----- The discovery document --------------------------------------------------
+
+#[tokio::test]
+async fn a_key_set_address_off_the_issuer_is_never_contacted() {
+    let mock = MockSignIn::start().await;
+    // Another server that would serve perfectly good keys.
+    let elsewhere = MockSignIn::start().await;
+    let mut document = discovery_document(&mock.issuer());
+    document["jwks_uri"] = json!(format!("{}/.well-known/jwks.json", elsewhere.issuer()));
+    mock.on_discovery(ResponseTemplate::new(200).set_body_json(document))
+        .await;
+    let (_dir, store) = new_store();
+
+    let (outcome, _, page) = successful_sign_in(&mock, &store, ALL_SCOPES).await;
+
+    assert!(
+        matches!(&outcome, Err(SignInError::Protocol(reason)) if reason.contains("key set address")),
+        "{outcome:?}"
+    );
+    assert_eq!(page, (200, FAILURE_PAGE.to_owned()));
+    assert!(!store.credentials_path().exists());
+    assert_eq!(elsewhere.request_count().await, 0);
+}
+
+#[tokio::test]
+async fn a_discovery_document_naming_another_issuer_is_refused() {
+    let mock = MockSignIn::start().await;
+    // The document, and an ID token that agrees with it, name another
+    // issuer. Without the pin, the token's issuer would be checked against
+    // the document's and pass.
+    let other_issuer = "https://auth.evil.example";
+    let mut document = discovery_document(&mock.issuer());
+    document["issuer"] = json!(other_issuer);
+    mock.on_discovery(ResponseTemplate::new(200).set_body_json(document))
+        .await;
+
+    let (outcome, stored) = sign_in_returning(&mock, move |nonce| {
+        sign(&id_claims(other_issuer, ISSUED_CLIENT_ID, nonce))
+    })
+    .await;
+
+    assert!(
+        matches!(&outcome, Err(SignInError::Protocol(reason)) if reason.contains("issuer")),
+        "{outcome:?}"
+    );
+    assert!(!stored);
+}
+
+#[tokio::test]
+async fn a_revocation_endpoint_off_the_issuer_is_never_sent_the_token() {
+    let mock = MockSignIn::start().await;
+    let elsewhere = MockSignIn::start().await;
+    let (_dir, store) = new_store();
+    write_credentials(&store, &mock, now());
+    let mut document = discovery_document(&mock.issuer());
+    document["revocation_endpoint"] = json!(format!("{}/oauth/revoke", elsewhere.issuer()));
+    mock.on_discovery(ResponseTemplate::new(200).set_body_json(document))
+        .await;
+
+    let outcome = sign_out(&store, &endpoints(&mock), false).await.unwrap();
+
+    assert!(
+        matches!(
+            &outcome,
+            SignOutOutcome::SignedOut { revocation_error: Some(reason) }
+                if reason.contains("revocation endpoint")
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(elsewhere.request_count().await, 0);
+    assert!(mock.forms("/oauth/revoke").await.is_empty());
+    // The tokens are removed locally all the same.
+    let text = std::fs::read_to_string(store.credentials_path()).unwrap();
+    assert!(!text.contains("refresh-old"));
 }
 
 // ----- Using the sign-in -----------------------------------------------------
@@ -774,6 +1312,99 @@ async fn a_temporary_refresh_failure_keeps_the_credentials() {
     );
 }
 
+#[tokio::test]
+async fn a_refresh_with_an_absurd_or_wrongly_typed_answer_keeps_the_old_tokens() {
+    for (expires_in, secret) in [
+        (json!(u64::MAX), None),
+        (json!("leaked-access-token"), Some("leaked-access-token")),
+    ] {
+        let mock = MockSignIn::start().await;
+        let (_dir, store) = new_store();
+        write_credentials(&store, &mock, now() - 7200);
+        mock.on_refresh(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "access-new", "refresh_token": "refresh-new",
+            "token_type": "Bearer", "expires_in": expires_in, "scope": ALL_SCOPES,
+        })))
+        .await;
+        mount_responses(&mock, completed_hello()).await;
+        let provider = provider(session(&store, &mock));
+
+        let error = run(&provider).await.unwrap_err();
+
+        assert!(matches!(error, ProviderError::Protocol(_)), "{error:?}");
+        if let Some(secret) = secret {
+            assert!(!format!("{error} {error:?}").contains(secret), "{error}");
+        }
+        assert!(mock.responses_requests().await.is_empty());
+        assert_eq!(
+            saved(&store)["openai_chatgpt"]["tokens"]["refresh_token"],
+            "refresh-old"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_running_session_does_not_refresh_another_accounts_sign_in() {
+    let mock = MockSignIn::start().await;
+    let (_dir, store) = new_store();
+    write_credentials(&store, &mock, now() - 7200);
+    let provider = provider(session(&store, &mock));
+    // Meanwhile, another terminal signed in to another account.
+    let mut other = credentials_file(
+        &mock.issuer(),
+        "access-other",
+        "refresh-other",
+        now() - 7200,
+    );
+    other["openai_chatgpt"]["subject"] = json!("another-user");
+    std::fs::write(store.credentials_path(), other.to_string()).unwrap();
+    mock.on_refresh(refreshed()).await;
+    mount_responses(&mock, completed_hello()).await;
+
+    let error = run(&provider).await.unwrap_err();
+
+    assert!(matches!(error, ProviderError::Auth(_)), "{error:?}");
+    assert!(mock.token_forms().await.is_empty());
+    assert!(mock.responses_requests().await.is_empty());
+    // The other account's sign-in is left as it was.
+    assert_eq!(saved(&store), other);
+}
+
+#[tokio::test]
+async fn a_sign_in_that_lost_the_plan_permission_is_not_used() {
+    // Lost in another process (found when the file is read again before a
+    // refresh), or lost in this process's own refresh.
+    for in_refresh in [false, true] {
+        let mock = MockSignIn::start().await;
+        let (_dir, store) = new_store();
+        write_credentials(&store, &mock, now() - 7200);
+        let provider = provider(session(&store, &mock));
+        if in_refresh {
+            mock.on_refresh(ResponseTemplate::new(200).set_body_json(json!({
+                "access_token": "access-new", "refresh_token": "refresh-new",
+                "token_type": "Bearer", "expires_in": 3600, "scope": IDENTITY_SCOPES,
+            })))
+            .await;
+        } else {
+            let mut file =
+                credentials_file(&mock.issuer(), "access-mid", "refresh-mid", now() - 7200);
+            file["openai_chatgpt"]["tokens"]["scopes"] = json!(["openid", "email"]);
+            std::fs::write(store.credentials_path(), file.to_string()).unwrap();
+            mock.on_refresh(refreshed()).await;
+        }
+        mount_responses(&mock, completed_hello()).await;
+
+        let error = run(&provider).await.unwrap_err();
+
+        assert!(
+            matches!(&error, ProviderError::Auth(m) if m.contains("ChatGPT plan")),
+            "in refresh: {in_refresh}: {error:?}"
+        );
+        assert!(mock.responses_requests().await.is_empty(), "{in_refresh}");
+        assert_eq!(mock.token_forms().await.len(), usize::from(in_refresh));
+    }
+}
+
 /// A refresh that succeeds with `access-new` and `refresh-new`.
 fn refreshed() -> ResponseTemplate {
     ResponseTemplate::new(200).set_body_json(json!({
@@ -963,7 +1594,12 @@ async fn signing_out_revokes_the_refresh_token_and_removes_the_tokens() {
 
     let outcome = sign_out(&store, &endpoints(&mock), false).await.unwrap();
 
-    assert_eq!(outcome, SignOutOutcome::SignedOut { revoked: true });
+    assert_eq!(
+        outcome,
+        SignOutOutcome::SignedOut {
+            revocation_error: None
+        }
+    );
     let forms = mock.forms("/oauth/revoke").await;
     assert_eq!(forms.len(), 1);
     assert_eq!(forms[0]["token"], "refresh-old");
@@ -1001,7 +1637,13 @@ async fn an_unconfirmed_revocation_still_removes_the_tokens() {
 
     let outcome = sign_out(&store, &endpoints(&mock), false).await.unwrap();
 
-    assert_eq!(outcome, SignOutOutcome::SignedOut { revoked: false });
+    assert!(
+        matches!(
+            &outcome,
+            SignOutOutcome::SignedOut { revocation_error: Some(reason) } if reason == "http_400"
+        ),
+        "{outcome:?}"
+    );
     let text = std::fs::read_to_string(store.credentials_path()).unwrap();
     assert!(!text.contains("refresh-old"));
 }

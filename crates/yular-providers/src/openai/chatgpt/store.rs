@@ -139,9 +139,25 @@ impl fmt::Debug for Tokens {
 }
 
 impl Tokens {
-    /// When the access token expires, in seconds since the Unix epoch.
-    pub(crate) fn expires_at(&self) -> u64 {
-        self.saved_at.saturating_add(self.expires_in)
+    /// When the access token expires, or `None` if `saved_at` and
+    /// `expires_in` add up to a time this computer cannot represent. Both
+    /// numbers come from outside (the server and the credentials file), so
+    /// the sum is checked rather than trusted.
+    pub(crate) fn expires_at(&self) -> Option<SystemTime> {
+        unix_time(self.saved_at.checked_add(self.expires_in)?)
+    }
+
+    /// Until when the refresh token can be used, estimated from the
+    /// documented lifetime; `None` if that time is out of range.
+    fn renewable_until(&self) -> Option<SystemTime> {
+        unix_time(self.saved_at)?.checked_add(REFRESH_TOKEN_LIFETIME)
+    }
+
+    /// Whether every time derived from these tokens can be represented.
+    /// Tokens for which it cannot are invalid data: they are neither saved
+    /// nor used, so no later time calculation can overflow and panic.
+    pub(crate) fn times_in_range(&self) -> bool {
+        self.expires_at().is_some() && self.renewable_until().is_some()
     }
 
     /// Whether the user allowed yular to use their ChatGPT plan. Without
@@ -149,6 +165,12 @@ impl Tokens {
     pub(crate) fn grants_plan_usage(&self) -> bool {
         self.scopes.iter().any(|scope| scope == PLAN_USAGE_SCOPE)
     }
+}
+
+/// A number of seconds since the Unix epoch as a time, or `None` if it is
+/// beyond what `SystemTime` can hold on this platform.
+fn unix_time(seconds: u64) -> Option<SystemTime> {
+    UNIX_EPOCH.checked_add(Duration::from_secs(seconds))
 }
 
 /// The current time in seconds since the Unix epoch.
@@ -259,14 +281,21 @@ impl CredentialStore {
         let file: CredentialFile =
             serde_json::from_str(&text).map_err(|err| StoreError::Corrupt {
                 path: path.clone(),
-                // serde_json's message names the line and column, never the
-                // content, so no token can end up in it.
-                reason: err.to_string(),
+                // The file holds tokens, so the reason says what is wrong and
+                // where, never what the file contains.
+                reason: super::json_error("the file", &err),
             })?;
         if file.version != FORMAT_VERSION {
             return Err(StoreError::Corrupt {
                 path,
                 reason: format!("unknown format version {}", file.version),
+            });
+        }
+        let tokens = file.openai_chatgpt.as_ref().and_then(|r| r.tokens.as_ref());
+        if tokens.is_some_and(|tokens| !tokens.times_in_range()) {
+            return Err(StoreError::Corrupt {
+                path,
+                reason: "a token's expiry time is out of range".to_owned(),
             });
         }
         Ok(file.openai_chatgpt)
@@ -323,12 +352,21 @@ impl CredentialStore {
         let state = match &record.tokens {
             None => SignInState::SignedOut,
             Some(tokens) if !tokens.grants_plan_usage() => SignInState::PlanUsageNotGranted,
-            Some(tokens) => SignInState::SignedIn {
-                access_token_expires_at: UNIX_EPOCH + Duration::from_secs(tokens.expires_at()),
-                renewable_until: tokens.refresh_token.as_ref().map(|_| {
-                    UNIX_EPOCH + Duration::from_secs(tokens.saved_at) + REFRESH_TOKEN_LIFETIME
-                }),
-            },
+            Some(tokens) => {
+                // `load` has checked that these times are in range; should
+                // that ever change, this is an error, not a panic.
+                let out_of_range = || StoreError::Corrupt {
+                    path: self.credentials_path(),
+                    reason: "a token's expiry time is out of range".to_owned(),
+                };
+                SignInState::SignedIn {
+                    access_token_expires_at: tokens.expires_at().ok_or_else(out_of_range)?,
+                    renewable_until: match tokens.refresh_token {
+                        Some(_) => Some(tokens.renewable_until().ok_or_else(out_of_range)?),
+                        None => None,
+                    },
+                }
+            }
         };
         Ok(Some(SignInSummary {
             email: record.email,
@@ -539,6 +577,59 @@ mod tests {
         let error = store.load().unwrap_err();
         assert!(matches!(error, StoreError::Corrupt { .. }));
         assert!(!error.to_string().contains("leak-me"));
+    }
+
+    #[test]
+    fn a_file_of_another_format_version_is_not_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CredentialStore::new(dir.path());
+        store.save(&record("a")).unwrap();
+        let text = std::fs::read_to_string(store.credentials_path())
+            .unwrap()
+            .replace("\"version\": 1", "\"version\": 2");
+        std::fs::write(store.credentials_path(), text).unwrap();
+        let error = store.load().unwrap_err();
+        assert!(error.to_string().contains("version 2"), "{error}");
+    }
+
+    #[test]
+    fn a_wrongly_typed_field_is_reported_without_its_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CredentialStore::new(dir.path());
+        store.save(&record("a")).unwrap();
+        // A token where a number belongs: serde_json would quote it.
+        let text = std::fs::read_to_string(store.credentials_path())
+            .unwrap()
+            .replace("\"expires_in\": 3600", "\"expires_in\": \"leak-me-token\"");
+        std::fs::write(store.credentials_path(), text).unwrap();
+        let error = store.load().unwrap_err();
+        assert!(matches!(error, StoreError::Corrupt { .. }));
+        assert!(!error.to_string().contains("leak-me-token"), "{error}");
+        assert!(store.summary().is_err());
+    }
+
+    #[test]
+    fn absurd_expiry_times_are_invalid_data_not_a_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CredentialStore::new(dir.path());
+        for (saved_at, expires_in) in [
+            (1_000, u64::MAX),
+            (u64::MAX, 1),
+            (1_000, u64::MAX / 2),
+            (u64::MAX - REFRESH_TOKEN_LIFETIME.as_secs() / 2, 0),
+        ] {
+            let mut absurd = record("a");
+            let tokens = absurd.tokens.as_mut().unwrap();
+            tokens.saved_at = saved_at;
+            tokens.expires_in = expires_in;
+            assert!(!tokens.times_in_range(), "{saved_at} + {expires_in}");
+            store.save(&absurd).unwrap();
+            assert!(
+                matches!(store.load(), Err(StoreError::Corrupt { .. })),
+                "{saved_at} + {expires_in}"
+            );
+            assert!(store.summary().is_err());
+        }
     }
 
     #[test]

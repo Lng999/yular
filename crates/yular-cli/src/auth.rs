@@ -14,7 +14,7 @@ use yular_providers::openai::chatgpt::{
 use crate::output::Printer;
 use crate::setup::{
     Environment, ProviderKind, SetupError, StoredSignIn, choose_provider, credential_store,
-    sign_in_endpoints, test_overrides,
+    opens_browser, sign_in_endpoints,
 };
 use crate::text;
 
@@ -42,7 +42,7 @@ pub async fn login(env: &Environment, printer: &Printer) -> ExitCode {
 
     let url = attempt.authorization_url().to_owned();
     printer.line(&text::sign_in_url(&url));
-    if env.get(test_overrides::NO_BROWSER).is_none() && webbrowser::open(&url).is_err() {
+    if opens_browser(env) && webbrowser::open(&url).is_err() {
         printer.line(text::BROWSER_NOT_OPENED);
     }
     printer.line(text::WAITING_FOR_BROWSER);
@@ -50,6 +50,7 @@ pub async fn login(env: &Environment, printer: &Printer) -> ExitCode {
     let pages = BrowserPages {
         success: text::BROWSER_PAGE_SUCCESS.to_owned(),
         failure: text::BROWSER_PAGE_FAILURE.to_owned(),
+        wrong_attempt: text::BROWSER_PAGE_WRONG_ATTEMPT.to_owned(),
     };
     match attempt.finish(SIGN_IN_TIMEOUT, &pages).await {
         Ok(SignInOutcome::SignedIn { email, first_time }) => {
@@ -80,7 +81,7 @@ pub async fn logout(env: &Environment, forget: bool, printer: &Printer) -> ExitC
     };
     match sign_out(&store, &sign_in_endpoints(env), forget).await {
         Ok(outcome) => {
-            printer.line(&text::signed_out(outcome, forget));
+            printer.line(&text::signed_out(&outcome, forget));
             ExitCode::SUCCESS
         }
         Err(error) => fail(printer, &format!("error: {}", text::store_error(&error))),

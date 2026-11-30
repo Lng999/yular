@@ -5,8 +5,12 @@
 //! Nothing here contacts the network beyond `127.0.0.1`.
 
 mod anthropic;
+// The sign-in tests point the binary at a mock through test variables that
+// only a debug build reads.
+#[cfg(debug_assertions)]
 mod chatgpt;
 mod openai;
+#[cfg(debug_assertions)]
 #[path = "../../../yular-providers/tests/support/sign_in.rs"]
 mod sign_in;
 mod support;
