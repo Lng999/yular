@@ -295,9 +295,7 @@ mod tests {
                     StreamEvent::TextDelta("I will write the file.".into()),
                     completed(
                         vec![
-                            ContentBlock::Text {
-                                text: "I will write the file.".into(),
-                            },
+                            ContentBlock::text("I will write the file."),
                             ContentBlock::ToolUse(ToolUse {
                                 id: "call_1".into(),
                                 name: "write".into(),
@@ -309,12 +307,7 @@ mod tests {
                 ],
                 vec![
                     StreamEvent::TextDelta("Done.".into()),
-                    completed(
-                        vec![ContentBlock::Text {
-                            text: "Done.".into(),
-                        }],
-                        StopReason::EndTurn,
-                    ),
+                    completed(vec![ContentBlock::text("Done.")], StopReason::EndTurn),
                 ],
             ])));
             let config = AgentConfig {

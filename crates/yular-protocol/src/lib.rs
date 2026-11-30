@@ -35,7 +35,7 @@ impl Message {
     pub fn user_text(text: impl Into<String>) -> Self {
         Self {
             role: Role::User,
-            content: vec![ContentBlock::Text { text: text.into() }],
+            content: vec![ContentBlock::text(text)],
         }
     }
 
@@ -52,7 +52,7 @@ impl Message {
         self.content
             .iter()
             .filter_map(|block| match block {
-                ContentBlock::Text { text } => Some(text.as_str()),
+                ContentBlock::Text { text, .. } => Some(text.as_str()),
                 _ => None,
             })
             .collect()
@@ -67,6 +67,14 @@ pub enum ContentBlock {
     Text {
         /// The text.
         text: String,
+        /// What the provider that produced this text needs to get back with
+        /// it on later requests, if anything (see [`ProviderMeta`]). Always
+        /// `None` for text the user wrote.
+        ///
+        /// Left out of the JSON when `None`, and `None` when missing, so
+        /// messages saved before this field existed still load.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        meta: Option<ProviderMeta>,
     },
     /// The model's reasoning. Only ever appears in assistant messages.
     Reasoning(Reasoning),
@@ -74,6 +82,33 @@ pub enum ContentBlock {
     ToolUse(ToolUse),
     /// The outcome of a tool call. Only in user messages.
     ToolResult(ToolResult),
+}
+
+impl ContentBlock {
+    /// A text block without provider metadata: the usual case, and the only
+    /// one for text the user wrote.
+    pub fn text(text: impl Into<String>) -> Self {
+        ContentBlock::Text {
+            text: text.into(),
+            meta: None,
+        }
+    }
+}
+
+/// Provider data attached to a text block.
+///
+/// Some providers want their earlier output sent back with details that have
+/// no place in yular's neutral model, such as the id they gave a message.
+/// `opaque` carries those details in the provider's own format. The rule is
+/// the same as for [`Reasoning`]: a provider uses `opaque` only when
+/// `provider` is its own id, and ignores it otherwise (the text itself is
+/// still sent).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProviderMeta {
+    /// The id of the provider that attached the data (see `Provider::id`).
+    pub provider: String,
+    /// The provider's data, meaningful only to that provider.
+    pub opaque: Value,
 }
 
 /// A block of model reasoning.
@@ -108,10 +143,39 @@ pub struct ToolUse {
 pub struct ToolResult {
     /// The id of the [`ToolUse`] this answers.
     pub tool_use_id: String,
-    /// What the tool returned, or an error message.
+    /// What the tool returned, or a message saying why there is no result.
     pub content: String,
-    /// Whether the call failed.
-    pub is_error: bool,
+    /// What happened to the call.
+    pub status: ToolStatus,
+}
+
+impl ToolResult {
+    /// Whether the call did not succeed, for whatever reason. This is what
+    /// providers with a single error flag send.
+    pub fn is_error(&self) -> bool {
+        self.status != ToolStatus::Ok
+    }
+}
+
+/// What happened to a tool call.
+///
+/// Every status except `Ok` means the model did not get what it asked for;
+/// the variants say why, so that front ends, saved sessions and providers can
+/// tell the cases apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolStatus {
+    /// The tool ran and succeeded.
+    Ok,
+    /// The tool ran and failed, or could not be run at all (an unknown tool,
+    /// malformed arguments).
+    Error,
+    /// The user or a permission rule refused the call.
+    Denied,
+    /// The model's response was cut off before the call could be made.
+    NotRun,
+    /// The user interrupted the turn before or while the call ran.
+    Cancelled,
 }
 
 /// How a tool is described to the model.
@@ -250,6 +314,37 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn tool_use(id: &str) -> ContentBlock {
+        ContentBlock::ToolUse(ToolUse {
+            id: id.into(),
+            name: "read".into(),
+            input: json!({}),
+        })
+    }
+
+    fn tool_result(id: &str) -> ContentBlock {
+        ContentBlock::ToolResult(ToolResult {
+            tool_use_id: id.into(),
+            content: "ok".into(),
+            status: ToolStatus::Ok,
+        })
+    }
+
+    fn reasoning() -> ContentBlock {
+        ContentBlock::Reasoning(Reasoning {
+            provider: "anthropic".into(),
+            text: "thinking".into(),
+            opaque: json!({ "signature": "abc" }),
+        })
+    }
+
+    fn assistant(content: Vec<ContentBlock>) -> Message {
+        Message {
+            role: Role::Assistant,
+            content,
+        }
+    }
+
     #[test]
     fn content_blocks_serialize_with_a_type_tag() {
         let block = ContentBlock::ToolUse(ToolUse {
@@ -264,22 +359,94 @@ mod tests {
     }
 
     #[test]
+    fn text_without_meta_leaves_the_field_out() {
+        assert_eq!(
+            serde_json::to_value(ContentBlock::text("hi")).unwrap(),
+            json!({ "type": "text", "text": "hi" })
+        );
+    }
+
+    #[test]
+    fn text_with_meta_serializes_it() {
+        let block = ContentBlock::Text {
+            text: "hi".into(),
+            meta: Some(ProviderMeta {
+                provider: "openai".into(),
+                opaque: json!({ "id": "msg_1" }),
+            }),
+        };
+        let value = serde_json::to_value(&block).unwrap();
+        assert_eq!(
+            value,
+            json!({ "type": "text", "text": "hi",
+                    "meta": { "provider": "openai", "opaque": { "id": "msg_1" } } })
+        );
+        assert_eq!(
+            serde_json::from_value::<ContentBlock>(value).unwrap(),
+            block
+        );
+    }
+
+    #[test]
+    fn text_saved_before_meta_existed_still_parses() {
+        let old = r#"{"type":"text","text":"hello"}"#;
+        assert_eq!(
+            serde_json::from_str::<ContentBlock>(old).unwrap(),
+            ContentBlock::text("hello")
+        );
+    }
+
+    #[test]
+    fn tool_status_serializes_in_snake_case() {
+        let statuses = [
+            (ToolStatus::Ok, "ok"),
+            (ToolStatus::Error, "error"),
+            (ToolStatus::Denied, "denied"),
+            (ToolStatus::NotRun, "not_run"),
+            (ToolStatus::Cancelled, "cancelled"),
+        ];
+        for (status, name) in statuses {
+            assert_eq!(serde_json::to_value(status).unwrap(), json!(name));
+        }
+        let result = ToolResult {
+            tool_use_id: "call_1".into(),
+            content: "no".into(),
+            status: ToolStatus::NotRun,
+        };
+        assert_eq!(
+            serde_json::to_value(&result).unwrap(),
+            json!({ "tool_use_id": "call_1", "content": "no", "status": "not_run" })
+        );
+    }
+
+    #[test]
+    fn only_ok_is_not_an_error() {
+        for status in [
+            ToolStatus::Error,
+            ToolStatus::Denied,
+            ToolStatus::NotRun,
+            ToolStatus::Cancelled,
+        ] {
+            let result = ToolResult {
+                tool_use_id: "1".into(),
+                content: String::new(),
+                status,
+            };
+            assert!(result.is_error(), "{status:?}");
+        }
+        let ok = ToolResult {
+            tool_use_id: "1".into(),
+            content: String::new(),
+            status: ToolStatus::Ok,
+        };
+        assert!(!ok.is_error());
+    }
+
+    #[test]
     fn messages_round_trip_through_json() {
         let message = Message {
             role: Role::Assistant,
-            content: vec![
-                ContentBlock::Reasoning(Reasoning {
-                    provider: "anthropic".into(),
-                    text: "thinking".into(),
-                    opaque: json!({ "signature": "abc" }),
-                }),
-                ContentBlock::Text { text: "hi".into() },
-                ContentBlock::ToolResult(ToolResult {
-                    tool_use_id: "call_1".into(),
-                    content: "ok".into(),
-                    is_error: false,
-                }),
-            ],
+            content: vec![reasoning(), ContentBlock::text("hi"), tool_result("call_1")],
         };
         let json = serde_json::to_string(&message).unwrap();
         assert_eq!(serde_json::from_str::<Message>(&json).unwrap(), message);
@@ -287,18 +454,11 @@ mod tests {
 
     #[test]
     fn message_helpers_pick_out_text_and_tool_uses() {
-        let message = Message {
-            role: Role::Assistant,
-            content: vec![
-                ContentBlock::Text { text: "a".into() },
-                ContentBlock::ToolUse(ToolUse {
-                    id: "1".into(),
-                    name: "read".into(),
-                    input: json!({}),
-                }),
-                ContentBlock::Text { text: "b".into() },
-            ],
-        };
+        let message = assistant(vec![
+            ContentBlock::text("a"),
+            tool_use("1"),
+            ContentBlock::text("b"),
+        ]);
         assert_eq!(message.text(), "ab");
         assert_eq!(message.tool_uses().count(), 1);
     }

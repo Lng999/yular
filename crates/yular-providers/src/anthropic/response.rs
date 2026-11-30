@@ -427,7 +427,7 @@ impl MessageAssembler {
         let (_, block) = self.open_blocks.remove(position);
 
         let finished = match block {
-            OpenBlock::Text { text } => ContentBlock::Text { text },
+            OpenBlock::Text { text } => ContentBlock::text(text),
             OpenBlock::ToolUse {
                 id,
                 name,

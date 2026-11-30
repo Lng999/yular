@@ -18,7 +18,7 @@ use futures::StreamExt;
 use tokio_util::sync::CancellationToken;
 use yular_protocol::{
     AgentEvent, ApprovalDecision, ApprovalRequest, ContentBlock, Message, Role, StopReason,
-    ToolResult, ToolSpec, ToolUse, Usage,
+    ToolResult, ToolSpec, ToolStatus, ToolUse, Usage,
 };
 use yular_providers::{Completion, Provider, ProviderError, Request, StreamEvent};
 use yular_tools::{Tool, ToolContext};
@@ -201,7 +201,7 @@ impl Agent {
                     .map(|tool_use| ToolResult {
                         tool_use_id: tool_use.id.clone(),
                         content: cut_off_message(&stop_reason),
-                        is_error: true,
+                        status: ToolStatus::NotRun,
                     })
                     .collect();
                 for result in &results {
@@ -229,7 +229,7 @@ impl Agent {
 
     /// Adds the user's input to the history, keeping roles alternating.
     fn add_user_input(&mut self, input: String) {
-        let text = ContentBlock::Text { text: input };
+        let text = ContentBlock::text(input);
         match self.history.last_mut() {
             // After a failed turn the history already ends with a user message
             // (the previous input, or tool results). Two user messages in a row
@@ -285,7 +285,11 @@ impl Agent {
         cancel: &CancellationToken,
     ) -> ToolResult {
         let Some(tool) = self.find_tool(&tool_use.name) else {
-            return error_result(tool_use, self.unknown_tool_message(&tool_use.name));
+            return ToolResult {
+                tool_use_id: tool_use.id.clone(),
+                content: self.unknown_tool_message(&tool_use.name),
+                status: ToolStatus::Error,
+            };
         };
 
         let summary = tool.summarize(&tool_use.input);
@@ -298,7 +302,11 @@ impl Agent {
                 input: tool_use.input.clone(),
             };
             if let ApprovalDecision::Deny { reason } = approver.approve(&request).await {
-                return error_result(tool_use, denied_message(reason.as_deref()));
+                return ToolResult {
+                    tool_use_id: tool_use.id.clone(),
+                    content: denied_message(reason.as_deref()),
+                    status: ToolStatus::Denied,
+                };
             }
         }
 
@@ -312,10 +320,18 @@ impl Agent {
             cancel: cancel.clone(),
         };
         let output = tool.call(tool_use.input.clone(), &context).await;
+        let status = if !output.is_error {
+            // A tool that finished despite being cancelled did its work.
+            ToolStatus::Ok
+        } else if cancel.is_cancelled() {
+            ToolStatus::Cancelled
+        } else {
+            ToolStatus::Error
+        };
         ToolResult {
             tool_use_id: tool_use.id.clone(),
             content: output.content,
-            is_error: output.is_error,
+            status,
         }
     }
 
@@ -348,7 +364,7 @@ fn emit_tool_call_finished(sink: &dyn EventSink, result: &ToolResult) {
     sink.emit(AgentEvent::ToolCallFinished {
         id: result.tool_use_id.clone(),
         content: result.content.clone(),
-        is_error: result.is_error,
+        is_error: result.is_error(),
     });
 }
 
@@ -356,14 +372,6 @@ fn tool_results_message(results: Vec<ToolResult>) -> Message {
     Message {
         role: Role::User,
         content: results.into_iter().map(ContentBlock::ToolResult).collect(),
-    }
-}
-
-fn error_result(tool_use: &ToolUse, content: String) -> ToolResult {
-    ToolResult {
-        tool_use_id: tool_use.id.clone(),
-        content,
-        is_error: true,
     }
 }
 

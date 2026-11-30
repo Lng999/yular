@@ -10,8 +10,10 @@ use std::collections::VecDeque;
 use eventsource_stream::{EventStreamError, Eventsource};
 use futures::StreamExt;
 use serde::Deserialize;
-use serde_json::Value;
-use yular_protocol::{ContentBlock, Message, Reasoning, Role, StopReason, ToolUse, Usage};
+use serde_json::{Value, json};
+use yular_protocol::{
+    ContentBlock, Message, ProviderMeta, Reasoning, Role, StopReason, ToolUse, Usage,
+};
 
 use crate::{Completion, EventStream, ProviderError, StreamEvent};
 
@@ -267,17 +269,18 @@ fn translate_item(item: &Value, content: &mut Vec<ContentBlock>) -> Result<bool,
     match item["type"].as_str() {
         Some("message") => {
             for part in item["content"].as_array().into_iter().flatten() {
-                let text = match part["type"].as_str() {
-                    Some("output_text") => part["text"].as_str(),
+                let (part_type, text) = match part["type"].as_str() {
+                    Some("output_text") => ("output_text", part["text"].as_str()),
                     Some("refusal") => {
                         refused = true;
-                        part["refusal"].as_str()
+                        ("refusal", part["refusal"].as_str())
                     }
-                    _ => None,
+                    _ => continue,
                 };
                 if let Some(text) = text.filter(|text| !text.is_empty()) {
                     content.push(ContentBlock::Text {
                         text: text.to_owned(),
+                        meta: message_meta(item, part_type),
                     });
                 }
             }
@@ -299,6 +302,32 @@ fn translate_item(item: &Value, content: &mut Vec<ContentBlock>) -> Result<bool,
         _ => {}
     }
     Ok(refused)
+}
+
+/// What the API needs back, besides the text, to receive an assistant
+/// message item again as it produced it: the item's `id`, its `status`, its
+/// `phase` (whether it is a progress update or the final answer, which newer
+/// models rely on), and whether the part was output text or a refusal.
+///
+/// The text itself is not repeated here, and nothing else is kept: the
+/// annotations and log probabilities of a part are not needed to replay it.
+/// Returns `None` when the item has no `id` (as from some compatible
+/// servers), so that the text is replayed in the plain form instead.
+fn message_meta(item: &Value, part_type: &str) -> Option<ProviderMeta> {
+    let id = item["id"].as_str()?;
+    let mut opaque = serde_json::Map::new();
+    opaque.insert("id".to_owned(), json!(id));
+    if let Some(status) = item["status"].as_str() {
+        opaque.insert("status".to_owned(), json!(status));
+    }
+    if let Some(phase) = item["phase"].as_str() {
+        opaque.insert("phase".to_owned(), json!(phase));
+    }
+    opaque.insert("part_type".to_owned(), json!(part_type));
+    Some(ProviderMeta {
+        provider: "openai".to_owned(),
+        opaque: Value::Object(opaque),
+    })
 }
 
 /// Reads a `function_call` output item.
@@ -499,7 +528,6 @@ fn transport_error(err: EventStreamError<reqwest::Error>) -> ProviderError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     fn completed(output: Value) -> String {
         json!({ "type": "response.completed", "response": { "status": "completed", "output": output } })

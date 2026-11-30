@@ -10,7 +10,8 @@ use serde_json::{Value, json};
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 use yular_protocol::{
-    ContentBlock, Message, Reasoning, Role, StopReason, ToolResult, ToolSpec, ToolUse, Usage,
+    ContentBlock, Message, ProviderMeta, Reasoning, Role, StopReason, ToolResult, ToolSpec,
+    ToolStatus, ToolUse, Usage,
 };
 use yular_providers::{Completion, OpenAiProvider, Provider, ProviderError, Request, StreamEvent};
 
@@ -42,6 +43,18 @@ fn text_delta(delta: &str) -> Value {
 fn message_item(text: &str) -> Value {
     json!({ "id": "msg_1", "type": "message", "role": "assistant", "status": "completed",
             "content": [{ "type": "output_text", "text": text, "annotations": [], "logprobs": [] }] })
+}
+
+/// The text block made from the single part of [`message_item`], with what
+/// the provider keeps to send the item back.
+fn answer_text(text: &str) -> ContentBlock {
+    ContentBlock::Text {
+        text: text.to_owned(),
+        meta: Some(ProviderMeta {
+            provider: "openai".to_owned(),
+            opaque: json!({ "id": "msg_1", "status": "completed", "part_type": "output_text" }),
+        }),
+    }
 }
 
 fn function_call_item(call_id: &str, name: &str, arguments: &str) -> Value {
@@ -176,12 +189,7 @@ async fn text_only_response() {
     assert_eq!(items[0], StreamEvent::TextDelta("Hel".to_owned()));
     assert_eq!(items[1], StreamEvent::TextDelta("lo!".to_owned()));
     assert_eq!(items.len(), 3);
-    assert_eq!(
-        completion.message.content,
-        vec![ContentBlock::Text {
-            text: "Hello!".to_owned()
-        }]
-    );
+    assert_eq!(completion.message.content, vec![answer_text("Hello!")]);
     assert_eq!(completion.stop_reason, StopReason::EndTurn);
 }
 
@@ -294,7 +302,7 @@ async fn reasoning_round_trips_into_the_next_request() {
         content: vec![ContentBlock::ToolResult(ToolResult {
             tool_use_id: "call_1".to_owned(),
             content: "a.txt".to_owned(),
-            is_error: false,
+            status: ToolStatus::Ok,
         })],
     });
     run_ok(&server, second).await;
@@ -319,12 +327,7 @@ async fn unknown_event_and_item_types_are_ignored() {
 
     let (items, completion) = run_ok(&server, request(vec![Message::user_text("hi")])).await;
     assert_eq!(items.len(), 2);
-    assert_eq!(
-        completion.message.content,
-        vec![ContentBlock::Text {
-            text: "ok".to_owned()
-        }]
-    );
+    assert_eq!(completion.message.content, vec![answer_text("ok")]);
 }
 
 // ---------------------------------------------------------------------------
@@ -378,9 +381,7 @@ async fn history_with_tools_is_translated() {
                     text: "hmm".to_owned(),
                     opaque: json!({ "type": "thinking", "signature": "x" }),
                 }),
-                ContentBlock::Text {
-                    text: "Looking.".to_owned(),
-                },
+                ContentBlock::text("Looking."),
                 ContentBlock::ToolUse(ToolUse {
                     id: "call_9".to_owned(),
                     name: "grep".to_owned(),
@@ -393,7 +394,7 @@ async fn history_with_tools_is_translated() {
             content: vec![ContentBlock::ToolResult(ToolResult {
                 tool_use_id: "call_9".to_owned(),
                 content: "permission denied".to_owned(),
-                is_error: true,
+                status: ToolStatus::Error,
             })],
         },
     ]);
@@ -420,7 +421,7 @@ async fn history_with_tools_is_translated() {
             { "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "fix it" }] },
             { "type": "message", "role": "assistant", "content": "Looking." },
             { "type": "function_call", "call_id": "call_9", "name": "grep", "arguments": "{\"pattern\":\"bug\"}" },
-            { "type": "function_call_output", "call_id": "call_9", "output": "permission denied" },
+            { "type": "function_call_output", "call_id": "call_9", "output": "[tool call failed]\npermission denied" },
         ])
     );
 }
@@ -647,4 +648,171 @@ async fn truncated_stream_is_a_protocol_error() {
     let items = run(&server, request(vec![Message::user_text("hi")])).await;
     assert_eq!(items.len(), 3);
     assert!(matches!(items[2], Err(ProviderError::Protocol(_))));
+}
+
+// ---------------------------------------------------------------------------
+// Tool statuses and assistant message metadata
+// ---------------------------------------------------------------------------
+
+/// A history whose last message answers one call with each tool status.
+fn history_with_every_status() -> Vec<Message> {
+    let statuses = [
+        ToolStatus::Ok,
+        ToolStatus::Error,
+        ToolStatus::Denied,
+        ToolStatus::NotRun,
+        ToolStatus::Cancelled,
+    ];
+    let id = |index: usize| format!("call_{index}");
+    vec![
+        Message::user_text("do five things"),
+        Message {
+            role: Role::Assistant,
+            content: (0..statuses.len())
+                .map(|index| {
+                    ContentBlock::ToolUse(ToolUse {
+                        id: id(index),
+                        name: "read".to_owned(),
+                        input: json!({}),
+                    })
+                })
+                .collect(),
+        },
+        Message {
+            role: Role::User,
+            content: statuses
+                .iter()
+                .enumerate()
+                .map(|(index, status)| {
+                    ContentBlock::ToolResult(ToolResult {
+                        tool_use_id: id(index),
+                        content: "output".to_owned(),
+                        status: *status,
+                    })
+                })
+                .collect(),
+        },
+    ]
+}
+
+#[tokio::test]
+async fn tool_statuses_are_marked_in_the_output() {
+    let server = server_streaming(sse(&[completed(vec![message_item("ok")])])).await;
+
+    run_ok(&server, request(history_with_every_status())).await;
+    let body = last_request_body(&server).await;
+    let outputs: Vec<&str> = body["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["type"] == "function_call_output")
+        .map(|item| item["output"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        outputs,
+        [
+            "output",
+            "[tool call failed]\noutput",
+            "[tool call denied]\noutput",
+            "[tool call not run]\noutput",
+            "[tool call cancelled]\noutput",
+        ]
+    );
+
+    // The same history gives the same bytes every time.
+    run_ok(&server, request(history_with_every_status())).await;
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests[0].body, requests[1].body);
+}
+
+#[tokio::test]
+async fn assistant_messages_are_replayed_with_their_id_and_phase() {
+    // A progress update and a function call, as newer models send them.
+    let commentary = json!({ "id": "msg_c", "type": "message", "role": "assistant",
+        "status": "completed", "phase": "commentary",
+        "content": [
+            { "type": "output_text", "text": "Let me look. ", "annotations": [], "logprobs": [] },
+            { "type": "output_text", "text": "Reading a.txt.", "annotations": [], "logprobs": [] },
+        ] });
+    let call = function_call_item("call_1", "read", r#"{"path":"a.txt"}"#);
+    let server = server_streaming(sse(&[completed(vec![commentary.clone(), call])])).await;
+
+    let first = request(vec![Message::user_text("what is in a.txt?")]);
+    let (_, completion) = run_ok(&server, first.clone()).await;
+
+    // Each text part keeps what is needed to send its item back.
+    let meta = |text: &str| ContentBlock::Text {
+        text: text.to_owned(),
+        meta: Some(ProviderMeta {
+            provider: "openai".to_owned(),
+            opaque: json!({ "id": "msg_c", "status": "completed", "phase": "commentary",
+                            "part_type": "output_text" }),
+        }),
+    };
+    assert_eq!(completion.message.content[0], meta("Let me look. "));
+    assert_eq!(completion.message.content[1], meta("Reading a.txt."));
+
+    // The next request sends the item back as one message with its id and
+    // phase, both parts in order, then the call and its output.
+    let mut second = first;
+    second.messages.push(completion.message);
+    second.messages.push(Message {
+        role: Role::User,
+        content: vec![ContentBlock::ToolResult(ToolResult {
+            tool_use_id: "call_1".to_owned(),
+            content: "hello".to_owned(),
+            status: ToolStatus::Ok,
+        })],
+    });
+    run_ok(&server, second).await;
+    let body = last_request_body(&server).await;
+    assert_eq!(
+        body["input"][1],
+        json!({ "type": "message", "role": "assistant", "id": "msg_c",
+                "status": "completed", "phase": "commentary",
+                "content": [
+                    { "type": "output_text", "text": "Let me look. ", "annotations": [] },
+                    { "type": "output_text", "text": "Reading a.txt.", "annotations": [] },
+                ] })
+    );
+    assert_eq!(body["input"][2]["type"], "function_call");
+    assert_eq!(body["input"][3]["type"], "function_call_output");
+    assert_eq!(body["input"].as_array().unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn assistant_text_without_this_providers_metadata_is_sent_as_plain_text() {
+    let server = server_streaming(sse(&[completed(vec![message_item("ok")])])).await;
+    let foreign = ContentBlock::Text {
+        text: "From Anthropic.".to_owned(),
+        meta: Some(ProviderMeta {
+            provider: "anthropic".to_owned(),
+            opaque: json!({ "id": "msg_should_not_appear" }),
+        }),
+    };
+    let req = request(vec![
+        Message::user_text("one"),
+        Message {
+            role: Role::Assistant,
+            content: vec![foreign],
+        },
+        Message::user_text("two"),
+        Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::text("Saved before metadata existed.")],
+        },
+        Message::user_text("three"),
+    ]);
+
+    run_ok(&server, req).await;
+    let body = last_request_body(&server).await;
+    assert_eq!(
+        body["input"][1],
+        json!({ "type": "message", "role": "assistant", "content": "From Anthropic." })
+    );
+    assert_eq!(
+        body["input"][3],
+        json!({ "type": "message", "role": "assistant",
+                "content": "Saved before metadata existed." })
+    );
 }

@@ -11,7 +11,7 @@ use yular_core::{
 };
 use yular_protocol::{
     AgentEvent, ApprovalDecision, ApprovalRequest, ContentBlock, Message, Role, StopReason,
-    ToolResult, ToolSpec, ToolUse, Usage,
+    ToolResult, ToolSpec, ToolStatus, ToolUse, Usage,
 };
 use yular_providers::{Completion, EventStream, Provider, ProviderError, Request, StreamEvent};
 use yular_tools::{Access, Tool, ToolContext, ToolOutput};
@@ -125,6 +125,38 @@ impl Tool for FakeTool {
     async fn call(&self, input: Value, ctx: &ToolContext) -> ToolOutput {
         self.calls.lock().unwrap().push((input, ctx.clone()));
         self.output.clone()
+    }
+}
+
+/// A tool that cancels the turn's token while it runs, the way an
+/// interruption will, and then stops as the tool contract requires.
+struct CancellingTool;
+
+#[async_trait]
+impl Tool for CancellingTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "slow".to_owned(),
+            description: "Takes a while.".to_owned(),
+            input_schema: json!({ "type": "object" }),
+        }
+    }
+
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
+    fn summarize(&self, _input: &Value) -> String {
+        "slow".to_owned()
+    }
+
+    fn access(&self, _input: &Value, _ctx: &ToolContext) -> Access {
+        Access::Unknown
+    }
+
+    async fn call(&self, _input: Value, ctx: &ToolContext) -> ToolOutput {
+        ctx.cancel.cancel();
+        ToolOutput::cancelled()
     }
 }
 
@@ -251,9 +283,7 @@ fn tool_reply(calls: &[(&str, &str, Value)], usage: Usage) -> Script {
 }
 
 fn text_block(text: &str) -> ContentBlock {
-    ContentBlock::Text {
-        text: text.to_owned(),
-    }
+    ContentBlock::text(text)
 }
 
 fn tool_use_block(id: &str, name: &str, input: Value) -> ContentBlock {
@@ -467,7 +497,7 @@ async fn a_read_only_tool_runs_without_approval() {
         vec![ToolResult {
             tool_use_id: "call_1".into(),
             content: "file contents".into(),
-            is_error: false,
+            status: ToolStatus::Ok,
         }]
     );
     assert_valid_history(history);
@@ -585,7 +615,7 @@ async fn a_tool_error_is_reported_to_the_model_as_an_error() {
         vec![ToolResult {
             tool_use_id: "call_1".into(),
             content: "no such file".into(),
-            is_error: true,
+            status: ToolStatus::Error,
         }]
     );
 }
@@ -623,7 +653,7 @@ async fn a_denial_without_a_reason_skips_the_tool_and_continues() {
 
     assert!(write.calls().is_empty());
     let result = &tool_results(&agent.history()[2])[0];
-    assert!(result.is_error);
+    assert_eq!(result.status, ToolStatus::Denied);
     assert!(result.content.contains("denied"), "{}", result.content);
     assert!(
         !events
@@ -643,7 +673,7 @@ async fn a_denial_with_a_reason_passes_the_reason_to_the_model() {
 
     assert!(write.calls().is_empty());
     let result = &tool_results(&agent.history()[2])[0];
-    assert!(result.is_error);
+    assert_eq!(result.status, ToolStatus::Denied);
     assert!(result.content.contains("denied"), "{}", result.content);
     assert!(
         result.content.contains("use the other file"),
@@ -671,7 +701,7 @@ async fn an_unknown_tool_gets_an_error_naming_the_real_tools() {
 
     assert!(approver.requests().is_empty());
     let result = &tool_results(&agent.history()[2])[0];
-    assert!(result.is_error);
+    assert_eq!(result.status, ToolStatus::Error);
     assert!(result.content.contains("delete"), "{}", result.content);
     assert!(result.content.contains("read, write"), "{}", result.content);
     assert_valid_history(agent.history());
@@ -722,8 +752,17 @@ async fn several_tool_uses_are_handled_in_order() {
     let results = tool_results(&history[2]);
     let ids: Vec<&str> = results.iter().map(|r| r.tool_use_id.as_str()).collect();
     assert_eq!(ids, ["call_1", "call_2", "call_3", "call_4", "call_5"]);
-    let errors: Vec<bool> = results.iter().map(|r| r.is_error).collect();
-    assert_eq!(errors, [false, false, true, true, false]);
+    let statuses: Vec<ToolStatus> = results.iter().map(|r| r.status).collect();
+    assert_eq!(
+        statuses,
+        [
+            ToolStatus::Ok,
+            ToolStatus::Ok,
+            ToolStatus::Denied,
+            ToolStatus::Error,
+            ToolStatus::Ok
+        ]
+    );
     assert_eq!(history[2].content.len(), 5);
     assert_valid_history(history);
 
@@ -787,7 +826,7 @@ async fn tool_uses_in_a_cut_off_response_are_answered_but_not_run() {
     let results = tool_results(&history[2]);
     assert_eq!(results.len(), 2);
     for result in &results {
-        assert!(result.is_error);
+        assert_eq!(result.status, ToolStatus::NotRun);
         assert!(result.content.contains("not run"), "{}", result.content);
         assert!(result.content.contains("cut off"), "{}", result.content);
     }
@@ -1135,4 +1174,40 @@ fn the_default_system_prompt_names_yular_the_directory_and_the_system() {
     assert!(prompt.contains(&cwd.display().to_string()));
     assert!(prompt.contains("Operating system:"));
     assert!(prompt.contains("edit"));
+}
+
+#[tokio::test]
+async fn a_tool_stopped_by_the_turns_token_is_reported_as_cancelled() {
+    let read = FakeTool::new("read", true, ToolOutput::ok("contents"));
+    let provider = ScriptedProvider::new(vec![
+        tool_reply(&[("call_1", "slow", json!({}))], usage(1, 1)),
+        text_reply("Stopped.", usage(1, 1)),
+        tool_reply(&[("call_2", "read", json!({}))], usage(1, 1)),
+        text_reply("Read.", usage(1, 1)),
+    ]);
+    let tools: Vec<Arc<dyn Tool>> = vec![Arc::new(CancellingTool), read.clone()];
+    let mut agent = Agent::new(provider.clone(), tools, config(10));
+    let sink = RecordingSink::default();
+    let approver = ScriptedApprover::default();
+
+    agent.run_turn("go".into(), &sink, &approver).await.unwrap();
+
+    let result = &tool_results(&agent.history()[2])[0];
+    assert_eq!(result.status, ToolStatus::Cancelled);
+    assert_eq!(result.content, ToolOutput::cancelled().content);
+    assert!(sink.take().contains(&AgentEvent::ToolCallFinished {
+        id: "call_1".into(),
+        content: result.content.clone(),
+        is_error: true,
+    }));
+
+    // The next turn gets a fresh token.
+    agent
+        .run_turn("again".into(), &sink, &approver)
+        .await
+        .unwrap();
+    let calls = read.calls();
+    assert_eq!(calls.len(), 1);
+    assert!(!calls[0].1.cancel.is_cancelled());
+    assert_valid_history(agent.history());
 }
