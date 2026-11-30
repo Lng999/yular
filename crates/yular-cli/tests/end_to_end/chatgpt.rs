@@ -55,8 +55,12 @@ async fn finish(mut command: tokio::process::Command) -> Run {
     }
 }
 
+/// The account's email as yular prints it.
+const MASKED_EMAIL: &str = "u…@example.com";
+
+/// Checks that no token, and not the full email address, was printed.
 fn assert_no_secrets(run: &Run) {
-    for secret in SECRETS {
+    for secret in SECRETS.iter().chain([&EMAIL]) {
         assert!(
             !run.stdout.contains(secret),
             "{secret} in stdout:\n{}",
@@ -177,7 +181,9 @@ async fn fixes_the_bug_with_a_chatgpt_sign_in() {
     let first_line = run.stderr.lines().next().unwrap();
     assert_eq!(
         first_line,
-        format!("Using ChatGPT plan ({EMAIL}). Manage usage: https://chatgpt.com/settings/usage")
+        format!(
+            "Using ChatGPT plan ({MASKED_EMAIL}). Manage usage: https://chatgpt.com/settings/usage"
+        )
     );
     assert!(
         run.stderr.contains("* edit math_utils.py"),
@@ -418,7 +424,7 @@ async fn login_status_and_logout() {
     assert!(
         login
             .stderr
-            .contains(&format!("Signed in with ChatGPT as {EMAIL}")),
+            .contains(&format!("Signed in with ChatGPT as {MASKED_EMAIL}")),
         "{}",
         login.stderr
     );
@@ -438,7 +444,9 @@ async fn login_status_and_logout() {
     assert_success(&status);
     assert_no_secrets(&status);
     assert!(
-        status.stdout.contains(&format!("signed in as {EMAIL}")),
+        status
+            .stdout
+            .contains(&format!("signed in as {MASKED_EMAIL}")),
         "{}",
         status.stdout
     );
