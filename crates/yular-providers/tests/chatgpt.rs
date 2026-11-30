@@ -1,0 +1,885 @@
+//! Tests for signing in with ChatGPT and using the sign-in, against a local
+//! imitation of OpenAI's sign-in server and Responses API.
+//!
+//! No real OpenAI server is contacted, and no real account is involved.
+
+#[path = "support/sign_in.rs"]
+mod sign_in;
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use futures::StreamExt;
+use serde_json::{Value, json};
+use sign_in::*;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, ResponseTemplate};
+use yular_protocol::{Message, ToolSpec};
+use yular_providers::openai::OpenAiCredentials;
+use yular_providers::openai::chatgpt::{
+    BrowserPages, ChatGptSession, CredentialStore, Endpoints, SignInAttempt, SignInError,
+    SignInOutcome, SignInState, SignOutOutcome, sign_out,
+};
+use yular_providers::{OpenAiProvider, Provider, ProviderError, Request, StreamEvent};
+
+const SUCCESS_PAGE: &str = "signed in";
+const FAILURE_PAGE: &str = "sign-in failed";
+
+fn pages() -> BrowserPages {
+    BrowserPages {
+        success: SUCCESS_PAGE.to_owned(),
+        failure: FAILURE_PAGE.to_owned(),
+    }
+}
+
+fn endpoints(mock: &MockSignIn) -> Endpoints {
+    Endpoints::custom(mock.issuer(), mock.api_base())
+}
+
+/// Runs one sign-in: starts it, lets `browser` play the browser with the
+/// authorization URL's parameters, and returns the outcome and what the
+/// browser was shown.
+async fn sign_in_with<F, Fut>(
+    mock: &MockSignIn,
+    store: &CredentialStore,
+    browser: F,
+) -> (
+    Result<SignInOutcome, SignInError>,
+    HashMap<String, String>,
+    (u16, String),
+)
+where
+    F: FnOnce(HashMap<String, String>) -> Fut,
+    Fut: std::future::Future<Output = (u16, String)>,
+{
+    let attempt = SignInAttempt::start(store.clone(), endpoints(mock))
+        .await
+        .unwrap();
+    let params = query(attempt.authorization_url());
+    let waiting =
+        tokio::spawn(async move { attempt.finish(Duration::from_secs(30), &pages()).await });
+    let page = browser(params.clone()).await;
+    (waiting.await.unwrap(), params, page)
+}
+
+/// The usual happy path: OpenAI issues a client ID (on first registration)
+/// and tokens for the nonce in the URL.
+async fn successful_sign_in(
+    mock: &MockSignIn,
+    store: &CredentialStore,
+    scope: &'static str,
+) -> (
+    Result<SignInOutcome, SignInError>,
+    HashMap<String, String>,
+    (u16, String),
+) {
+    let issuer = mock.issuer();
+    let server = &mock.server;
+    sign_in_with(mock, store, |params| async move {
+        let id_token = sign(&id_claims(&issuer, ISSUED_CLIENT_ID, &params["nonce"]));
+        let response = token_response(&id_token, "access-1", "refresh-1", scope);
+        Mock::given(method("POST"))
+            .and(path("/api/accounts/oauth/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(response))
+            // Each sign-in gets a token for its own nonce.
+            .up_to_n_times(1)
+            .mount(server)
+            .await;
+        let mut back = vec![("code", "the-code"), ("state", params["state"].as_str())];
+        if params["client_id"] == "dynamic_agent_client" {
+            back.push(("client_id", ISSUED_CLIENT_ID));
+        }
+        back.push(("scope", scope));
+        return_to(&params["redirect_uri"], &back).await
+    })
+    .await
+}
+
+fn new_store() -> (tempfile::TempDir, CredentialStore) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = CredentialStore::new(dir.path().join("yular"));
+    (dir, store)
+}
+
+fn saved(store: &CredentialStore) -> Value {
+    serde_json::from_str(&std::fs::read_to_string(store.credentials_path()).unwrap()).unwrap()
+}
+
+// ----- Signing in ------------------------------------------------------------
+
+#[tokio::test]
+async fn a_first_sign_in_registers_yular_and_saves_the_credentials() {
+    let mock = MockSignIn::start().await;
+    let (_dir, store) = new_store();
+
+    let (outcome, params, page) = successful_sign_in(&mock, &store, ALL_SCOPES).await;
+
+    assert_eq!(
+        outcome.unwrap(),
+        SignInOutcome::SignedIn {
+            email: Some(EMAIL.to_owned()),
+            first_time: true
+        }
+    );
+    assert_eq!(page, (200, SUCCESS_PAGE.to_owned()));
+
+    // The authorization request, parameter by parameter.
+    let host_id = std::fs::read_to_string(store.host_id_path()).unwrap();
+    assert_eq!(params["client_id"], "dynamic_agent_client");
+    assert_eq!(params["agent_name_hint"], "yular");
+    assert_eq!(params["ext_agent_host_id"], host_id.trim());
+    assert!(params["ext_agent_host_id"].starts_with("urn:uuid:"));
+    assert_eq!(params["response_type"], "code");
+    assert_eq!(
+        params["scope"],
+        "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"
+    );
+    assert_eq!(params["resource"], "https://api.openai.com/v1");
+    assert_eq!(params["code_challenge_method"], "S256");
+    let redirect = reqwest::Url::parse(&params["redirect_uri"]).unwrap();
+    assert_eq!(redirect.scheme(), "http");
+    assert_eq!(redirect.host_str(), Some("127.0.0.1"));
+    assert_eq!(redirect.path(), "/auth/callback");
+    assert!(params["state"].len() >= 43 && params["nonce"].len() >= 43);
+    assert!(!params.contains_key("login_hint") && !params.contains_key("id_token_hint"));
+
+    // The code exchange: the issued client ID, never the dynamic one, the
+    // same redirect URI and resource, a verifier matching the challenge, and
+    // no secret.
+    let forms = mock.token_forms().await;
+    assert_eq!(forms.len(), 1);
+    let form = &forms[0];
+    let mut keys: Vec<&str> = form.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "client_id",
+            "code",
+            "code_verifier",
+            "grant_type",
+            "redirect_uri",
+            "resource"
+        ]
+    );
+    assert_eq!(form["grant_type"], "authorization_code");
+    assert_eq!(form["client_id"], ISSUED_CLIENT_ID);
+    assert_eq!(form["code"], "the-code");
+    assert_eq!(form["redirect_uri"], params["redirect_uri"]);
+    assert_eq!(form["resource"], "https://api.openai.com/v1");
+    use base64::Engine;
+    use sha2::Digest;
+    let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(sha2::Sha256::digest(form["code_verifier"].as_bytes()));
+    assert_eq!(challenge, params["code_challenge"]);
+
+    // The saved record.
+    let file = saved(&store);
+    let record = &file["openai_chatgpt"];
+    assert_eq!(record["client_id"], ISSUED_CLIENT_ID);
+    assert_eq!(record["subject"], SUBJECT);
+    assert_eq!(record["email"], EMAIL);
+    assert_eq!(record["issuer"], mock.issuer());
+    assert_eq!(record["tokens"]["access_token"], "access-1");
+    assert_eq!(record["tokens"]["refresh_token"], "refresh-1");
+    assert_eq!(record["tokens"]["expires_in"], 3600);
+    assert!(
+        record["tokens"]["scopes"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("chatgpt.tokens.use.direct"))
+    );
+    // The host ID is not in the credentials file.
+    assert!(!file.to_string().contains("urn:uuid:"));
+    let summary = store.summary().unwrap().unwrap();
+    assert!(matches!(summary.state, SignInState::SignedIn { .. }));
+}
+
+#[tokio::test]
+async fn signing_in_again_reuses_the_issued_client_id_and_host_id() {
+    let mock = MockSignIn::start().await;
+    let (_dir, store) = new_store();
+    let (_, first, _) = successful_sign_in(&mock, &store, ALL_SCOPES).await;
+
+    let (outcome, params, _) = successful_sign_in(&mock, &store, ALL_SCOPES).await;
+
+    assert_eq!(
+        outcome.unwrap(),
+        SignInOutcome::SignedIn {
+            email: Some(EMAIL.to_owned()),
+            first_time: false
+        }
+    );
+    assert_eq!(params["client_id"], ISSUED_CLIENT_ID);
+    assert_eq!(params["login_hint"], EMAIL);
+    assert!(!params.contains_key("agent_name_hint"));
+    assert!(!params.contains_key("prompt"));
+    assert_eq!(params["ext_agent_host_id"], first["ext_agent_host_id"]);
+    // Fresh values for every attempt.
+    assert_ne!(params["state"], first["state"]);
+    assert_ne!(params["nonce"], first["nonce"]);
+    assert_ne!(params["code_challenge"], first["code_challenge"]);
+    assert_eq!(mock.token_forms().await[1]["client_id"], ISSUED_CLIENT_ID);
+}
+
+#[tokio::test]
+async fn without_the_plan_permission_the_sign_in_is_kept_but_not_usable() {
+    let mock = MockSignIn::start().await;
+    let (_dir, store) = new_store();
+
+    let (outcome, _, _) = successful_sign_in(&mock, &store, IDENTITY_SCOPES).await;
+
+    assert_eq!(
+        outcome.unwrap(),
+        SignInOutcome::PlanUsageNotGranted {
+            email: Some(EMAIL.to_owned())
+        }
+    );
+    assert_eq!(
+        store.summary().unwrap().unwrap().state,
+        SignInState::PlanUsageNotGranted
+    );
+    assert!(
+        ChatGptSession::load(store.clone(), endpoints(&mock))
+            .unwrap()
+            .is_none()
+    );
+
+    // The next sign-in asks for consent again, with every scope, so the user
+    // can grant the permission this time.
+    let (outcome, params, _) = successful_sign_in(&mock, &store, ALL_SCOPES).await;
+    assert_eq!(params["prompt"], "consent");
+    assert!(params["scope"].contains("chatgpt.tokens.use.direct"));
+    assert_eq!(
+        outcome.unwrap(),
+        SignInOutcome::SignedIn {
+            email: Some(EMAIL.to_owned()),
+            first_time: true
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_declined_sign_in_exchanges_nothing_and_saves_nothing() {
+    let mock = MockSignIn::start().await;
+    let (_dir, store) = new_store();
+
+    let (outcome, _, page) = sign_in_with(&mock, &store, |params| async move {
+        return_to(
+            &params["redirect_uri"],
+            &[("error", "access_denied"), ("state", &params["state"])],
+        )
+        .await
+    })
+    .await;
+
+    assert!(matches!(outcome, Err(SignInError::Denied)), "{outcome:?}");
+    assert_eq!(page, (200, FAILURE_PAGE.to_owned()));
+    assert!(mock.token_forms().await.is_empty());
+    assert!(!store.credentials_path().exists());
+    // The host ID was saved before the attempt, as the docs require.
+    assert!(store.host_id_path().exists());
+}
+
+#[tokio::test]
+async fn a_callback_with_the_wrong_state_is_rejected_before_anything_else() {
+    let mock = MockSignIn::start().await;
+    let (_dir, store) = new_store();
+
+    let (outcome, _, _) = sign_in_with(&mock, &store, |params| async move {
+        // Another browser tab, or an attacker, sends a code.
+        let other = return_to(
+            &params["redirect_uri"].replace("/auth/callback", "/favicon.ico"),
+            &[],
+        )
+        .await;
+        assert_eq!(other.0, 404);
+        return_to(
+            &params["redirect_uri"],
+            &[
+                ("code", "c"),
+                ("state", "forged"),
+                ("client_id", ISSUED_CLIENT_ID),
+            ],
+        )
+        .await
+    })
+    .await;
+
+    assert!(
+        matches!(outcome, Err(SignInError::StateMismatch)),
+        "{outcome:?}"
+    );
+    assert!(mock.token_forms().await.is_empty());
+    assert!(!store.credentials_path().exists());
+}
+
+#[tokio::test]
+async fn a_registration_without_an_issued_client_id_is_incomplete() {
+    let mock = MockSignIn::start().await;
+    let (_dir, store) = new_store();
+
+    let (outcome, _, _) = sign_in_with(&mock, &store, |params| async move {
+        return_to(
+            &params["redirect_uri"],
+            &[("code", "c"), ("state", &params["state"])],
+        )
+        .await
+    })
+    .await;
+
+    assert!(
+        matches!(outcome, Err(SignInError::RegistrationIncomplete)),
+        "{outcome:?}"
+    );
+    assert!(mock.token_forms().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_refused_code_is_reported_as_invalid_grant() {
+    let mock = MockSignIn::start().await;
+    let (_dir, store) = new_store();
+    mock.on_code_exchange(ResponseTemplate::new(400).set_body_json(json!({
+        "error": "invalid_grant", "error_description": "code expired"
+    })))
+    .await;
+
+    let (outcome, _, _) = sign_in_with(&mock, &store, |params| async move {
+        return_to(
+            &params["redirect_uri"],
+            &[
+                ("code", "c"),
+                ("state", &params["state"]),
+                ("client_id", ISSUED_CLIENT_ID),
+            ],
+        )
+        .await
+    })
+    .await;
+
+    assert!(
+        matches!(outcome, Err(SignInError::InvalidGrant)),
+        "{outcome:?}"
+    );
+    assert!(!store.credentials_path().exists());
+}
+
+/// A change made to an ID token's claims before it is signed.
+type ClaimChange = Box<dyn FnOnce(&mut Value) + Send>;
+
+/// Signs in with an ID token whose claims `tamper` changed.
+async fn sign_in_with_id_token(
+    tamper: impl FnOnce(&mut Value) + Send + 'static,
+    break_signature: bool,
+) -> (
+    Result<SignInOutcome, SignInError>,
+    CredentialStore,
+    tempfile::TempDir,
+) {
+    let mock = MockSignIn::start().await;
+    let (dir, store) = new_store();
+    let issuer = mock.issuer();
+    let server = &mock.server;
+    let (outcome, _, _) = sign_in_with(&mock, &store, |params| async move {
+        let mut claims = id_claims(&issuer, ISSUED_CLIENT_ID, &params["nonce"]);
+        tamper(&mut claims);
+        let mut id_token = sign(&claims);
+        if break_signature {
+            // Re-sign other claims' bytes: swap in another token's signature.
+            let other = sign(&id_claims(&issuer, "someone-else", "x"));
+            let signature = other.rsplit('.').next().unwrap();
+            let head: Vec<&str> = id_token.rsplitn(2, '.').collect();
+            id_token = format!("{}.{signature}", head[1]);
+        }
+        Mock::given(method("POST"))
+            .and(path("/api/accounts/oauth/token"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(token_response(&id_token, "a", "r", ALL_SCOPES)),
+            )
+            .mount(server)
+            .await;
+        return_to(
+            &params["redirect_uri"],
+            &[
+                ("code", "c"),
+                ("state", &params["state"]),
+                ("client_id", ISSUED_CLIENT_ID),
+            ],
+        )
+        .await
+    })
+    .await;
+    (outcome, store, dir)
+}
+
+#[tokio::test]
+async fn an_id_token_that_fails_validation_saves_nothing() {
+    let cases: Vec<(&str, ClaimChange, bool)> = vec![
+        (
+            "wrong nonce",
+            Box::new(|c| c["nonce"] = json!("other")),
+            false,
+        ),
+        (
+            "missing nonce",
+            Box::new(|c| {
+                c.as_object_mut().unwrap().remove("nonce");
+            }),
+            false,
+        ),
+        (
+            "wrong audience",
+            Box::new(|c| c["aud"] = json!(["oaiapp_other"])),
+            false,
+        ),
+        (
+            "wrong issuer",
+            Box::new(|c| c["iss"] = json!("https://evil.example")),
+            false,
+        ),
+        (
+            "expired",
+            Box::new(|c| {
+                c["exp"] = json!(now() - 600);
+            }),
+            false,
+        ),
+        ("bad signature", Box::new(|_| {}), true),
+    ];
+    for (name, tamper, break_signature) in cases {
+        let (outcome, store, _dir) = sign_in_with_id_token(tamper, break_signature).await;
+        assert!(
+            matches!(outcome, Err(SignInError::IdToken(_))),
+            "{name}: {outcome:?}"
+        );
+        assert!(!store.credentials_path().exists(), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn signing_in_again_as_another_account_is_rejected() {
+    let mock = MockSignIn::start().await;
+    let (_dir, store) = new_store();
+    successful_sign_in(&mock, &store, ALL_SCOPES)
+        .await
+        .0
+        .unwrap();
+    let before = saved(&store);
+
+    let issuer = mock.issuer();
+    let server = &mock.server;
+    // A new mock with higher priority answers with another account's token.
+    let (outcome, _, _) = sign_in_with(&mock, &store, |params| async move {
+        let mut claims = id_claims(&issuer, ISSUED_CLIENT_ID, &params["nonce"]);
+        claims["sub"] = json!("another-user");
+        Mock::given(method("POST"))
+            .and(path("/api/accounts/oauth/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(token_response(
+                &sign(&claims),
+                "a2",
+                "r2",
+                ALL_SCOPES,
+            )))
+            .with_priority(1)
+            .mount(server)
+            .await;
+        return_to(
+            &params["redirect_uri"],
+            &[("code", "c"), ("state", &params["state"])],
+        )
+        .await
+    })
+    .await;
+
+    assert!(
+        matches!(outcome, Err(SignInError::AccountMismatch)),
+        "{outcome:?}"
+    );
+    assert_eq!(saved(&store), before);
+}
+
+#[tokio::test]
+async fn a_returning_callback_with_another_client_id_is_rejected() {
+    let mock = MockSignIn::start().await;
+    let (_dir, store) = new_store();
+    successful_sign_in(&mock, &store, ALL_SCOPES)
+        .await
+        .0
+        .unwrap();
+
+    let (outcome, _, _) = sign_in_with(&mock, &store, |params| async move {
+        return_to(
+            &params["redirect_uri"],
+            &[
+                ("code", "c"),
+                ("state", &params["state"]),
+                ("client_id", "oaiapp_other"),
+            ],
+        )
+        .await
+    })
+    .await;
+
+    assert!(
+        matches!(outcome, Err(SignInError::ClientIdMismatch)),
+        "{outcome:?}"
+    );
+    assert_eq!(mock.token_forms().await.len(), 1);
+}
+
+#[tokio::test]
+async fn no_answer_from_the_browser_times_out() {
+    let mock = MockSignIn::start().await;
+    let (_dir, store) = new_store();
+    let attempt = SignInAttempt::start(store, endpoints(&mock)).await.unwrap();
+    let outcome = attempt.finish(Duration::from_millis(200), &pages()).await;
+    assert!(matches!(outcome, Err(SignInError::TimedOut)), "{outcome:?}");
+}
+
+// ----- Using the sign-in -----------------------------------------------------
+
+fn write_credentials(store: &CredentialStore, mock: &MockSignIn, saved_at: u64) {
+    std::fs::create_dir_all(store.credentials_path().parent().unwrap()).unwrap();
+    std::fs::write(
+        store.credentials_path(),
+        credentials_file(&mock.issuer(), "access-old", "refresh-old", saved_at).to_string(),
+    )
+    .unwrap();
+}
+
+fn session(store: &CredentialStore, mock: &MockSignIn) -> ChatGptSession {
+    ChatGptSession::load(store.clone(), endpoints(mock))
+        .unwrap()
+        .expect("a usable sign-in")
+}
+
+fn provider(session: ChatGptSession) -> OpenAiProvider {
+    // The base URL applies to API keys only; the sign-in must ignore it.
+    OpenAiProvider::with_credentials(OpenAiCredentials::ChatGpt(session))
+        .with_base_url("http://127.0.0.1:9")
+}
+
+fn model_request() -> Request {
+    Request {
+        model: "gpt-test".to_owned(),
+        system: Some("be brief".to_owned()),
+        messages: vec![Message::user_text("hi")],
+        tools: vec![ToolSpec {
+            name: "read".to_owned(),
+            description: "Reads a file.".to_owned(),
+            input_schema: json!({ "type": "object" }),
+        }],
+        max_output_tokens: 1000,
+    }
+}
+
+fn sse(events: &[Value]) -> ResponseTemplate {
+    let body: String = events
+        .iter()
+        .map(|event| {
+            format!(
+                "event: {}\ndata: {event}\n\n",
+                event["type"].as_str().unwrap()
+            )
+        })
+        .collect();
+    ResponseTemplate::new(200)
+        .insert_header("content-type", "text/event-stream")
+        .set_body_string(body)
+}
+
+fn completed_hello() -> ResponseTemplate {
+    sse(&[
+        json!({ "type": "response.output_text.delta", "delta": "Hello" }),
+        json!({ "type": "response.completed", "response": { "status": "completed",
+            "output": [{ "type": "message", "role": "assistant",
+                "content": [{ "type": "output_text", "text": "Hello" }] }],
+            "usage": { "input_tokens": 5, "output_tokens": 1 } } }),
+    ])
+}
+
+async fn mount_responses(mock: &MockSignIn, response: ResponseTemplate) {
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .respond_with(response)
+        .mount(&mock.server)
+        .await;
+}
+
+async fn run(provider: &OpenAiProvider) -> Result<Vec<StreamEvent>, ProviderError> {
+    let stream = provider.stream(model_request()).await?;
+    stream.collect::<Vec<_>>().await.into_iter().collect()
+}
+
+#[tokio::test]
+async fn requests_follow_the_documented_rules_for_this_route() {
+    let mock = MockSignIn::start().await;
+    let (_dir, store) = new_store();
+    write_credentials(&store, &mock, now());
+    mount_responses(&mock, completed_hello()).await;
+    let provider = provider(session(&store, &mock));
+
+    let events = run(&provider).await.unwrap();
+
+    assert!(matches!(events.last(), Some(StreamEvent::Completed(_))));
+    assert_eq!(provider.default_model(), "gpt-6.2-sol");
+    // A valid access token is used as it is: no refresh.
+    assert!(mock.token_forms().await.is_empty());
+
+    let requests = mock.responses_requests().await;
+    assert_eq!(requests.len(), 1);
+    let request = &requests[0];
+    assert_eq!(request.method.as_str(), "POST");
+    assert_eq!(
+        request.headers.get("authorization").unwrap(),
+        "Bearer access-old"
+    );
+    assert!(
+        request
+            .headers
+            .get("content-type")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("application/json")
+    );
+    let body: Value = serde_json::from_slice(&request.body).unwrap();
+    assert_eq!(body["store"], false);
+    assert_eq!(body["stream"], true);
+    assert_eq!(body["instructions"], "be brief");
+    assert!(body["input"].is_array());
+    for forbidden in [
+        "background",
+        "conversation",
+        "max_output_tokens",
+        "max_tool_calls",
+        "metadata",
+        "moderation",
+        "multi_agent",
+        "prompt",
+        "prompt_cache_retention",
+        "safety_identifier",
+        "temperature",
+        "top_logprobs",
+        "top_p",
+        "truncation",
+        "user",
+        "previous_response_id",
+    ] {
+        assert!(body.get(forbidden).is_none(), "{forbidden} in {body:#}");
+    }
+    assert!(
+        body["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["role"] != "system")
+    );
+    assert_eq!(body["tools"][0]["type"], "namespace");
+    assert_eq!(body["tools"][0]["tools"][0]["name"], "read");
+}
+
+#[tokio::test]
+async fn an_expired_access_token_is_refreshed_and_saved_first() {
+    let mock = MockSignIn::start().await;
+    let (_dir, store) = new_store();
+    write_credentials(&store, &mock, now() - 7200);
+    mock.on_refresh(ResponseTemplate::new(200).set_body_json(json!({
+        "access_token": "access-new", "refresh_token": "refresh-new",
+        "token_type": "Bearer", "expires_in": 3600, "scope": ALL_SCOPES,
+    })))
+    .await;
+    mount_responses(&mock, completed_hello()).await;
+    let provider = provider(session(&store, &mock));
+
+    run(&provider).await.unwrap();
+
+    let forms = mock.token_forms().await;
+    assert_eq!(forms.len(), 1);
+    let mut keys: Vec<&str> = forms[0].keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    // No `scope`, so the grant stays as it is.
+    assert_eq!(
+        keys,
+        ["client_id", "grant_type", "refresh_token", "resource"]
+    );
+    assert_eq!(forms[0]["grant_type"], "refresh_token");
+    assert_eq!(forms[0]["client_id"], ISSUED_CLIENT_ID);
+    assert_eq!(forms[0]["refresh_token"], "refresh-old");
+    assert_eq!(forms[0]["resource"], "https://api.openai.com/v1");
+
+    let requests = mock.responses_requests().await;
+    assert_eq!(
+        requests[0].headers.get("authorization").unwrap(),
+        "Bearer access-new"
+    );
+    let tokens = &saved(&store)["openai_chatgpt"]["tokens"];
+    assert_eq!(tokens["access_token"], "access-new");
+    assert_eq!(tokens["refresh_token"], "refresh-new");
+    assert!(tokens["saved_at"].as_u64().unwrap() + 5 >= now());
+
+    // The next request uses the saved token without refreshing again.
+    run(&provider).await.unwrap();
+    assert_eq!(mock.token_forms().await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_refresh_token_that_no_longer_works_clears_the_tokens() {
+    let mock = MockSignIn::start().await;
+    let (_dir, store) = new_store();
+    write_credentials(&store, &mock, now() - 7200);
+    mock.on_refresh(ResponseTemplate::new(400).set_body_json(json!({
+        "error": "invalid_grant", "error_description": "refresh token expired"
+    })))
+    .await;
+    mount_responses(&mock, completed_hello()).await;
+    let provider = provider(session(&store, &mock));
+
+    let error = run(&provider).await.unwrap_err();
+
+    assert!(
+        matches!(&error, ProviderError::Auth(message) if message.contains("invalid_grant")),
+        "{error:?}"
+    );
+    assert!(!format!("{error:?}").contains("refresh-old"));
+    assert!(mock.responses_requests().await.is_empty());
+    let record = &saved(&store)["openai_chatgpt"];
+    assert!(
+        record.get("tokens").is_none_or(Value::is_null),
+        "{record:#}"
+    );
+    // The registration stays for the next sign-in.
+    assert_eq!(record["client_id"], ISSUED_CLIENT_ID);
+    assert_eq!(
+        store.summary().unwrap().unwrap().state,
+        SignInState::SignedOut
+    );
+}
+
+#[tokio::test]
+async fn a_temporary_refresh_failure_keeps_the_credentials() {
+    let mock = MockSignIn::start().await;
+    let (_dir, store) = new_store();
+    write_credentials(&store, &mock, now() - 7200);
+    mock.on_refresh(ResponseTemplate::new(503)).await;
+    let provider = provider(session(&store, &mock));
+
+    let error = run(&provider).await.unwrap_err();
+
+    assert!(matches!(error, ProviderError::Overloaded(_)), "{error:?}");
+    assert_eq!(
+        saved(&store)["openai_chatgpt"]["tokens"]["refresh_token"],
+        "refresh-old"
+    );
+}
+
+#[tokio::test]
+async fn usage_limits_are_reported_as_rate_limits() {
+    // Before the stream starts, as an HTTP error with the documented code.
+    let mock = MockSignIn::start().await;
+    let (_dir, store) = new_store();
+    write_credentials(&store, &mock, now());
+    mount_responses(
+        &mock,
+        ResponseTemplate::new(429)
+            .insert_header("x-request-id", "req_abc")
+            .set_body_json(json!({ "error": {
+                "message": "Usage limit reached.", "type": "usage_limit",
+                "code": "subscription_sharing_usage_limit_exceeded" } })),
+    )
+    .await;
+    let error = run(&provider(session(&store, &mock))).await.unwrap_err();
+    let ProviderError::RateLimited { message, .. } = &error else {
+        panic!("{error:?}");
+    };
+    assert!(message.contains("subscription_sharing_usage_limit_exceeded"));
+    assert!(message.contains("req_abc"));
+    assert!(!message.contains("access-old"));
+
+    // After the stream started, as `response.failed`.
+    let mock = MockSignIn::start().await;
+    let (_dir, store) = new_store();
+    write_credentials(&store, &mock, now());
+    mount_responses(
+        &mock,
+        sse(&[
+            json!({ "type": "response.failed", "response": { "status": "failed",
+            "error": { "code": "subscription_sharing_usage_limit_exceeded",
+                       "message": "Usage limit reached." } } }),
+        ]),
+    )
+    .await;
+    let error = run(&provider(session(&store, &mock))).await.unwrap_err();
+    assert!(
+        matches!(error, ProviderError::RateLimited { .. }),
+        "{error:?}"
+    );
+}
+
+// ----- Signing out -----------------------------------------------------------
+
+#[tokio::test]
+async fn signing_out_revokes_the_refresh_token_and_removes_the_tokens() {
+    let mock = MockSignIn::start().await;
+    let (_dir, store) = new_store();
+    write_credentials(&store, &mock, now());
+    let host_id = store_host_id(&store);
+
+    let outcome = sign_out(&store, &endpoints(&mock), false).await.unwrap();
+
+    assert_eq!(outcome, SignOutOutcome::SignedOut { revoked: true });
+    let forms = mock.forms("/oauth/revoke").await;
+    assert_eq!(forms.len(), 1);
+    assert_eq!(forms[0]["token"], "refresh-old");
+    assert_eq!(forms[0]["token_type_hint"], "refresh_token");
+    assert_eq!(forms[0]["client_id"], ISSUED_CLIENT_ID);
+    let text = std::fs::read_to_string(store.credentials_path()).unwrap();
+    assert!(!text.contains("access-old") && !text.contains("refresh-old"));
+    assert!(text.contains(ISSUED_CLIENT_ID));
+    assert_eq!(store_host_id(&store), host_id);
+    assert_eq!(
+        sign_out(&store, &endpoints(&mock), false).await.unwrap(),
+        SignOutOutcome::NotSignedIn
+    );
+}
+
+#[tokio::test]
+async fn forgetting_deletes_the_credentials_file_but_not_the_host_id() {
+    let mock = MockSignIn::start().await;
+    let (_dir, store) = new_store();
+    write_credentials(&store, &mock, now());
+    let host_id = store_host_id(&store);
+
+    sign_out(&store, &endpoints(&mock), true).await.unwrap();
+
+    assert!(!store.credentials_path().exists());
+    assert_eq!(store_host_id(&store), host_id);
+}
+
+#[tokio::test]
+async fn an_unconfirmed_revocation_still_removes_the_tokens() {
+    let mock = MockSignIn::start().await;
+    let (_dir, store) = new_store();
+    write_credentials(&store, &mock, now());
+    mock.on_revoke(ResponseTemplate::new(400)).await;
+
+    let outcome = sign_out(&store, &endpoints(&mock), false).await.unwrap();
+
+    assert_eq!(outcome, SignOutOutcome::SignedOut { revoked: false });
+    let text = std::fs::read_to_string(store.credentials_path()).unwrap();
+    assert!(!text.contains("refresh-old"));
+}
+
+/// Creates (or reads) the host ID through a sign-in attempt's first step.
+fn store_host_id(store: &CredentialStore) -> String {
+    if !store.host_id_path().exists() {
+        std::fs::create_dir_all(store.host_id_path().parent().unwrap()).unwrap();
+        std::fs::write(
+            store.host_id_path(),
+            "urn:uuid:00000000-0000-4000-8000-000000000000\n",
+        )
+        .unwrap();
+    }
+    std::fs::read_to_string(store.host_id_path()).unwrap()
+}
