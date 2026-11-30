@@ -5,5 +5,8 @@
 //! Nothing here contacts the network beyond `127.0.0.1`.
 
 mod anthropic;
+mod chatgpt;
 mod openai;
+#[path = "../../../yular-providers/tests/support/sign_in.rs"]
+mod sign_in;
 mod support;

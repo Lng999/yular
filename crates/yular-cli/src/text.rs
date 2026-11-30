@@ -3,11 +3,17 @@
 //! Keeping it all here, rather than scattered through the code, means a
 //! translation only has to touch this one file.
 
+use std::path::Path;
+use std::time::{Duration, SystemTime};
+
 use yular_core::AgentError;
 use yular_protocol::Usage;
 use yular_providers::ProviderError;
+use yular_providers::openai::chatgpt::{
+    SignInError, SignInState, SignInSummary, SignOutOutcome, StoreError, USAGE_SETTINGS_URL,
+};
 
-use crate::setup::{ProviderKind, SetupError};
+use crate::setup::{CredentialKind, ProviderKind, SetupError};
 
 // --- Command-line help -------------------------------------------------------
 
@@ -17,8 +23,8 @@ pub const ABOUT: &str = "A coding agent that works in your terminal.";
 pub const HELP_PROMPT: &str =
     "Run this one prompt and exit. Without it, yular reads prompts line by line until /exit";
 /// Help for `--provider`.
-pub const HELP_PROVIDER: &str =
-    "The model provider to use [default: Anthropic if ANTHROPIC_API_KEY is set, otherwise OpenAI]";
+pub const HELP_PROVIDER: &str = "The model provider to use [default: Anthropic if \
+ANTHROPIC_API_KEY is set, otherwise OpenAI with OPENAI_API_KEY or a ChatGPT sign-in]";
 /// Help for `--model`.
 pub const HELP_MODEL: &str = "The model to use [default: the provider's default model]";
 /// Help for `--yes`.
@@ -27,6 +33,17 @@ pub const HELP_YES: &str = "Approve every tool call without asking";
 pub const HELP_MAX_STEPS: &str = "The most model calls one turn may make";
 /// Help for `--cwd`.
 pub const HELP_CWD: &str = "The directory to work in [default: the current directory]";
+/// Help for `yular login`.
+pub const HELP_LOGIN: &str = "Sign in with ChatGPT to use your ChatGPT plan instead of an API key";
+/// Help for `yular logout`.
+pub const HELP_LOGOUT: &str = "Sign out and remove the stored tokens";
+/// Help for `yular auth`.
+pub const HELP_AUTH: &str = "Show which credentials are set up, without showing any secret";
+/// Help for the provider argument of `login` and `logout`.
+pub const HELP_SIGN_IN_PROVIDER: &str = "The provider to sign in to (only OpenAI offers this)";
+/// Help for `yular logout --forget`.
+pub const HELP_FORGET: &str = "Also forget yular's registration with this account, so the next \
+sign-in registers yular again (needed to switch to another ChatGPT account)";
 
 // --- Interactive session -----------------------------------------------------
 
@@ -40,6 +57,257 @@ pub const INPUT_PROMPT: &str = "> ";
 
 /// The command that ends an interactive session.
 pub const EXIT_COMMAND: &str = "/exit";
+
+/// The one line shown at the start of a session that uses a ChatGPT
+/// sign-in. OpenAI's UI guidelines ask apps to show "Using ChatGPT plan" with
+/// a "Manage usage" link wherever requests use the plan.
+pub fn using_chatgpt_plan(email: Option<&str>) -> String {
+    match email {
+        Some(email) => format!("Using ChatGPT plan ({email}). Manage usage: {USAGE_SETTINGS_URL}"),
+        None => format!("Using ChatGPT plan. Manage usage: {USAGE_SETTINGS_URL}"),
+    }
+}
+
+// --- Signing in and out -----------------------------------------------------
+
+/// Shown before the browser opens. "Continue with ChatGPT" is the label
+/// OpenAI's guidelines prescribe for the action that starts the sign-in.
+pub fn sign_in_url(url: &str) -> String {
+    format!(
+        "Continue with ChatGPT in your browser. If it does not open, go to this address:\n\n  \
+         {url}\n"
+    )
+}
+
+/// Shown when the browser could not be opened.
+pub const BROWSER_NOT_OPENED: &str =
+    "Could not open a browser. Open the address above in a browser on this computer.";
+
+/// Shown while waiting for the browser.
+pub const WAITING_FOR_BROWSER: &str =
+    "Waiting for you to finish in the browser (press Ctrl-C to cancel)...";
+
+/// The page the browser shows after a successful sign-in.
+pub const BROWSER_PAGE_SUCCESS: &str =
+    "You are signed in to yular with ChatGPT. You can close this tab and return to the terminal.";
+
+/// The page the browser shows after a failed sign-in.
+pub const BROWSER_PAGE_FAILURE: &str =
+    "The sign-in did not complete. Return to the terminal to see why.";
+
+/// Confirms a sign-in.
+pub fn signed_in(email: Option<&str>, credentials_path: &Path) -> String {
+    let who = email.map_or_else(String::new, |email| format!(" as {email}"));
+    format!(
+        "Signed in with ChatGPT{who}. The tokens are stored in {}.",
+        credentials_path.display()
+    )
+}
+
+/// Shown after the first sign-in with ChatGPT plan usage, as OpenAI's
+/// guidelines ask ("You're using your ChatGPT plan").
+pub fn first_sign_in_notice() -> String {
+    format!(
+        "You're using your ChatGPT plan: model requests yular makes with this sign-in count \
+         against your ChatGPT plan's usage limits. Manage usage: {USAGE_SETTINGS_URL}"
+    )
+}
+
+/// Shown after signing in when an API key would take precedence.
+pub const API_KEY_TAKES_PRECEDENCE: &str = "Note: OPENAI_API_KEY is set, so yular uses that key \
+for OpenAI instead of this sign-in until you unset it.";
+
+/// Shown when the user signed in but did not grant the ChatGPT plan
+/// permission. OpenAI's docs ask apps to offer a clear choice here.
+pub fn plan_usage_not_granted(email: Option<&str>) -> String {
+    let who = email.map_or_else(String::new, |email| format!(" as {email}"));
+    format!(
+        "error: you signed in{who}, but did not allow yular to use your ChatGPT plan, so this \
+         sign-in cannot be used for model requests. To use your plan, run `yular login openai` \
+         again and allow it. To pay through the OpenAI API instead, set OPENAI_API_KEY."
+    )
+}
+
+/// Explains why a sign-in failed.
+pub fn sign_in_error(error: &SignInError) -> String {
+    let message = match error {
+        SignInError::Store(error) => store_error(error),
+        SignInError::Listener(reason) => {
+            format!("could not start the local listener the browser returns to: {reason}")
+        }
+        SignInError::TimedOut => {
+            "the sign-in timed out. Run `yular login openai` to try again.".to_owned()
+        }
+        SignInError::StateMismatch => "the browser returned from a different sign-in attempt, \
+            so the result was not used. Run `yular login openai` to try again."
+            .to_owned(),
+        SignInError::Denied => "the sign-in was cancelled in the browser. Nothing was saved. To \
+            use yular with OpenAI, run `yular login openai` again, or set OPENAI_API_KEY."
+            .to_owned(),
+        SignInError::Authorization(detail) => {
+            format!("OpenAI did not complete the sign-in ({detail}).")
+        }
+        SignInError::MissingCode => {
+            "the browser returned without a sign-in code. Run `yular login openai` to try again."
+                .to_owned()
+        }
+        SignInError::RegistrationIncomplete => "OpenAI did not finish registering yular for your \
+            account (no client ID was returned). Run `yular login openai` to try again."
+            .to_owned(),
+        SignInError::ClientIdMismatch => "OpenAI returned a different registration than the one \
+            yular has for this account, so the result was not used. To register again, run \
+            `yular logout openai --forget` and then `yular login openai`."
+            .to_owned(),
+        SignInError::InvalidGrant => "the sign-in code expired or was already used. Run `yular \
+            login openai` to try again."
+            .to_owned(),
+        SignInError::TokenRequest(detail) => {
+            format!("OpenAI refused to issue tokens ({detail}).")
+        }
+        SignInError::Network(detail) => format!(
+            "could not reach OpenAI: {detail}. Check your internet connection and try again."
+        ),
+        SignInError::Protocol(detail) => {
+            format!("OpenAI sent an answer yular could not understand: {detail}")
+        }
+        SignInError::IdToken(detail) => format!(
+            "the identity OpenAI returned could not be verified ({detail}), so nothing was saved."
+        ),
+        SignInError::AccountMismatch => "you signed in to a different ChatGPT account than the \
+            one yular is registered for, so nothing was changed. yular keeps one ChatGPT \
+            account. To switch, run `yular logout openai --forget` and then `yular login openai`."
+            .to_owned(),
+    };
+    format!("error: {message}")
+}
+
+/// Reports a credentials file that could not be read or written.
+pub fn store_error(error: &StoreError) -> String {
+    match error {
+        StoreError::Io { path, source } => {
+            format!("could not use {}: {source}", path.display())
+        }
+        StoreError::Corrupt { path, reason } => format!(
+            "{} is damaged ({reason}). Delete it and run `yular login openai` again.",
+            path.display()
+        ),
+        StoreError::Locked { path } => format!(
+            "{} is locked by another yular process. Try again in a moment.",
+            path.display()
+        ),
+    }
+}
+
+/// Confirms signing out.
+pub fn signed_out(outcome: SignOutOutcome, forget: bool) -> String {
+    let forgotten = if forget {
+        " yular's registration with this account was forgotten too."
+    } else {
+        ""
+    };
+    match outcome {
+        SignOutOutcome::NotSignedIn if forget => {
+            "You were not signed in. yular's registration with ChatGPT, if any, was forgotten."
+                .to_owned()
+        }
+        SignOutOutcome::NotSignedIn => "You were not signed in with ChatGPT.".to_owned(),
+        SignOutOutcome::SignedOut { revoked: true } => {
+            format!("Signed out: the stored tokens were revoked and removed.{forgotten}")
+        }
+        SignOutOutcome::SignedOut { revoked: false } => format!(
+            "Signed out: the stored tokens were removed, but OpenAI did not confirm that they \
+             were revoked. You can disconnect yular in your ChatGPT settings: \
+             {USAGE_SETTINGS_URL}{forgotten}"
+        ),
+    }
+}
+
+// --- Status (`yular auth`) ----------------------------------------------------
+
+/// One provider's API key line.
+pub fn status_api_key(kind: ProviderKind, set: bool) -> String {
+    let state = if set { "set" } else { "not set" };
+    format!("  API key: {state} ({})", kind.api_key_var())
+}
+
+/// The heading of one provider's section.
+pub fn status_provider(kind: ProviderKind) -> String {
+    match kind {
+        ProviderKind::Anthropic => "Anthropic".to_owned(),
+        ProviderKind::OpenAi => "OpenAI".to_owned(),
+    }
+}
+
+/// The ChatGPT sign-in line(s) of `yular auth`.
+pub fn status_sign_in(
+    summary: Option<&SignInSummary>,
+    credentials_path: &Path,
+    now: SystemTime,
+) -> String {
+    let Some(summary) = summary else {
+        return "  ChatGPT sign-in: none (run `yular login openai` to sign in)".to_owned();
+    };
+    let who = summary
+        .email
+        .as_deref()
+        .map_or_else(String::new, |email| format!(" as {email}"));
+    let state = match &summary.state {
+        SignInState::SignedOut => {
+            "signed out (run `yular login openai` to sign in again)".to_owned()
+        }
+        SignInState::PlanUsageNotGranted => format!(
+            "signed in{who}, but yular may not use your ChatGPT plan (run `yular login openai` \
+             and allow it)"
+        ),
+        SignInState::SignedIn {
+            access_token_expires_at,
+            renewable_until,
+        } => {
+            let access = match access_token_expires_at.duration_since(now) {
+                Ok(left) => format!("access token valid for {}", duration(left)),
+                Err(_) => "access token expired; it is renewed on the next request".to_owned(),
+            };
+            let renewal = match renewable_until.map(|until| until.duration_since(now)) {
+                Some(Ok(left)) => format!("; renewable for about {}", duration(left)),
+                Some(Err(_)) => "; the renewal period has probably ended, so you may need to run \
+                     `yular login openai` again"
+                    .to_owned(),
+                None => "; cannot be renewed".to_owned(),
+            };
+            format!("signed in{who} ({access}{renewal})")
+        }
+    };
+    format!(
+        "  ChatGPT sign-in: {state}\n  Credentials file: {}",
+        credentials_path.display()
+    )
+}
+
+/// Shown for Anthropic in `yular auth`.
+pub const STATUS_ANTHROPIC_SIGN_IN: &str = "  Sign-in: not offered (API key only)";
+
+/// The line of `yular auth` that says what a plain `yular` would use.
+pub fn status_default(choice: Option<CredentialKind>) -> String {
+    let what = match choice {
+        Some(CredentialKind::ApiKey(ProviderKind::Anthropic)) => "Anthropic with ANTHROPIC_API_KEY",
+        Some(CredentialKind::ApiKey(ProviderKind::OpenAi)) => "OpenAI with OPENAI_API_KEY",
+        Some(CredentialKind::ChatGptSignIn) => "OpenAI with your ChatGPT sign-in",
+        None => "nothing yet: no credentials are set up",
+    };
+    format!("Without --provider, yular uses: {what}")
+}
+
+/// A rough, readable length of time.
+fn duration(length: Duration) -> String {
+    let minutes = length.as_secs() / 60;
+    match minutes {
+        0 => "less than a minute".to_owned(),
+        1 => "1 minute".to_owned(),
+        2..=119 => format!("{minutes} minutes"),
+        _ if minutes < 48 * 60 => format!("{} hours", minutes / 60),
+        _ => format!("{} days", minutes / (24 * 60)),
+    }
+}
 
 // --- Progress ----------------------------------------------------------------
 
@@ -100,8 +368,14 @@ pub const EMPTY_PROMPT: &str = "error: the prompt is empty.";
 pub fn setup_error(error: &SetupError) -> String {
     match error {
         SetupError::NoApiKey => format!(
-            "error: no API key found. Set {} to use Anthropic, or {} to use OpenAI.",
+            "error: no credentials found. Set {} to use Anthropic, set {} to use OpenAI, or run \
+             `yular login openai` to use your ChatGPT plan.",
             ProviderKind::Anthropic.api_key_var(),
+            ProviderKind::OpenAi.api_key_var(),
+        ),
+        SetupError::MissingApiKey(ProviderKind::OpenAi) => format!(
+            "error: --provider openai needs an API key or a ChatGPT sign-in. Set the {} \
+             environment variable, or run `yular login openai`.",
             ProviderKind::OpenAi.api_key_var(),
         ),
         SetupError::MissingApiKey(kind) => format!(
@@ -109,6 +383,14 @@ pub fn setup_error(error: &SetupError) -> String {
             kind.name(),
             kind.api_key_var(),
         ),
+        SetupError::SignInNotUsable => plan_usage_not_granted(None),
+        SetupError::SignInUnreadable(reason) => format!(
+            "error: the stored ChatGPT sign-in could not be read ({reason}). Run `yular login \
+             openai` to sign in again, or set OPENAI_API_KEY."
+        ),
+        SetupError::NoConfigDirectory => "error: this system has no per-user configuration \
+            directory, so yular has nowhere to keep a sign-in."
+            .to_owned(),
         SetupError::NoCurrentDirectory(reason) => {
             format!("error: cannot determine the current directory: {reason}")
         }
@@ -119,15 +401,52 @@ pub fn setup_error(error: &SetupError) -> String {
 }
 
 /// Explains why a turn failed, and what the user can do about it.
-pub fn agent_error(error: &AgentError, provider: ProviderKind) -> String {
+pub fn agent_error(error: &AgentError, credentials: impl Into<CredentialKind>) -> String {
     let message = match error {
         AgentError::StepLimit { max_steps } => format!(
             "stopped after {max_steps} model calls without finishing. Send another message to \
              let it continue, or allow more with --max-steps."
         ),
-        AgentError::Provider(error) => provider_error(error, provider),
+        AgentError::Provider(error) => match credentials.into() {
+            CredentialKind::ApiKey(provider) => provider_error(error, provider),
+            CredentialKind::ChatGptSignIn => sign_in_provider_error(error),
+        },
     };
     format!("error: {message}")
+}
+
+/// The same as [`provider_error`], for requests made with a ChatGPT
+/// sign-in. The differences: authentication means the sign-in, usage limits
+/// point to ChatGPT's usage settings, and there is no base URL to check.
+fn sign_in_provider_error(error: &ProviderError) -> String {
+    match error {
+        // The docs: when ChatGPT plan usage is unavailable for the account,
+        // explain it rather than sending the user through the sign-in again.
+        ProviderError::Auth(message)
+            if message.contains("subscription_sharing_user_not_eligible") =>
+        {
+            format!(
+                "ChatGPT plan usage is not available for this account or workspace ({message}). \
+                 Set OPENAI_API_KEY to use the OpenAI API instead."
+            )
+        }
+        ProviderError::Auth(message) => format!(
+            "your ChatGPT sign-in was not accepted or can no longer be renewed ({message}). Run \
+             `yular login openai` to sign in again."
+        ),
+        ProviderError::RateLimited { message, .. } if message.contains("usage_limit") => format!(
+            "usage limit reached ({message}). The limit may be your ChatGPT plan's or one set \
+             for yular. Manage usage: {USAGE_SETTINGS_URL}"
+        ),
+        ProviderError::Network(message) => {
+            format!("could not reach OpenAI: {message}. Check your internet connection.")
+        }
+        ProviderError::InvalidRequest(message) => format!(
+            "the provider rejected the request: {message}. Check the model name given with \
+             --model: with a ChatGPT sign-in, only the models of your ChatGPT plan are available."
+        ),
+        other => provider_error(other, ProviderKind::OpenAi),
+    }
 }
 
 fn provider_error(error: &ProviderError, provider: ProviderKind) -> String {
@@ -248,6 +567,85 @@ mod tests {
             message: "slow down".into(),
         });
         assert!(agent_error(&error, ProviderKind::Anthropic).contains("30 seconds"));
+    }
+
+    #[test]
+    fn a_missing_openai_key_mentions_signing_in() {
+        let text = setup_error(&SetupError::MissingApiKey(ProviderKind::OpenAi));
+        assert!(text.contains("yular login openai"), "{text}");
+        assert!(setup_error(&SetupError::NoApiKey).contains("yular login openai"));
+    }
+
+    #[test]
+    fn sign_in_errors_say_what_to_do() {
+        let expired = AgentError::Provider(ProviderError::Auth(
+            "the ChatGPT sign-in can no longer be renewed (invalid_grant)".into(),
+        ));
+        let text = agent_error(&expired, CredentialKind::ChatGptSignIn);
+        assert!(text.contains("yular login openai"), "{text}");
+        assert!(!text.contains("OPENAI_API_KEY"), "{text}");
+
+        let limit = AgentError::Provider(ProviderError::RateLimited {
+            retry_after: None,
+            message: "subscription_sharing_usage_limit_exceeded: Usage limit reached.".into(),
+        });
+        let text = agent_error(&limit, CredentialKind::ChatGptSignIn);
+        assert!(text.contains(USAGE_SETTINGS_URL), "{text}");
+
+        let not_eligible = AgentError::Provider(ProviderError::Auth(
+            "subscription_sharing_user_not_eligible: no".into(),
+        ));
+        let text = agent_error(&not_eligible, CredentialKind::ChatGptSignIn);
+        assert!(!text.contains("yular login"), "{text}");
+
+        let network = AgentError::Provider(ProviderError::Network("timed out".into()));
+        let text = agent_error(&network, CredentialKind::ChatGptSignIn);
+        assert!(!text.contains("OPENAI_BASE_URL"), "{text}");
+    }
+
+    #[test]
+    fn the_sign_in_line_names_the_plan_and_the_usage_page() {
+        let line = using_chatgpt_plan(Some("user@example.com"));
+        assert!(line.starts_with("Using ChatGPT plan"));
+        assert!(line.contains("user@example.com"));
+        assert!(line.contains("Manage usage: https://chatgpt.com/settings/usage"));
+        assert!(!line.contains('\n'));
+    }
+
+    #[test]
+    fn the_status_describes_each_sign_in_state() {
+        let path = Path::new("creds.json");
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        assert!(status_sign_in(None, path, now).contains("none"));
+        let summary = |state| SignInSummary {
+            email: Some("user@example.com".into()),
+            state,
+        };
+        let text = status_sign_in(
+            Some(&summary(SignInState::SignedIn {
+                access_token_expires_at: now + Duration::from_secs(42 * 60 + 5),
+                renewable_until: Some(now + Duration::from_secs(29 * 24 * 3600 + 10)),
+            })),
+            path,
+            now,
+        );
+        assert!(text.contains("signed in as user@example.com"), "{text}");
+        assert!(text.contains("valid for 42 minutes"), "{text}");
+        assert!(text.contains("about 29 days"), "{text}");
+        assert!(text.contains("creds.json"), "{text}");
+        let text = status_sign_in(
+            Some(&summary(SignInState::SignedIn {
+                access_token_expires_at: now - Duration::from_secs(1),
+                renewable_until: Some(now + Duration::from_secs(3600)),
+            })),
+            path,
+            now,
+        );
+        assert!(text.contains("expired; it is renewed"), "{text}");
+        let text = status_sign_in(Some(&summary(SignInState::PlanUsageNotGranted)), path, now);
+        assert!(text.contains("may not use your ChatGPT plan"), "{text}");
+        let text = status_sign_in(Some(&summary(SignInState::SignedOut)), path, now);
+        assert!(text.contains("signed out"), "{text}");
     }
 
     #[test]
