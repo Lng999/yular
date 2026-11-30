@@ -9,17 +9,31 @@ aşama başlamaz.
 
 İlk açık sürüm olan v0.1, 0-5 arası aşamaları kapsar.
 
-| Aşama | Ne yapılır | Bitti ölçütü |
-|---|---|---|
-| **0. Hazırlık** | Depo, lisanslar, çalışma alanı iskeleti, üç platformda CI | Çalışma alanı macOS, Linux ve Windows'ta derlenir, testler geçer |
-| **1. En küçük çalışan döngü** | Streaming sağlayıcı istemcileri, ajan döngüsü, dört araç (oku, yaz, düzenle, kabuk), düz terminal çıktısı | Küçük bir depoda verilen hatayı bulup düzeltir |
-| **2. Çekirdek mimari** | Çekirdek–arayüz protokolü, oturum deposu, izin sistemi, çalışan ajanı durdurma, proje talimat dosyaları | Kapatılan oturum kaldığı yerden devam eder; çekirdek arayüz olmadan test edilir |
-| **3. Terminal arayüzü** | Akışlı çıktı, izin diyalogları, fark görünümü, oturum listesi, betiklenebilir etkileşimsiz mod | Günlük işte kullanılacak kadar iyidir |
-| **4. Sağlamlık** | Bağlam sıkıştırma, prompt cache, canlı maliyet göstergesi, hata kurtarma, arka plan süreçleri, sandbox, MCP istemcisi | Birkaç saatlik oturum çökmez ve bağlamını kaybetmez |
-| **5. İlk açık sürüm (v0.1)** | Belgeler, sürüm derlemeleri, tek komutla kurulum | Yeni biri tek komutla kurup kullanır |
-| **6. Masaüstü uygulaması** | Çekirdeğin gömülü olduğu Tauri kabuğu: sohbet, fark görüntüleyici, oturum sekmeleri | Aynı oturum iki arayüzden de tutarlı açılır |
-| **7. Çoklu model ve alt ajanlar** | Başka sağlayıcılar, yedek zincirler, ayrı worktree'lerde alt ajanlar, model yönlendirme tablosu, bütçeler, çekirdeği başka makinede çalıştırma | Güçlü model planlar, ucuz model uygular, maliyet dökümü görünür |
-| **8. Temelin ötesi** | Geri alma ve çatallama içeren zaman çizelgesi, kalıcı hafıza, bildirim ve uzaktan onay, hedef olarak uzak makineler, skill ve hook'lar, yerleşik değerlendirme seti | Bu sırayla, birer birer eklenir |
+## Şu anki durum
+
+- **0. aşama bitti.** Çalışma alanı derleniyor; CI, macOS, Linux ve Windows'ta
+  biçimlendirmeyi, lint kontrollerini ve testleri çalıştırıyor.
+- **1. aşama uygulandı; canlı API'lerle doğrulama bekliyor.** İki sağlayıcı
+  istemcisi, ajan döngüsü, dört araç ve satır tabanlı komut satırı hazır.
+  Uçtan uca testler, gerçek programı iki API'yi de taklit eden yerel sahte
+  sunuculara karşı çalıştırıyor: program bir dosyayı okuyor, içindeki hatayı
+  düzeltiyor, bir kabuk komutu çalıştırıyor ve yanıt veriyor; bu, üç platformda
+  da geçiyor. Gerçek Anthropic ve OpenAI API'leriyle ise henüz çalıştırılmadı.
+  Yani aşamanın ölçütü ("küçük bir depoda verilen hatayı bulup düzeltir")
+  şimdilik yalnızca sahte sunuculara karşı karşılandı.
+- **2. aşamaya henüz başlanmadı.**
+
+| Aşama | Ne yapılır | Bitti ölçütü | Durum |
+|---|---|---|---|
+| **0. Hazırlık** | Depo, lisanslar, çalışma alanı iskeleti, üç platformda CI | Çalışma alanı macOS, Linux ve Windows'ta derlenir, testler geçer | Bitti |
+| **1. En küçük çalışan döngü** | Streaming sağlayıcı istemcileri, ajan döngüsü, dört araç (oku, yaz, düzenle, kabuk), düz terminal çıktısı | Küçük bir depoda verilen hatayı bulup düzeltir | Uygulandı; canlı API kontrolü bekliyor |
+| **2. Çekirdek mimari** | Çekirdek–arayüz protokolü, oturum deposu, izin sistemi, çalışan ajanı durdurma, proje talimat dosyaları | Kapatılan oturum kaldığı yerden devam eder; çekirdek arayüz olmadan test edilir | Başlanmadı |
+| **3. Terminal arayüzü** | Akışlı çıktı, izin diyalogları, fark görünümü, oturum listesi, betiklenebilir etkileşimsiz mod | Günlük işte kullanılacak kadar iyidir | Başlanmadı |
+| **4. Sağlamlık** | Bağlam sıkıştırma, prompt cache, canlı maliyet göstergesi, hata kurtarma, arka plan süreçleri, sandbox, MCP istemcisi | Birkaç saatlik oturum çökmez ve bağlamını kaybetmez | Başlanmadı |
+| **5. İlk açık sürüm (v0.1)** | Belgeler, sürüm derlemeleri, tek komutla kurulum | Yeni biri tek komutla kurup kullanır | Başlanmadı |
+| **6. Masaüstü uygulaması** | Çekirdeğin gömülü olduğu Tauri kabuğu: sohbet, fark görüntüleyici, oturum sekmeleri | Aynı oturum iki arayüzden de tutarlı açılır | Başlanmadı |
+| **7. Çoklu model ve alt ajanlar** | Başka sağlayıcılar, yedek zincirler, ayrı worktree'lerde alt ajanlar, model yönlendirme tablosu, bütçeler, çekirdeği başka makinede çalıştırma | Güçlü model planlar, ucuz model uygular, maliyet dökümü görünür | Başlanmadı |
+| **8. Temelin ötesi** | Geri alma ve çatallama içeren zaman çizelgesi, kalıcı hafıza, bildirim ve uzaktan onay, hedef olarak uzak makineler, skill ve hook'lar, yerleşik değerlendirme seti | Bu sırayla, birer birer eklenir | Başlanmadı |
 
 ## Tasarım taahhütleri
 

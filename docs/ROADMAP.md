@@ -9,17 +9,30 @@ does not start.
 
 The first public release, v0.1, covers stages 0 to 5.
 
-| Stage | What gets built | Done when |
-|---|---|---|
-| **0. Groundwork** | Repository, licenses, workspace skeleton, CI on three platforms | The workspace builds and tests pass on macOS, Linux and Windows |
-| **1. Smallest working loop** | Streaming provider clients, the agent loop, four tools (read, write, edit, shell), plain terminal output | It can find and fix a given bug in a small repository |
-| **2. Core architecture** | The core/front-end protocol, session storage, the permission system, interrupting a running agent, project instruction files | A closed session resumes where it stopped; the core is tested without any interface |
-| **3. Terminal interface** | Streaming output, permission dialogs, diff view, session list, a scriptable non-interactive mode | It is good enough for daily work |
-| **4. Robustness** | Context compaction, prompt caching, live cost display, error recovery, background processes, sandboxing, MCP client | A session of several hours neither crashes nor loses its thread |
-| **5. First public release (v0.1)** | Documentation, release builds, one-command install | Someone new can install and use it with one command |
-| **6. Desktop app** | A Tauri shell with the core embedded: chat, diff viewer, session tabs | The same session opens consistently from both interfaces |
-| **7. Multiple models and sub-agents** | More providers, fallback chains, sub-agents in separate worktrees, a model routing table, budgets, running the core on another machine | A strong model plans, a cheaper one executes, and the cost breakdown is visible |
-| **8. Beyond the basics** | Timeline with undo and forking, persistent memory, notifications and remote approval, remote machines as targets, skills and hooks, a built-in evaluation set | Added one at a time, in that order |
+## Where things stand
+
+- **Stage 0 is done.** The workspace builds, and CI checks formatting, lints
+  and tests on macOS, Linux and Windows.
+- **Stage 1 is implemented; verification against the live APIs is pending.**
+  Both provider clients, the agent loop, the four tools and the line-based
+  command line exist. End-to-end tests run the real binary against local mock
+  servers that imitate both APIs: it reads a file, fixes a bug in it, runs a
+  shell command and answers, on all three platforms. It has not yet been run
+  against the real Anthropic or OpenAI APIs, so the stage's check ("it can find
+  and fix a given bug in a small repository") has been met only against mocks.
+- **Stage 2 has not started.**
+
+| Stage | What gets built | Done when | Status |
+|---|---|---|---|
+| **0. Groundwork** | Repository, licenses, workspace skeleton, CI on three platforms | The workspace builds and tests pass on macOS, Linux and Windows | Done |
+| **1. Smallest working loop** | Streaming provider clients, the agent loop, four tools (read, write, edit, shell), plain terminal output | It can find and fix a given bug in a small repository | Implemented; live-API check pending |
+| **2. Core architecture** | The core/front-end protocol, session storage, the permission system, interrupting a running agent, project instruction files | A closed session resumes where it stopped; the core is tested without any interface | Not started |
+| **3. Terminal interface** | Streaming output, permission dialogs, diff view, session list, a scriptable non-interactive mode | It is good enough for daily work | Not started |
+| **4. Robustness** | Context compaction, prompt caching, live cost display, error recovery, background processes, sandboxing, MCP client | A session of several hours neither crashes nor loses its thread | Not started |
+| **5. First public release (v0.1)** | Documentation, release builds, one-command install | Someone new can install and use it with one command | Not started |
+| **6. Desktop app** | A Tauri shell with the core embedded: chat, diff viewer, session tabs | The same session opens consistently from both interfaces | Not started |
+| **7. Multiple models and sub-agents** | More providers, fallback chains, sub-agents in separate worktrees, a model routing table, budgets, running the core on another machine | A strong model plans, a cheaper one executes, and the cost breakdown is visible | Not started |
+| **8. Beyond the basics** | Timeline with undo and forking, persistent memory, notifications and remote approval, remote machines as targets, skills and hooks, a built-in evaluation set | Added one at a time, in that order | Not started |
 
 ## Design commitments
 
