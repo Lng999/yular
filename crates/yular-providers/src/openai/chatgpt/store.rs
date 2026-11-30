@@ -580,6 +580,19 @@ mod tests {
     }
 
     #[test]
+    fn a_file_of_another_format_version_is_not_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CredentialStore::new(dir.path());
+        store.save(&record("a")).unwrap();
+        let text = std::fs::read_to_string(store.credentials_path())
+            .unwrap()
+            .replace("\"version\": 1", "\"version\": 2");
+        std::fs::write(store.credentials_path(), text).unwrap();
+        let error = store.load().unwrap_err();
+        assert!(error.to_string().contains("version 2"), "{error}");
+    }
+
+    #[test]
     fn a_wrongly_typed_field_is_reported_without_its_content() {
         let dir = tempfile::tempdir().unwrap();
         let store = CredentialStore::new(dir.path());
