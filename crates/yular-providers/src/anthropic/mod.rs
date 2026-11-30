@@ -1,0 +1,118 @@
+//! The Anthropic Messages API.
+//!
+//! A model call is one `POST /v1/messages` request with `"stream": true`. The
+//! work is split across three files so each can be read on its own:
+//!
+//! - `request.rs` turns yular's [`Request`] into the JSON body Anthropic expects.
+//! - `response.rs` reads the server-sent events of a successful response and
+//!   assembles them into [`StreamEvent`](crate::StreamEvent)s.
+//! - `errors.rs` turns failed responses into [`ProviderError`]s.
+
+mod errors;
+mod request;
+mod response;
+
+use std::fmt;
+
+use async_trait::async_trait;
+use reqwest::header::HeaderValue;
+
+use crate::{EventStream, Provider, ProviderError, Request};
+
+/// The public Anthropic API endpoint.
+pub const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
+
+/// The API version sent in the `anthropic-version` header.
+///
+/// Anthropic ships breaking changes only behind a new version date, so pinning
+/// it keeps the wire format this module was written against.
+const API_VERSION: &str = "2026-10-21";
+
+/// This provider's id, as returned by [`Provider::id`]. It also tags the
+/// reasoning blocks this provider produces, so it must never change.
+const PROVIDER_ID: &str = "anthropic";
+
+/// A client for the Anthropic Messages API, authenticated with an API key.
+#[derive(Clone)]
+pub struct AnthropicProvider {
+    api_key: String,
+    base_url: String,
+    client: reqwest::Client,
+}
+
+impl AnthropicProvider {
+    /// Creates a client that talks to the public Anthropic API.
+    pub fn new(api_key: impl Into<String>) -> Self {
+        Self {
+            api_key: api_key.into(),
+            base_url: DEFAULT_BASE_URL.to_owned(),
+            client: reqwest::Client::new(),
+        }
+    }
+
+    /// Points the client at another server, such as a proxy or a test double.
+    /// `base_url` has no trailing slash and no `/v1` suffix.
+    pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.base_url = base_url.into();
+        self
+    }
+
+    /// The API key as an HTTP header value.
+    ///
+    /// The value is marked sensitive so that reqwest never prints it, for
+    /// example when a request is logged with `{:?}`.
+    fn api_key_header(&self) -> Result<HeaderValue, ProviderError> {
+        let mut value = HeaderValue::from_str(&self.api_key).map_err(|_| {
+            // Deliberately does not echo the key back.
+            ProviderError::Auth(
+                "the API key contains characters that are not allowed in an HTTP header".to_owned(),
+            )
+        })?;
+        value.set_sensitive(true);
+        Ok(value)
+    }
+}
+
+// Written by hand instead of derived so that the API key never ends up in a
+// log line or panic message through `{:?}`.
+impl fmt::Debug for AnthropicProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AnthropicProvider")
+            .field("api_key", &"<redacted>")
+            .field("base_url", &self.base_url)
+            .finish_non_exhaustive()
+    }
+}
+
+#[async_trait]
+impl Provider for AnthropicProvider {
+    fn id(&self) -> &'static str {
+        PROVIDER_ID
+    }
+
+    fn default_model(&self) -> &'static str {
+        "claude-opus-5-5"
+    }
+
+    async fn stream(&self, request: Request) -> Result<EventStream, ProviderError> {
+        let body = request::build_body(&request);
+        let url = format!("{}/v1/messages", self.base_url.trim_end_matches('/'));
+
+        let response = self
+            .client
+            .post(url)
+            .header("x-api-key", self.api_key_header()?)
+            .header("anthropic-version", API_VERSION)
+            .header("accept", "text/event-stream")
+            .json(&body)
+            .send()
+            .await
+            .map_err(errors::from_transport_error)?;
+
+        if !response.status().is_success() {
+            return Err(errors::from_error_response(response).await);
+        }
+
+        Ok(response::into_event_stream(response))
+    }
+}
