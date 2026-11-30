@@ -107,10 +107,11 @@ impl Provider for AnthropicProvider {
             .json(&body)
             .send()
             .await
-            .map_err(errors::from_transport_error)?;
+            .map_err(|error| errors::redact(errors::from_transport_error(error), &self.api_key))?;
 
         if !response.status().is_success() {
-            return Err(errors::from_error_response(response).await);
+            let error = errors::from_error_response(response).await;
+            return Err(errors::redact(error, &self.api_key));
         }
 
         Ok(response::into_event_stream(response))

@@ -811,6 +811,14 @@ async fn errors_never_contain_the_api_key() {
     ))
     .await;
     assert!(!error.to_string().contains(API_KEY));
+    // Even when a proxy echoes the key back in its error body.
+    let echoed = start_error(error_response(
+        401,
+        "authentication_error",
+        &format!("invalid x-api-key: {API_KEY}"),
+    ))
+    .await;
+    assert!(!echoed.to_string().contains(API_KEY), "{echoed}");
     let provider = AnthropicProvider::new(API_KEY);
     assert!(!format!("{provider:?}").contains(API_KEY));
 }

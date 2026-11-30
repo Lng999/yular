@@ -72,6 +72,36 @@ pub(super) fn from_stream_error(error: ApiErrorDetail) -> ProviderError {
     }
 }
 
+/// Removes the API key from an error's message.
+///
+/// The key is never copied into an error on purpose, but a proxy or a
+/// misconfigured server may echo it back in its error body, and that body
+/// ends up on the user's screen.
+pub(super) fn redact(error: ProviderError, api_key: &str) -> ProviderError {
+    if api_key.is_empty() {
+        return error;
+    }
+    let clean = |message: String| message.replace(api_key, "<redacted>");
+    match error {
+        ProviderError::Auth(message) => ProviderError::Auth(clean(message)),
+        ProviderError::RateLimited {
+            retry_after,
+            message,
+        } => ProviderError::RateLimited {
+            retry_after,
+            message: clean(message),
+        },
+        ProviderError::Overloaded(message) => ProviderError::Overloaded(clean(message)),
+        ProviderError::InvalidRequest(message) => ProviderError::InvalidRequest(clean(message)),
+        ProviderError::Api { status, message } => ProviderError::Api {
+            status,
+            message: clean(message),
+        },
+        ProviderError::Network(message) => ProviderError::Network(clean(message)),
+        ProviderError::Protocol(message) => ProviderError::Protocol(clean(message)),
+    }
+}
+
 /// Picks the [`ProviderError`] variant for an HTTP status.
 fn classify(status: u16, message: String, retry_after: Option<Duration>) -> ProviderError {
     match status {
@@ -190,6 +220,15 @@ mod tests {
         assert_eq!(
             error_message_from_body(&long, StatusCode::BAD_GATEWAY).len(),
             MAX_RAW_BODY_CHARS + 3
+        );
+    }
+
+    #[test]
+    fn redact_removes_every_copy_of_the_key() {
+        let error = ProviderError::Auth("invalid key sk-ant-123, really sk-ant-123".into());
+        assert_eq!(
+            redact(error, "sk-ant-123"),
+            ProviderError::Auth("invalid key <redacted>, really <redacted>".into())
         );
     }
 
