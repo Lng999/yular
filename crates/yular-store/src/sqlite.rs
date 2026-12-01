@@ -222,6 +222,10 @@ impl SessionStore for SqliteStore {
         })
     }
 
+    fn session_record(&self, id: &SessionId) -> Result<SessionRecord, StoreError> {
+        self.read(|tx| select_session(tx, id))
+    }
+
     fn load_session(&self, id: &SessionId) -> Result<StoredSession, StoreError> {
         self.read(|tx| {
             let record = select_session(tx, id)?;
