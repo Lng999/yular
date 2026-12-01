@@ -72,7 +72,10 @@ pub fn display_path(path: &Path) -> String {
 
 /// [`display_path`] with the home directory given, so it can be tested.
 fn home_relative(path: &Path, home: Option<&Path>) -> String {
+    let path = yular_core::normalise_canonical_path(path);
+    let home = home.map(yular_core::normalise_canonical_path);
     let rest = home
+        .as_deref()
         .filter(|home| !home.as_os_str().is_empty())
         .and_then(|home| path.strip_prefix(home).ok());
     match rest {

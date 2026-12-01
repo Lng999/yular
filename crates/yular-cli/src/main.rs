@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use clap::Parser;
 use tokio::sync::mpsc;
-use yular_core::{SessionHandle, SessionSetup, start_session};
+use yular_core::{SessionHandle, SessionSetup, normalise_canonical_path, start_session};
 use yular_protocol::{ApprovalDecision, Command as SessionCommand, Event, EventEnvelope};
 use yular_tools::builtin_tools;
 
@@ -63,6 +63,7 @@ async fn run(args: Args, printer: Arc<Printer>) -> ExitCode {
     };
     let cwd = match resolve_cwd(args.cwd.as_deref(), &current_dir).and_then(|cwd| {
         cwd.canonicalize()
+            .map(|path| normalise_canonical_path(&path))
             .map_err(|_| setup::SetupError::NotADirectory(cwd))
     }) {
         Ok(cwd) => cwd,
@@ -200,6 +201,28 @@ struct Client<'a> {
 }
 
 impl Client<'_> {
+    /// Give the actor a short opportunity to reap a cancelled shell process
+    /// group and commit its interrupted turn before a forced process exit.
+    async fn finish_interruption(&self, events: &mut mpsc::UnboundedReceiver<EventEnvelope>) {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while let Some(envelope) = events.recv().await {
+                let terminal = matches!(
+                    envelope.event,
+                    Event::TurnFinished { .. }
+                        | Event::TurnFailed { .. }
+                        | Event::TurnInterrupted { .. }
+                );
+                self.printer.event(envelope.event);
+                if terminal {
+                    break;
+                }
+            }
+        })
+        .await;
+        // A stalled tool or store can outlast the deadline. Its process group,
+        // or descendants that detached from it, may then survive this exit.
+    }
+
     async fn turn(
         &self,
         events: &mut mpsc::UnboundedReceiver<EventEnvelope>,
@@ -216,12 +239,16 @@ impl Client<'_> {
             return false;
         }
         let mut interrupted = false;
+        let mut started = false;
         let mut pending: Option<PendingApproval> = None;
         loop {
             tokio::select! {
                 biased;
                 _ = tokio::signal::ctrl_c() => {
-                    if interrupted { std::process::exit(130); }
+                    if interrupted {
+                        self.finish_interruption(events).await;
+                        std::process::exit(130);
+                    }
                     interrupted = true;
                     pending = None;
                     let _ = self.session.send(SessionCommand::Interrupt);
@@ -237,6 +264,7 @@ impl Client<'_> {
                     };
                     let event = envelope.event;
                     match &event {
+                        Event::TurnStarted { .. } => started = true,
                         Event::ApprovalRequested { request } if !interrupted => {
                             let approver = self.approver.clone();
                             let request = request.clone();
@@ -258,7 +286,7 @@ impl Client<'_> {
                         }
                         Event::CommandRejected { .. } => {
                             self.printer.event(event);
-                            return false;
+                            if !started { return false; }
                         }
                         _ => self.printer.event(event),
                     }
@@ -308,5 +336,251 @@ mod tests {
         assert_eq!(classify_input(" /exit "), Input::Exit);
         assert_eq!(classify_input(" fix it "), Input::Prompt("fix it"));
         assert_eq!(classify_input("/exit now"), Input::Prompt("/exit now"));
+    }
+}
+
+#[cfg(test)]
+mod turn_tests {
+    use super::*;
+    use crate::output::testing::Capture;
+    use async_trait::async_trait;
+    use yular_core::{OpenMode, YularDirs};
+    use yular_protocol::{
+        ContentBlock, Message, Role, SessionId, StopReason, ToolSpec, ToolUse, Usage,
+    };
+    use yular_providers::{Completion, EventStream, Provider, ProviderError, Request, StreamEvent};
+    use yular_store::MemoryStore;
+
+    struct WaitingProvider;
+
+    #[async_trait]
+    impl Provider for WaitingProvider {
+        fn id(&self) -> &'static str {
+            "test"
+        }
+        fn default_model(&self) -> &'static str {
+            "test-model"
+        }
+        async fn stream(&self, request: Request) -> Result<EventStream, ProviderError> {
+            if request.tools.is_empty() {
+                return futures::future::pending().await;
+            }
+            Ok(Box::pin(futures::stream::iter([Ok(
+                StreamEvent::Completed(Completion {
+                    message: Message {
+                        role: Role::Assistant,
+                        content: vec![ContentBlock::ToolUse(ToolUse {
+                            id: "cleanup-call".into(),
+                            name: "cleanup".into(),
+                            input: serde_json::json!({}),
+                        })],
+                    },
+                    stop_reason: StopReason::ToolUse,
+                    usage: Usage::default(),
+                }),
+            )])))
+        }
+    }
+
+    struct CleanupTool;
+
+    #[async_trait]
+    impl yular_tools::Tool for CleanupTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "cleanup".into(),
+                description: "Test cleanup".into(),
+                input_schema: serde_json::json!({"type": "object"}),
+            }
+        }
+        fn is_read_only(&self) -> bool {
+            false
+        }
+        fn summarize(&self, _: &serde_json::Value) -> String {
+            "cleanup".into()
+        }
+        fn access(
+            &self,
+            _: &serde_json::Value,
+            _: &yular_tools::ToolContext,
+        ) -> yular_tools::Access {
+            yular_tools::Access::Unknown
+        }
+        async fn call(
+            &self,
+            _: serde_json::Value,
+            ctx: &yular_tools::ToolContext,
+        ) -> yular_tools::ToolOutput {
+            ctx.cancel.cancelled().await;
+            // Simulate cleanup that needs time after cancellation is received.
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            yular_tools::ToolOutput::cancelled()
+        }
+    }
+
+    struct NoInput;
+
+    #[async_trait]
+    impl LineSource for NoInput {
+        async fn read_line(&self) -> Option<String> {
+            None
+        }
+    }
+
+    async fn session_with_tools(
+        tools: Vec<Arc<dyn yular_tools::Tool>>,
+    ) -> (tempfile::TempDir, SessionHandle) {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join("project");
+        std::fs::create_dir(&cwd).unwrap();
+        let handle = start_session(SessionSetup {
+            provider: Arc::new(WaitingProvider),
+            tools,
+            store: Arc::new(MemoryStore::new()),
+            dirs: YularDirs {
+                config_dir: temp.path().join("config"),
+                data_dir: temp.path().join("data"),
+            },
+            cwd,
+            model: None,
+            max_output_tokens: 100,
+            max_steps: 5,
+            allow_all: true,
+            open: OpenMode::New,
+        })
+        .await
+        .unwrap();
+        (temp, handle)
+    }
+
+    async fn session() -> (tempfile::TempDir, SessionHandle) {
+        session_with_tools(Vec::new()).await
+    }
+
+    fn client<'a>(handle: &'a SessionHandle, printer: &'a Arc<Printer>) -> Client<'a> {
+        Client {
+            session: handle,
+            printer,
+            credentials: CredentialKind::ApiKey(ProviderKind::Anthropic),
+            approver: Arc::new(TerminalApprover::new(
+                false,
+                printer.clone(),
+                Arc::new(NoInput),
+            )),
+        }
+    }
+
+    fn envelope(id: &SessionId, seq: u64, event: Event) -> EventEnvelope {
+        EventEnvelope {
+            session_id: id.clone(),
+            seq,
+            event,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rejection_during_a_turn_is_printed_without_abandoning_the_turn() {
+        let (_temp, handle) = session().await;
+        let capture = Capture::default();
+        let printer = Arc::new(capture.printer());
+        let client = client(&handle, &printer);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        for (index, event) in [
+            Event::TurnStarted { turn: 1 },
+            Event::CommandRejected {
+                reason: "stale approval answer".into(),
+            },
+            Event::TextDelta {
+                text: "still running".into(),
+            },
+            Event::TurnFinished {
+                turn: 1,
+                stop_reason: StopReason::EndTurn,
+                usage: Usage::default(),
+                steps: 1,
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            tx.send(envelope(&handle.info().id, index as u64 + 1, event))
+                .unwrap();
+        }
+        assert!(client.turn(&mut rx, "go").await);
+        assert!(
+            capture
+                .stream("err")
+                .contains("command rejected: stale approval answer")
+        );
+        assert!(capture.stream("err").contains("tokens:"));
+        assert_eq!(capture.stream("out"), "still running\n");
+        handle.send(SessionCommand::Shutdown).unwrap();
+        handle.closed().await;
+    }
+
+    #[tokio::test]
+    async fn a_rejection_before_a_turn_starts_ends_the_wait_and_prints_the_reason() {
+        let (_temp, handle) = session().await;
+        let capture = Capture::default();
+        let printer = Arc::new(capture.printer());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        tx.send(envelope(
+            &handle.info().id,
+            1,
+            Event::CommandRejected {
+                reason: "input refused".into(),
+            },
+        ))
+        .unwrap();
+        assert!(!client(&handle, &printer).turn(&mut rx, "go").await);
+        assert_eq!(capture.stream("err"), "command rejected: input refused\n");
+        handle.send(SessionCommand::Shutdown).unwrap();
+        handle.closed().await;
+    }
+
+    #[tokio::test]
+    async fn forced_exit_waits_for_tool_cleanup_and_the_saved_turn() {
+        let (_temp, handle) = session_with_tools(vec![Arc::new(CleanupTool)]).await;
+        let capture = Capture::default();
+        let printer = Arc::new(capture.printer());
+        let mut rx = handle.subscribe();
+        handle
+            .send(SessionCommand::SendInput { text: "go".into() })
+            .unwrap();
+        while !matches!(
+            rx.recv().await.unwrap().event,
+            Event::ToolCallStarted { .. }
+        ) {}
+        handle.send(SessionCommand::Interrupt).unwrap();
+        let started = tokio::time::Instant::now();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client(&handle, &printer).finish_interruption(&mut rx),
+        )
+        .await
+        .unwrap();
+        assert!(capture.stream("err").contains("tokens:"));
+        assert!(started.elapsed() >= std::time::Duration::from_millis(50));
+        // A terminal event is emitted only after the actor saves the summary.
+        handle.send(SessionCommand::Shutdown).unwrap();
+        handle.closed().await;
+    }
+
+    #[tokio::test]
+    async fn forced_exit_has_a_one_second_deadline_when_cleanup_stalls() {
+        let (_temp, handle) = session().await;
+        let capture = Capture::default();
+        let printer = Arc::new(capture.printer());
+        let (_tx, mut rx) = mpsc::unbounded_channel();
+        let started = tokio::time::Instant::now();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            client(&handle, &printer).finish_interruption(&mut rx),
+        )
+        .await
+        .unwrap();
+        assert!(started.elapsed() >= std::time::Duration::from_secs(1));
+        handle.send(SessionCommand::Shutdown).unwrap();
+        handle.closed().await;
     }
 }

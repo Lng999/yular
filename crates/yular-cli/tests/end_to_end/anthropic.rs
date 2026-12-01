@@ -591,8 +591,11 @@ async fn session_listing_and_resume_by_suffix_work_without_loading_credentials()
     assert_success(&list);
     assert!(list.stdout.contains("4 messages"));
     assert!(
-        list.stdout
-            .contains(&project.path().canonicalize().unwrap().display().to_string())
+        list.stdout.contains(
+            &yular_core::normalise_canonical_path(&project.path().canonicalize().unwrap())
+                .display()
+                .to_string()
+        )
     );
     assert_eq!(api.request_bodies().await.len(), 2);
 }
@@ -729,4 +732,27 @@ async fn ctrl_c_interrupts_a_running_turn_and_the_next_prompt_succeeds() {
             .len(),
         2
     );
+}
+
+#[tokio::test]
+async fn the_two_tool_readme_example_has_matching_usage() {
+    let mut script = fix_the_bug_script();
+    // The example reads and edits, then answers, without the shell step.
+    script.remove(2);
+    let api = FakeApi::start(Provider::Anthropic, script).await;
+    let project = Project::new();
+    let run = run_one_shot(&api, &project, &["--yes"]).await;
+    assert_success(&run);
+    assert_eq!(project.source(), FIXED_SOURCE);
+    let usage = run.stderr.lines().last().unwrap();
+    assert_eq!(usage, "tokens: 230 input, 300 cached, 62 output");
+    for readme in [
+        include_str!("../../../../README.md"),
+        include_str!("../../../../README.tr.md"),
+    ] {
+        assert!(readme.contains(usage));
+        assert!(readme.contains("* read math_utils.py\n  done"));
+        assert!(readme.contains("* edit math_utils.py\n  done"));
+    }
+    assert_eq!(api.request_bodies().await.len(), 3);
 }
