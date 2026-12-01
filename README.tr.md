@@ -9,17 +9,12 @@ terminal arayüzü ve masaüstü uygulaması.
 dil modeli için aynı işi görür: modele araç, hafıza ve sınır verir, onu göreve
 odaklı tutar.
 
-> **Durum: [yol haritasının](docs/ROADMAP.tr.md) 1. aşaması tamamlandı.**
-> `yular` komutu bir modeli dört araçla döngü içinde çalıştırıyor.
-> 30.11.2026'da ilk kez canlı bir modelle, macOS'te, ChatGPT aboneliğiyle
-> giriş yapılarak çalıştı: üç adımlık gerçek bir görevde bir dosyayı okudu,
-> hatayı buldu, `edit` ile düzeltti, testi `shell` ile çalıştırdı ve sonucu
-> bildirdi. **Canlı olarak henüz denenmeyenler:** Anthropic API'si, OpenAI'ın
-> API anahtarıyla kullanımı ve Linux ya da Windows'ta herhangi bir canlı
-> çalıştırma. Bunlar yalnızca yerel sahte sunuculara karşı yapılan testlerle
-> sınanıyor. **Henüz sandbox yok**: araç çağrıları sizin kullanıcı
-> yetkilerinizle çalışır ([Güvenlik notları](#güvenlik-notları) bölümüne
-> bakın).
+> **2. aşama uygulandı.** Satır tabanlı CLI artık kayıtlı geçmişi, izin
+> kararlarını, kesmeyi ve proje talimatlarını yöneten bir oturum aktörü
+> kullanıyor. Testler çekirdeği arayüz olmadan sınayıp yerel sahte sağlayıcılara
+> karşı ayrı CLI süreçleri arasında oturumu devam ettiriyor. Bu değişiklik
+> macOS'te kontrol edildi; Linux ve Windows için CI doğrulaması bekleniyor.
+> Bu aşamada canlı model ya da gerçek giriş kullanılmadı. Henüz sandbox yok.
 
 ## Bugün neler çalışıyor
 
@@ -30,17 +25,22 @@ odaklı tutar.
 - **Dört araç:** dosya okuma (`read`), dosya yazma (`write`), dosyanın bir
   kısmını değiştirme (`edit`) ve komut çalıştırma (`shell`; macOS ve Linux'ta
   bash ya da sh, Windows'ta PowerShell).
-- **Onay soruları:** `read` sormadan çalışır. `write`, `edit` ve `shell`
-  çağrılarının her biri için önce size sorulur; `--yes` verirseniz sorulmaz.
-  Standart girdi bir terminal değilse (örneğin bir pipe ya da betik içinde)
-  soruyu yanıtlayacak kimse olmadığından bu çağrılar reddedilir ve modele
-  nedeni bildirilir.
+- **İzin kararları:** proje içindeki okumalar genelde sormadan çalışır; gizli
+  bilgi tutabilecek dosyalar, dışarıdaki okumalar, yazmalar ve komutlar onay
+  ister. Ret kuralları ve yular'ın korunan dizinleri `--yes` ile de geçerlidir.
+  Sorular tek seferlik izin, ret ve kapsamı belli hatırlama seçenekleri sunar.
+- **Kayıtlı oturumlar:** her çalıştırma geçmişi kaydeder. Bulunduğunuz dizindeki
+  son oturuma dönmek için `--continue`, birini seçmek için `--resume ID`,
+  listelemek için `yular sessions` kullanılır. `--ephemeral` geçmişi yalnızca
+  bellekte tutar.
+- **Proje talimatları:** kullanıcı ve proje `AGENTS.md` dosyaları sistem
+  istemine eklenir; proje dizinlerinde bu dosya yoksa `CLAUDE.md` okunur.
+- **Kesme:** Ctrl-C turu durdurur ve geride geçerli bir kayıtlı geçmiş bırakır.
 - **Tek seferlik ve etkileşimli kullanım:** komuta bir istem verirseniz o işi
   yapıp çıkar; istemsiz başlatırsanız istemleri satır satır yazarsınız.
 
-Henüz olmayanlar: kaydedilen oturumlar, tam ekran terminal arayüzü, masaüstü
-uygulaması, proje talimat dosyaları ve [yol haritasındaki](docs/ROADMAP.tr.md)
-diğer her şey.
+Tam ekran terminal arayüzü, masaüstü uygulaması, sandbox ve bağlam sıkıştırma
+[yol haritasının](docs/ROADMAP.tr.md) sonraki aşamalarında.
 
 ## Derleme ve çalıştırma
 
@@ -90,7 +90,10 @@ mesajında geri gönderse bile onu mesajdan çıkarır.
 | `PROMPT` ya da `-p, --prompt PROMPT` | Yalnızca bu istemi çalıştırıp çıkar. Verilmezse yular, `/exit` yazılana ya da girdi bitene kadar istemleri satır satır okur |
 | `--provider anthropic\|openai` | Kullanılacak sağlayıcı |
 | `--model ID` | Kullanılacak model. Varsayılanlar: Anthropic için `claude-opus-5-5`, API anahtarıyla OpenAI için `gpt-6.2-astra`, ChatGPT girişiyle OpenAI için `gpt-6.2-sol` |
-| `-y, --yes` | Hiç sormadan bütün araç çağrılarına izin verir |
+| `-y, --yes` | Ret kuralları ve korunan yollar dışında sormadan izin verir |
+| `-c, --continue` | Bu dizinde en son kullanılan oturuma döner |
+| `-r, --resume ID` | En az dört karakterlik, tek bir oturumu belirleyen id başlangıcı ya da sonuyla oturum seçer |
+| `--ephemeral` | Oturumu yalnızca bellekte tutar; devam etme seçenekleriyle birlikte kullanılmaz |
 | `--max-steps N` | Tek bir istemin yol açabileceği en fazla model çağrısı (varsayılan 50) |
 | `-C, --cwd DIR` | Çalışılacak dizin (varsayılan: bulunduğunuz dizin) |
 
@@ -106,6 +109,101 @@ istem başarısız olduysa ya da yular başlayamadıysa 0'dan farklıdır.
 | `yular logout openai` | Çıkış yapar: kayıtlı token'ları iptal edip siler |
 | `yular logout openai --forget` | yular'ın hesabınızdaki kaydını da unutur |
 | `yular auth` | Hangi kimlik bilgilerinin hazır olduğunu, hiçbir gizli bilgiyi göstermeden listeler |
+| `yular sessions [--all]` | Bu dizinin ya da bütün dizinlerin kayıtlı oturumlarını listeler |
+
+### Kayıtlı oturumlar
+
+```sh
+yular "başarısız testi incele"
+yular --continue "düzeltmeyi uygula"
+yular sessions
+yular --resume 12ab34cd "testleri çalıştır"
+yular sessions --all
+```
+
+Liste, en son kullanılan oturumdan başlayarak id'nin son sekiz karakterini,
+son kullanımdan beri geçen süreyi, mesaj sayısını ve başlığı gösterir.
+`--all` diğer dizinleri de ekler. Oturumlar, yular'ın yerel veri dizinindeki
+`sessions.db` SQLite dosyasına kaydedilir: Linux'ta `~/.local/share/yular`
+(ya da `$XDG_DATA_HOME/yular`), macOS'te `~/Library/Application Support/yular`,
+Windows'ta `%LOCALAPPDATA%\yular`. İstemler, model yanıtları ve araç sonuçları
+bu geçmişte yer alır; veritabanını özel bilgi olarak koruyun. `--ephemeral`
+oturum veritabanı oluşturmaz.
+
+Devam ederken kayıtlı çalışma dizini, model ve sistem istemi aynen kullanılır;
+talimat dosyalarının sonradan değişmesi bunu etkilemez. Açıkça `--model`
+verilirse kayıtlı model ve seçilen sağlayıcı güncellenir; aksi hâlde kayıtlı
+sağlayıcı kullanılmalıdır. Başka bir süreç aynı oturumu değiştirirse geçmişler
+birleştirilmez; oturumu yeniden açmanız istenir.
+
+### İzin kuralları ve onay seçenekleri
+
+Yular, yapılandırma dizinindeki (`credentials.json` ile aynı yerdeki)
+`permissions.toml` dosyasını ve proje kökündeki `.yular/permissions.toml`
+dosyasını okur. Proje kökü, içinde `.git` girdisi bulunan en yakın üst
+dizindir; böyle bir dizin yoksa çalışma dizinidir.
+
+Kurallar TOML `[[rule]]` tablolarıdır. `effect` alanı `"allow"`, `"ask"` ya da
+`"deny"` olur; `tool` isteğe bağlıdır. Bir kuralda tek hedef bulunabilir:
+komutun tamamı için `command`, basit komut öneki için `command_prefix` ya da
+proje köküne göre dosya kalıbı için `path`. Mutlak yollar ve `~/` de
+desteklenir. Örneğin:
+
+```toml
+[[rule]]
+effect = "deny"
+tool = "write"
+path = "secrets/**"
+```
+
+Deponun kendi dosyası yalnızca kısıtlama getirebilir; izin veren kuralları
+uyarıyla yok sayılır. Hatalı bir dosya, ret kuralının sessizce atlanması yerine
+başlatmayı durdurur. Dosya araçlarında önce korunan yapılandırma ve veri
+yolları, sonra ret kuralları, `--yes`, sorma kuralları, hatırlanan/kullanıcıya
+ait izinler ve varsayılanlar uygulanır. Proje içindeki okumalar varsayılan
+olarak serbesttir; `.env` ve `*.key` gibi adlar onay ister. Diğer erişimler
+de sorulur.
+
+Soruda `y` bir kez izin verir. Numaralı her seçenek, neyin hangi kapsamda
+hatırlanacağını açıkça gösterir. `n` reddeder; başka bir metin yazarsanız
+çağrı reddedilir ve metniniz gerekçe olarak modele iletilir. Eski `a` yanıtı
+artık izin vermez. Proje için seçimler veri dizininde,
+`grants/<proje-özeti>.toml` altında, depoların dışında tutulur. Oturumluk
+seçimler aktör kapanınca biter. Seçim kaydedilemezse uyarı çıkar ama o çağrıya
+yine izin verilir. Standart girdi terminal değilse sorular reddedilir ve
+modele, kullanıcının `--yes` ile yeniden çalıştırması gerektiği bildirilir.
+
+Bu kurallar sandbox değildir. İzin verilen bir komut korunan dosyaları
+okuyabilir, ağa çıkabilir, derleme betikleri çalıştırabilir veya dosyaları
+değiştirebilir; dosya kuralları kabuk komutunun içeriğini incelemez. Komut
+önekiyle yazılan retler farklı yazımları, birleşik komutları, sarmalayıcıları
+ya da takma adları kapsamaz. Kontrolden sonraki dosya değişiklikleri, sabit
+bağlantılar ve Unicode normalizasyon farkları da koruma kapsamında değildir.
+Karar sırası, eşleştirme ayrıntıları ve sınırlar için
+[izin crate'inin belgelerine](crates/yular-permissions/src/lib.rs) bakın.
+
+### Proje talimatları
+
+Yeni sistem istemine varsayılan talimatlardan sonra önce yular'ın
+yapılandırma dizinindeki `AGENTS.md`, ardından proje kökünden çalışma
+dizinine kadar her dizinin `AGENTS.md` dosyası eklenir. Bir proje dizininde
+`AGENTS.md` yoksa `CLAUDE.md` kullanılır. Kullanıcı düzeyinde `CLAUDE.md`
+okunmaz. Her dosyanın yolu içerikten önce belirtilir. CLI, yüklenen
+dosyaları ve uyarıları açılışta bir kez gösterir.
+
+Her dosyanın ilk 64 KiB'ı alınır ve kesildiyse not düşülür; bölümün tamamı
+256 KiB ile sınırlıdır. Geçersiz UTF-8 içeren dosyalar uyarıyla atlanır.
+Talimatlar içeriktir; izin kararlarını değiştiremez. Devam edilen oturumda
+dosyalar yeniden okunmaz, kayıtlı sistem istemi kullanılır.
+
+### Çalışmayı kesme
+
+Tur sürerken Ctrl-C onu iptal eder. Modelin yarım yanıtı atılır; çalışan araç
+iptal temizliğini tamamlar ve bekleyen çağrılara iptal sonucu yazılır.
+Etkileşimli kullanımda sonra yeni bir mesaj girebilirsiniz. Tur bitmeden
+ikinci Ctrl-C doğrudan çıkar; boşta istem beklerken Ctrl-C de çıkar.
+Zorla çıkış, çalışan aracın temizliği bitirdiğini garanti edemez. Başarılı,
+başarısız ve kesilmiş turların hepsinde kullanım özeti yazdırılır.
 
 ### API anahtarı yerine ChatGPT aboneliği
 
@@ -192,42 +290,30 @@ Claude aboneliğiyle giriş sunulmuyor; Anthropic API anahtarıyla kullanılır.
 ### Örnek oturum
 
 ```text
-$ export ANTHROPIC_API_KEY=...
 $ yular "fix the bug in math_utils.py"
 I'll look at the file first.
 * read math_utils.py
   done
-Allow edit math_utils.py? [y]es / [n]o / [a]lways: y
+Allow edit math_utils.py? [y]es / [1] Allow `edit` on this file for this session / [2] Allow `edit` on any file in this project for this session / [3] Always allow `edit` on any file in this project / [n]o: y
 * edit math_utils.py
-  done
-Allow shell: cat math_utils.py? [y]es / [n]o / [a]lways: y
-* shell: cat math_utils.py
   done
 Fixed: `add` now returns a + b.
 tokens: 270 input, 450 cached, 77 output
 ```
 
-Bu, uçtan uca testlerin çalıştırdığı görevdir; dolayısıyla modelin satırları
-gerçek bir modelden değil, sahte sunucudan gelir. Arayüz şimdilik yalnızca
-İngilizce.
-
-Onay sorusunda `y` o çağrıya izin verir, `a` aynı aracın bu oturumdaki sonraki
-bütün çağrılarına izin verir, `n` ise reddeder. Bunların dışında yazdığınız her
-şey de reddetmek anlamına gelir ve gerekçe olarak modele iletilir; böylece
-modele ne yapması gerektiğini aynı cevapta söyleyebilirsiniz.
+Bu örnek, olaylarla çalışan satır arayüzünü gösterir; metin ve sayılar modelin
+yanıtına göre değişir. Arayüz şimdilik yalnızca İngilizcedir.
 
 ## Güvenlik notları
 
-- **Henüz sandbox yok.** Araç çağrıları sizin kullanıcı yetkilerinizle
-  çalışır: `shell` sizin çalıştırabileceğiniz her komutu çalıştırabilir,
-  `write` ve `edit` sizin değiştirebileceğiniz her dosyayı değiştirebilir.
-- **Kayıtlı giriş düz metin bir dosyadır.** Bir model kandırılırsa (örneğin
-  okuduğu bir dosyaya gizlenmiş talimatlarla) yular'ın kendi `read` ve
-  `shell` araçları bu dosyayı okuyabilir. Bunun önündeki engel onay
-  sorularıdır; bu yüzden güvenmediğiniz içerik üzerinde `--yes`
-  kullanmayın.
-- **Planlananlar:** girişi işletim sisteminin anahtar zincirinde (keychain)
-  saklamak ve araçları bir sandbox içinde çalıştırmak.
+- Araçlar sizin kullanıcı yetkilerinizle çalışır. Onay vermek, etkileri sınırlamaz.
+- Yular'ın yapılandırma ve veri dosyalarına doğrudan okuma/yazma erişimi izin
+  motoruyla korunur. İzin verilen bir kabuk komutu bu dosyalara, düz metin
+  giriş token'larına ve kayıtlı konuşmalara yine erişebilir.
+- `shell` alt sürecinin ortamından `ANTHROPIC_API_KEY` ve `OPENAI_API_KEY`
+  çıkarılır; `env` gibi komutlar bu değişkenleri modele aktaramaz. Miras
+  alınan diğer gizli bilgiler ve dosyalar yalıtılmaz.
+- İşletim sisteminin anahtarlığında saklama ve sandbox sonraki aşamalardadır.
 
 ## Ne olacak
 
@@ -240,7 +326,7 @@ modele ne yapması gerektiğini aynı cevapta söyleyebilirsiniz.
 - **Tek binary.** Kurulacak ayrı bir çalışma ortamı yok.
 - **İki dilli.** Arayüz ve belgeler İngilizce ve Türkçe.
 - **Elindekilerle uyumlu.** `AGENTS.md` ve `CLAUDE.md` proje talimatlarını
-  okuyacak; skill ve hook uyumluluğu da planlanıyor.
+  okuyor; skill ve hook uyumluluğu da planlanıyor.
 
 Yapım sırası için [yol haritasına](docs/ROADMAP.tr.md) bakın.
 
@@ -251,8 +337,8 @@ Yapım sırası için [yol haritasına](docs/ROADMAP.tr.md) bakın.
 | `yular-protocol` | Çekirdek ile arayüzlerin paylaştığı olay, komut ve mesaj tipleri |
 | `yular-providers` | Model sağlayıcı istemcileri (HTTP + streaming) |
 | `yular-tools` | Yerleşik araçlar: oku, yaz, düzenle, kabuk (arama planlanıyor) |
-| `yular-permissions` | İzin kuralları ve sandbox (başlanmadı) |
-| `yular-store` | Oturum deposu (başlanmadı) |
+| `yular-permissions` | İzin kararları ve hatırlanan seçimler (sandbox yok) |
+| `yular-store` | SQLite ve bellek içi oturum deposu |
 | `yular-core` | Ajan döngüsü, oturum durumu, bağlam yönetimi |
 | `yular-tui` | Tam ekran terminal arayüzü (başlanmadı) |
 | `yular-cli` | Satır tabanlı sade arayüzüyle `yular` komutu |
