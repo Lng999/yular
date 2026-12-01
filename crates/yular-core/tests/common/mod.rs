@@ -211,7 +211,7 @@ impl Fixture {
         let temp = tempfile::tempdir().unwrap();
         let cwd = temp.path().join("project");
         std::fs::create_dir_all(cwd.join(".git")).unwrap();
-        let cwd = cwd.canonicalize().unwrap();
+        let cwd = yular_core::normalise_canonical_path(&cwd.canonicalize().unwrap());
         let dirs = YularDirs {
             config_dir: temp.path().join("config"),
             data_dir: temp.path().join("data"),

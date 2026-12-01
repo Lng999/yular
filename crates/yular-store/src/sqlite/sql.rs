@@ -72,6 +72,8 @@ pub(super) const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (session_id, position)
     ) STRICT;
     ",
+    // Version 2: detect message replacements as well as appends.
+    "ALTER TABLE sessions ADD COLUMN revision INTEGER NOT NULL DEFAULT 0;",
 ];
 
 // Sessions.
@@ -87,7 +89,7 @@ pub(super) const INSERT_SESSION: &str = "
 pub(super) const SELECT_SESSION: &str = "
     SELECT id, created_at_ms, updated_at_ms, cwd, provider, model, system_prompt, title,
            parent_id, message_count, turn_count, input_tokens, output_tokens,
-           cache_read_input_tokens, cache_creation_input_tokens
+           cache_read_input_tokens, cache_creation_input_tokens, revision
     FROM sessions
     WHERE id = ?1";
 
@@ -96,7 +98,7 @@ pub(super) const SELECT_SESSION: &str = "
 pub(super) const LIST_SESSIONS: &str = "
     SELECT id, created_at_ms, updated_at_ms, cwd, provider, model, system_prompt, title,
            parent_id, message_count, turn_count, input_tokens, output_tokens,
-           cache_read_input_tokens, cache_creation_input_tokens
+           cache_read_input_tokens, cache_creation_input_tokens, revision
     FROM sessions
     WHERE ?1 IS NULL OR cwd = ?1
     ORDER BY updated_at_ms DESC, id DESC
@@ -109,14 +111,14 @@ pub(super) const SESSIONS_WITH_PREFIX: &str = "
     WHERE substr(id, 1, length(?1)) = ?1 OR substr(id, -length(?1)) = ?1
     ORDER BY id";
 
-pub(super) const SELECT_MESSAGE_COUNT: &str = "
-    SELECT message_count FROM sessions WHERE id = ?1";
+pub(super) const SELECT_MESSAGE_STATE: &str = "
+    SELECT message_count, revision FROM sessions WHERE id = ?1";
 
 pub(super) const SET_MESSAGE_COUNT: &str = "
-    UPDATE sessions SET message_count = ?2, updated_at_ms = ?3 WHERE id = ?1";
+    UPDATE sessions SET message_count = ?2, updated_at_ms = ?3, revision = ?4 WHERE id = ?1";
 
-pub(super) const TOUCH_SESSION: &str = "
-    UPDATE sessions SET updated_at_ms = ?2 WHERE id = ?1";
+pub(super) const SET_REVISION: &str = "
+    UPDATE sessions SET updated_at_ms = ?2, revision = ?3 WHERE id = ?1";
 
 /// `?2` says whether to change the title at all, `?3` is the new title
 /// (NULL removes it). NULL in `?4` or `?5` keeps the provider or model.

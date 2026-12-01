@@ -12,7 +12,8 @@ use yular_store::{
 
 use crate::control::Control;
 use crate::{
-    CoreError, OpenMode, SessionClosed, SessionInfo, SessionSetup, instructions, permissions,
+    CoreError, OpenMode, SessionClosed, SessionInfo, SessionSetup, instructions,
+    normalise_canonical_path, permissions,
 };
 
 /// A clonable command port and opening-time information for one actor.
@@ -105,6 +106,9 @@ pub(crate) struct Actor {
     pub setup: SessionSetup,
     pub record: SessionRecord,
     pub history: Vec<Message>,
+    // Metadata updates may return a newer record; only history writes or
+    // a reload may advance the revision attached to this history snapshot.
+    pub revision: u64,
     pub engine: Engine,
     pub specs: Vec<ToolSpec>,
     pub control: Control,
@@ -128,7 +132,7 @@ pub(crate) async fn start(setup: SessionSetup) -> Result<SessionHandle, CoreErro
     let default_model = setup.provider.default_model().to_owned();
     let mut dirs = setup.dirs.clone();
     let allow_all = setup.allow_all;
-    let (stored, info, engine) = tokio::task::spawn_blocking(move || {
+    let (stored, revision, info, engine) = tokio::task::spawn_blocking(move || {
         dirs.config_dir = resolve_directory(&dirs.config_dir)?;
         dirs.data_dir = resolve_directory(&dirs.data_dir)?;
         let resumed = matches!(open, OpenMode::Resume(_));
@@ -137,6 +141,7 @@ pub(crate) async fn start(setup: SessionSetup) -> Result<SessionHandle, CoreErro
         let mut stored = match open {
             OpenMode::New => {
                 let cwd = cwd.canonicalize().map_err(|e| CoreError::Setup(format!("cannot open working directory: {e}")))?;
+                let cwd = normalise_canonical_path(&cwd);
                 if cwd.to_str().is_none() {
                     return Err(CoreError::Setup("the working directory must be valid Unicode so it can be stored without losing its spelling".into()));
                 }
@@ -156,10 +161,11 @@ pub(crate) async fn start(setup: SessionSetup) -> Result<SessionHandle, CoreErro
                     system_prompt: loaded.prompt, title: None, parent: None,
                 })?;
                 let info = opening_info(&record, root, false, files, warnings);
-                return Ok((StoredSession { record, messages: Vec::new() }, info, engine));
+                return Ok((StoredSession { record, messages: Vec::new() }, 0, info, engine));
             }
             OpenMode::Resume(id) => store.load_session(&id)?,
         };
+        stored.record.cwd = normalise_canonical_path(&stored.record.cwd);
         if !stored.messages.is_empty() {
             validate_history(&stored.messages)?;
         }
@@ -175,13 +181,15 @@ pub(crate) async fn start(setup: SessionSetup) -> Result<SessionHandle, CoreErro
         let root = instructions::project_root(&stored.record.cwd);
         let (engine, engine_warnings) = permissions::load(&root, &dirs, allow_all)?;
         warnings.extend(engine_warnings);
+        let revision = stored.record.revision;
         if let Some(model) = model {
             stored.record = store.update_session(&stored.record.id, SessionUpdate {
                 provider: Some(provider), model: Some(model), ..SessionUpdate::default()
             })?;
         }
+        stored.record.cwd = normalise_canonical_path(&stored.record.cwd);
         let info = opening_info(&stored.record, root, resumed, files, warnings);
-        Ok::<_, CoreError>((stored, info, engine))
+        Ok::<_, CoreError>((stored, revision, info, engine))
     }).await.map_err(|e| CoreError::Setup(format!("session setup worker failed: {e}")))??;
 
     let info = Arc::new(info);
@@ -201,6 +209,7 @@ pub(crate) async fn start(setup: SessionSetup) -> Result<SessionHandle, CoreErro
     };
     let actor = Actor {
         next_turn: stored.record.turn_count + 1,
+        revision,
         record: stored.record,
         history: stored.messages,
         engine,
@@ -294,8 +303,10 @@ impl Actor {
             Ok(stored)
                 if stored.messages.is_empty() || validate_history(&stored.messages).is_ok() =>
             {
+                self.revision = stored.record.revision;
                 self.history = stored.messages;
                 self.record = stored.record;
+                self.record.cwd = normalise_canonical_path(&self.record.cwd);
             }
             _ => self.unavailable = true,
         }
@@ -308,7 +319,7 @@ impl Actor {
 /// grants file inside a repository while its lexical spelling looks external.
 fn resolve_directory(path: &std::path::Path) -> Result<std::path::PathBuf, CoreError> {
     match path.canonicalize() {
-        Ok(path) => Ok(path),
+        Ok(path) => Ok(normalise_canonical_path(&path)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let parent = path
                 .parent()
