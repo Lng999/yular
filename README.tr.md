@@ -133,8 +133,11 @@ oturum veritabanı oluşturmaz.
 Devam ederken kayıtlı çalışma dizini, model ve sistem istemi aynen kullanılır;
 talimat dosyalarının sonradan değişmesi bunu etkilemez. Açıkça `--model`
 verilirse kayıtlı model ve seçilen sağlayıcı güncellenir; aksi hâlde kayıtlı
-sağlayıcı kullanılmalıdır. Başka bir süreç aynı oturumu değiştirirse geçmişler
-birleştirilmez; oturumu yeniden açmanız istenir.
+sağlayıcı kullanılmalıdır. Başka bir süreç aynı oturuma yazmışsa tur başarısız
+olur ve oturumu yeniden açmanız istenir; geçmişler hiçbir zaman birleştirilmez.
+Bu kontrol yalnızca mesaj sayısına baktığı için, son turu yarım kalmış bir
+oturuma iki süreç aynı anda girdi eklerse biri diğerinin girdisini fark
+edilmeden ezebilir. Bir oturumu aynı anda tek bir süreçten kullanın.
 
 ### İzin kuralları ve onay seçenekleri
 

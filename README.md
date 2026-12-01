@@ -128,7 +128,11 @@ the database as private. `--ephemeral` saves no session database.
 Resuming uses the saved working directory, model and identical system prompt,
 even if instruction files have since changed. An explicit `--model` changes
 the saved model (and the selected provider); otherwise the saved provider must
-be used. Concurrent writers are refused with a request to reopen the session.
+be used. When another process has written to the session, the turn fails and
+asks you to reopen it; histories are never merged. This check compares message
+counts only, so two processes that both add input to a session whose last turn
+did not finish can overwrite each other unnoticed. Use a session from one
+process at a time.
 
 ### Permissions and approval choices
 
