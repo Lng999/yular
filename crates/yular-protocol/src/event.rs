@@ -35,7 +35,8 @@ pub struct EventEnvelope {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
-    /// The input has been saved and the turn is starting.
+    /// A turn has begun. Its input has been saved, unless saving it failed:
+    /// then `TurnFailed` follows at once, before any model call.
     TurnStarted {
         /// Monotonically increasing turn number within this session.
         turn: u64,
@@ -97,7 +98,7 @@ pub enum Event {
         /// Model calls attempted, including failed or interrupted calls.
         steps: u32,
     },
-    /// A turn failed. Can precede `TurnStarted` if saving the input failed.
+    /// A turn failed.
     TurnFailed {
         /// The attempted turn number.
         turn: u64,

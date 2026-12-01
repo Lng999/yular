@@ -25,11 +25,13 @@ impl Actor {
         let started_at_ms = now_ms();
         let mut usage = Usage::default();
         let mut steps = 0;
-        let mut ending = match self.save_input(text).await {
-            Ok(()) => {
-                self.control.hub.emit(Event::TurnStarted { turn });
-                self.steps(&mut usage, &mut steps).await
-            }
+        let saved = self.save_input(text).await;
+        // Front ends pair every ending with its start, so the start is
+        // reported even when saving the input failed; the turn then fails at
+        // once, before any model call.
+        self.control.hub.emit(Event::TurnStarted { turn });
+        let mut ending = match saved {
+            Ok(()) => self.steps(&mut usage, &mut steps).await,
             Err(error) => Ending::Failed(error),
         };
         let record = TurnRecord {
