@@ -31,6 +31,8 @@ use crate::text;
 pub mod test_overrides {
     /// Replaces the per-user configuration directory.
     pub const CONFIG_DIR: &str = "YULAR_TEST_CONFIG_DIR";
+    /// Replaces the per-user data directory.
+    pub const DATA_DIR: &str = "YULAR_TEST_DATA_DIR";
     /// Replaces `https://auth.openai.com`.
     pub const OPENAI_ISSUER: &str = "YULAR_TEST_OPENAI_ISSUER";
     /// Replaces `https://api.openai.com/v1` for requests made with a sign-in.
@@ -39,7 +41,13 @@ pub mod test_overrides {
     pub const NO_BROWSER: &str = "YULAR_TEST_NO_BROWSER";
 
     /// All of them.
-    pub const ALL: [&str; 4] = [CONFIG_DIR, OPENAI_ISSUER, OPENAI_API_BASE, NO_BROWSER];
+    pub const ALL: [&str; 5] = [
+        CONFIG_DIR,
+        DATA_DIR,
+        OPENAI_ISSUER,
+        OPENAI_API_BASE,
+        NO_BROWSER,
+    ];
 }
 
 /// The model providers yular can talk to.
@@ -392,6 +400,24 @@ pub fn resolve_cwd(requested: Option<&Path>, current_dir: &Path) -> Result<PathB
     // gives `/home/me/project` rather than `/home/me/project/.`. `..` is kept:
     // removing it correctly would require following symbolic links.
     Ok(path.components().collect())
+}
+
+/// Explicit directories for the session, sharing the auth testing boundary.
+pub fn yular_dirs(env: &Environment) -> Option<yular_core::YularDirs> {
+    #[cfg(debug_assertions)]
+    let config_dir = env.get(test_overrides::CONFIG_DIR).map(PathBuf::from);
+    #[cfg(not(debug_assertions))]
+    let config_dir: Option<PathBuf> = None;
+    #[cfg(debug_assertions)]
+    let data_dir = env.get(test_overrides::DATA_DIR).map(PathBuf::from);
+    #[cfg(not(debug_assertions))]
+    let data_dir: Option<PathBuf> = None;
+    #[cfg(not(debug_assertions))]
+    let _ = env;
+    Some(yular_core::YularDirs {
+        config_dir: config_dir.or_else(|| Some(dirs::config_dir()?.join("yular")))?,
+        data_dir: data_dir.or_else(|| Some(dirs::data_local_dir()?.join("yular")))?,
+    })
 }
 
 #[cfg(test)]
