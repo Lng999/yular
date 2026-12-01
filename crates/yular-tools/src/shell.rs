@@ -57,7 +57,8 @@ const BUFFER_HEAD_BYTES: usize = 1024 * 1024;
 const BUFFER_TAIL_BYTES: usize = 2 * 1024 * 1024;
 
 /// Runs a command in the platform's shell (bash or sh on Unix, PowerShell on
-/// Windows).
+/// Windows). Provider API keys (ANTHROPIC_API_KEY and OPENAI_API_KEY) are
+/// removed from the child environment, so commands cannot echo them to the model.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ShellTool;
 
@@ -161,6 +162,7 @@ async fn run_command(input: &Value, ctx: &ToolContext) -> Result<ToolOutput, Too
 
     let shell = detect_shell();
     let mut command = shell_command(shell, command_text);
+    remove_provider_credentials(&mut command);
     command
         .current_dir(&ctx.cwd)
         .stdin(Stdio::null())
@@ -541,6 +543,13 @@ fn byte_index_of_char(text: &str, char_index: usize) -> usize {
         .map_or(text.len(), |(byte_index, _)| byte_index)
 }
 
+/// Keep provider credentials out of commands and their descendants.
+fn remove_provider_credentials(command: &mut Command) {
+    command
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("OPENAI_API_KEY");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -904,5 +913,28 @@ mod tests {
         assert!(cancelled_at.elapsed() < Duration::from_secs(20));
         assert!(output.is_error);
         assert!(output.content.contains("cancelled"), "{}", output.content);
+    }
+}
+
+#[cfg(test)]
+mod credential_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn commands_do_not_inherit_provider_keys() {
+        let script = if cfg!(windows) {
+            r#"Write-Output "$env:ANTHROPIC_API_KEY/$env:OPENAI_API_KEY""#
+        } else {
+            r#"printf '%s/%s' "$ANTHROPIC_API_KEY" "$OPENAI_API_KEY""#
+        };
+        let mut command = shell_command(detect_shell(), script);
+        // No process-wide environment mutation: this test is safe in parallel.
+        command
+            .env("ANTHROPIC_API_KEY", "dummy-anthropic")
+            .env("OPENAI_API_KEY", "dummy-openai");
+        remove_provider_credentials(&mut command);
+        let output = command.output().await.unwrap();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), "/");
     }
 }
