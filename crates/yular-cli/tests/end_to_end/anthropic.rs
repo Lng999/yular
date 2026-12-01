@@ -245,6 +245,51 @@ async fn fixes_the_bug_with_the_real_tools() {
 }
 
 #[tokio::test]
+async fn shell_commands_do_not_see_the_provider_api_key() {
+    // The binary runs with ANTHROPIC_API_KEY set; a command that lists its
+    // environment must not hand that key to the model.
+    let list_environment = if cfg!(windows) {
+        "Get-ChildItem env: | ForEach-Object { $_.Name + '=' + $_.Value }"
+    } else {
+        "env"
+    };
+    let api = FakeApi::start(
+        Provider::Anthropic,
+        vec![
+            response(
+                message_start(1, 0, 0),
+                vec![tool_block(
+                    0,
+                    "toolu_env",
+                    "shell",
+                    &json!({ "command": list_environment }),
+                )],
+                message_end("tool_use", 1),
+            ),
+            response(
+                message_start(1, 0, 0),
+                vec![text_block(0, &["done"])],
+                message_end("end_turn", 1),
+            ),
+        ],
+    )
+    .await;
+    let project = Project::new();
+
+    let run = run_one_shot(&api, &project, &["--yes"]).await;
+
+    assert_success(&run);
+    let bodies = api.request_bodies().await;
+    let result = tool_result(&bodies[1], "toolu_env");
+    assert_eq!(result["is_error"], false, "{result:#}");
+    let listing = result["content"].as_str().unwrap();
+    // The listing really is the environment: every platform has a PATH.
+    assert!(listing.to_lowercase().contains("path="), "{listing}");
+    assert!(!listing.contains(API_KEY), "{listing}");
+    assert!(!listing.contains("ANTHROPIC_API_KEY"), "{listing}");
+}
+
+#[tokio::test]
 async fn without_yes_and_without_a_terminal_changes_are_denied() {
     let api = FakeApi::start(Provider::Anthropic, fix_the_bug_script()).await;
     let project = Project::new();
