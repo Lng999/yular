@@ -1,0 +1,334 @@
+//! Behaviour only the database store has: the file, its format and its
+//! permissions. The behaviour both stores share is in `conformance.rs`.
+
+mod common;
+
+use std::path::Path;
+
+use common::*;
+use rusqlite::Connection;
+use yular_store::{SessionFilter, SessionStore, SqliteStore, StoreError, TurnStatus};
+
+/// The format version this build writes.
+const CURRENT_VERSION: i64 = 1;
+
+/// A plain connection to the database file, for looking at or damaging it
+/// the way another program could.
+fn raw(path: &Path) -> Connection {
+    Connection::open(path).unwrap()
+}
+
+#[test]
+fn a_reopened_database_holds_everything_that_was_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = database_path(&dir);
+    let store = SqliteStore::open(&path).unwrap();
+    let id = store.create_session(new_session()).unwrap().id;
+    store
+        .append_messages(&id, 0, &messages_of_every_kind())
+        .unwrap();
+    store
+        .record_turn(&id, &turn(TurnStatus::Finished, 7))
+        .unwrap();
+    let before = store.load_session(&id).unwrap();
+    let listed_before = store.list_sessions(&SessionFilter::default()).unwrap();
+    drop(store);
+
+    let store = SqliteStore::open(&path).unwrap();
+    assert_eq!(store.path(), path);
+    assert_eq!(store.load_session(&id).unwrap(), before);
+    assert_eq!(
+        store.list_sessions(&SessionFilter::default()).unwrap(),
+        listed_before
+    );
+    // And the resumed session can be continued.
+    store
+        .append_messages(&id, before.record.message_count, &[text("continue")])
+        .unwrap();
+}
+
+#[test]
+fn a_new_file_gets_the_current_format() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = database_path(&dir);
+    drop(SqliteStore::open(&path).unwrap());
+
+    let connection = raw(&path);
+    let version: i64 = connection
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, CURRENT_VERSION);
+    let journal_mode: String = connection
+        .pragma_query_value(None, "journal_mode", |row| row.get(0))
+        .unwrap();
+    assert_eq!(journal_mode, "wal");
+    let mut tables: Vec<String> = connection
+        .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    tables.sort();
+    assert_eq!(tables, ["messages", "sessions", "turns"]);
+
+    // Opening again does not migrate twice.
+    drop(connection);
+    drop(SqliteStore::open(&path).unwrap());
+}
+
+#[test]
+fn a_database_from_a_newer_yular_is_refused_and_left_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sessions.db");
+    {
+        let connection = raw(&path);
+        connection
+            .execute_batch(
+                "CREATE TABLE sessions_v99 (id TEXT);
+                 INSERT INTO sessions_v99 VALUES ('kept');
+                 PRAGMA user_version = 99;",
+            )
+            .unwrap();
+    }
+    let bytes_before = std::fs::read(&path).unwrap();
+    let files_before = std::fs::read_dir(dir.path()).unwrap().count();
+
+    assert_eq!(
+        SqliteStore::open(&path).unwrap_err(),
+        StoreError::NewerSchema {
+            found: 99,
+            supported: CURRENT_VERSION as u32
+        }
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), bytes_before);
+    assert_eq!(
+        std::fs::read_dir(dir.path()).unwrap().count(),
+        files_before,
+        "no journal or WAL file was created"
+    );
+}
+
+#[test]
+fn a_file_that_is_not_a_database_is_reported_as_corrupt() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sessions.db");
+    std::fs::write(&path, vec![b'x'; 4096]).unwrap();
+    assert!(matches!(
+        SqliteStore::open(&path),
+        Err(StoreError::Corrupt(_))
+    ));
+}
+
+#[test]
+fn a_damaged_message_row_is_reported_with_its_position() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = database_path(&dir);
+    let store = SqliteStore::open(&path).unwrap();
+    let id = store.create_session(new_session()).unwrap().id;
+    store
+        .append_messages(&id, 0, &[text("a"), text("b"), text("c")])
+        .unwrap();
+
+    let damage = |json: &str| {
+        raw(&path)
+            .execute(
+                "UPDATE messages SET message_json = ?1 WHERE session_id = ?2 AND position = 1",
+                [json, id.as_str()],
+            )
+            .unwrap();
+    };
+    // Not JSON at all, and JSON that is no longer a message.
+    for json in ["{not json", r#"{"role":"robot","content":[]}"#] {
+        damage(json);
+        match store.load_session(&id).unwrap_err() {
+            StoreError::Corrupt(reason) => {
+                assert!(reason.contains(id.as_str()), "{reason}");
+                assert!(reason.contains("position 1"), "{reason}");
+            }
+            other => panic!("expected Corrupt, got {other:?}"),
+        }
+    }
+    // The other sessions are still readable.
+    let other = store.create_session(new_session()).unwrap().id;
+    store.load_session(&other).unwrap();
+}
+
+#[test]
+fn a_missing_message_row_is_reported_as_corrupt() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = database_path(&dir);
+    let store = SqliteStore::open(&path).unwrap();
+    let id = store.create_session(new_session()).unwrap().id;
+    store
+        .append_messages(&id, 0, &[text("a"), text("b"), text("c")])
+        .unwrap();
+    raw(&path)
+        .execute(
+            "DELETE FROM messages WHERE session_id = ?1 AND position = 1",
+            [id.as_str()],
+        )
+        .unwrap();
+    assert!(matches!(
+        store.load_session(&id),
+        Err(StoreError::Corrupt(_))
+    ));
+}
+
+#[test]
+fn an_append_that_fails_halfway_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = database_path(&dir);
+    let store = SqliteStore::open(&path).unwrap();
+    let id = store.create_session(new_session()).unwrap().id;
+    store.append_messages(&id, 0, &[text("first")]).unwrap();
+    let before = store.load_session(&id).unwrap();
+
+    // Make the database refuse the third message of the next batch, after
+    // the first two have been inserted.
+    raw(&path)
+        .execute_batch(
+            "CREATE TRIGGER refuse_position_3 BEFORE INSERT ON messages
+             WHEN NEW.position = 3
+             BEGIN SELECT RAISE(ABORT, 'refused by test'); END;",
+        )
+        .unwrap();
+    let batch = [text("second"), text("third"), text("fourth"), text("fifth")];
+    assert!(matches!(
+        store.append_messages(&id, 1, &batch),
+        Err(StoreError::Io(_))
+    ));
+    assert_eq!(store.load_session(&id).unwrap(), before);
+
+    raw(&path)
+        .execute_batch("DROP TRIGGER refuse_position_3")
+        .unwrap();
+    store.append_messages(&id, 1, &batch).unwrap();
+    assert_eq!(store.load_session(&id).unwrap().messages.len(), 5);
+}
+
+#[test]
+fn turns_are_stored_one_row_each() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = database_path(&dir);
+    let store = SqliteStore::open(&path).unwrap();
+    let id = store.create_session(new_session()).unwrap().id;
+    store
+        .record_turn(&id, &turn(TurnStatus::Finished, 1))
+        .unwrap();
+    store
+        .record_turn(&id, &turn(TurnStatus::Failed, 2))
+        .unwrap();
+
+    let rows: Vec<(i64, String, Option<String>, i64)> = raw(&path)
+        .prepare(
+            "SELECT position, status, error, output_tokens FROM turns
+             WHERE session_id = ?1 ORDER BY position",
+        )
+        .unwrap()
+        .query_map([id.as_str()], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        rows,
+        [
+            (0, "finished".to_owned(), None, 2),
+            (
+                1,
+                "failed".to_owned(),
+                Some("the provider returned 500".to_owned()),
+                4
+            ),
+        ]
+    );
+}
+
+#[test]
+fn deleting_a_session_deletes_its_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = database_path(&dir);
+    let store = SqliteStore::open(&path).unwrap();
+    let id = store.create_session(new_session()).unwrap().id;
+    store.append_messages(&id, 0, &[text("a")]).unwrap();
+    store
+        .record_turn(&id, &turn(TurnStatus::Finished, 1))
+        .unwrap();
+    store.delete_session(&id).unwrap();
+
+    let connection = raw(&path);
+    for table in ["sessions", "messages", "turns"] {
+        let count: i64 = connection
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, 0, "rows left in {table}");
+    }
+}
+
+#[test]
+fn a_session_id_that_is_not_valid_is_reported_as_corrupt() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = database_path(&dir);
+    let store = SqliteStore::open(&path).unwrap();
+    store.create_session(new_session()).unwrap();
+    raw(&path)
+        .execute("UPDATE sessions SET id = 'not-an-id'", [])
+        .unwrap();
+    assert!(matches!(
+        store.list_sessions(&SessionFilter::default()),
+        Err(StoreError::Corrupt(_))
+    ));
+}
+
+#[test]
+fn the_default_path_is_in_a_yular_directory() {
+    // Only computes the path; the real directory is never touched by tests.
+    let path = SqliteStore::default_path().unwrap();
+    assert!(path.ends_with(Path::new("yular").join("sessions.db")));
+}
+
+#[test]
+fn opening_works_with_a_directory_containing_spaces_and_non_ascii_characters() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir
+        .path()
+        .join("Ünal Öz")
+        .join("çalışma 漢字")
+        .join("sessions.db");
+    let store = SqliteStore::open(&path).unwrap();
+    let id = store.create_session(new_session()).unwrap().id;
+    drop(store);
+    let store = SqliteStore::open(&path).unwrap();
+    assert_eq!(store.resolve_id(id.as_str()).unwrap(), id);
+}
+
+#[cfg(unix)]
+#[test]
+fn only_the_user_can_read_the_directory_and_the_files() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = database_path(&dir);
+    let store = SqliteStore::open(&path).unwrap();
+    store.create_session(new_session()).unwrap();
+
+    assert_eq!(mode(path.parent().unwrap()), 0o700);
+    assert_eq!(mode(path.parent().unwrap().parent().unwrap()), 0o700);
+    assert_eq!(mode(&path), 0o600);
+    // SQLite gives its write-ahead log and shared-memory files the
+    // database file's permissions.
+    let mut side_files = 0;
+    for suffix in ["-wal", "-shm"] {
+        let side = path.with_file_name(format!("sessions.db{suffix}"));
+        if side.exists() {
+            side_files += 1;
+            assert_eq!(mode(&side), 0o600, "{}", side.display());
+        }
+    }
+    assert!(side_files > 0, "the database uses write-ahead logging");
+}

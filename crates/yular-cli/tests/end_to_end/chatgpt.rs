@@ -55,8 +55,12 @@ async fn finish(mut command: tokio::process::Command) -> Run {
     }
 }
 
+/// The account's email as yular prints it.
+const MASKED_EMAIL: &str = "u…@example.com";
+
+/// Checks that no token, and not the full email address, was printed.
 fn assert_no_secrets(run: &Run) {
-    for secret in SECRETS {
+    for secret in SECRETS.iter().chain([&EMAIL]) {
         assert!(
             !run.stdout.contains(secret),
             "{secret} in stdout:\n{}",
@@ -177,7 +181,9 @@ async fn fixes_the_bug_with_a_chatgpt_sign_in() {
     let first_line = run.stderr.lines().next().unwrap();
     assert_eq!(
         first_line,
-        format!("Using ChatGPT plan ({EMAIL}). Manage usage: https://chatgpt.com/settings/usage")
+        format!(
+            "Using ChatGPT plan ({MASKED_EMAIL}). Manage usage: https://chatgpt.com/settings/usage"
+        )
     );
     assert!(
         run.stderr.contains("* edit math_utils.py"),
@@ -318,6 +324,34 @@ async fn a_sign_in_that_cannot_be_renewed_asks_to_sign_in_again() {
 }
 
 #[tokio::test]
+async fn auth_reports_absurd_or_damaged_credentials_without_a_panic_or_a_leak() {
+    let mock = MockSignIn::start().await;
+    let project = Project::new();
+    let config = tempfile::tempdir().unwrap();
+    let path = config.path().join("credentials.json");
+    for (field, value) in [
+        ("expires_in", json!(u64::MAX)),
+        ("saved_at", json!(u64::MAX)),
+        // A token where a number belongs.
+        ("expires_in", json!("access-old")),
+    ] {
+        let mut file = credentials_file(&mock.issuer(), "access-old", "refresh-old", now());
+        file["openai_chatgpt"]["tokens"][field] = value;
+        std::fs::write(&path, file.to_string()).unwrap();
+
+        let mut command = yular(&mock, config.path(), project.path());
+        command.arg("auth");
+        let run = finish(command).await;
+
+        // An error exit with a message, not a panic (exit code 101).
+        assert_eq!(run.status.code(), Some(1), "{field}: {run:?}");
+        assert!(run.stdout.contains("is damaged"), "{field}: {}", run.stdout);
+        assert!(!run.stderr.contains("panicked"), "{field}: {}", run.stderr);
+        assert_no_secrets(&run);
+    }
+}
+
+#[tokio::test]
 async fn login_status_and_logout() {
     let mock = MockSignIn::start().await;
     let project = Project::new();
@@ -390,7 +424,7 @@ async fn login_status_and_logout() {
     assert!(
         login
             .stderr
-            .contains(&format!("Signed in with ChatGPT as {EMAIL}")),
+            .contains(&format!("Signed in with ChatGPT as {MASKED_EMAIL}")),
         "{}",
         login.stderr
     );
@@ -410,7 +444,9 @@ async fn login_status_and_logout() {
     assert_success(&status);
     assert_no_secrets(&status);
     assert!(
-        status.stdout.contains(&format!("signed in as {EMAIL}")),
+        status
+            .stdout
+            .contains(&format!("signed in as {MASKED_EMAIL}")),
         "{}",
         status.stdout
     );
