@@ -295,7 +295,13 @@ async fn a_broken_permission_file_prevents_opening_and_names_the_file() {
         Ok(_) => panic!("opened invalid rules"),
         Err(error) => error,
     };
-    assert!(error.to_string().contains(&file.display().to_string()));
+    // The session resolves its directories, so the message names the
+    // resolved path: on Windows that expands short names such as RUNNER~1.
+    let resolved = file.canonicalize().unwrap();
+    assert!(
+        error.to_string().contains(&resolved.display().to_string()),
+        "{error}"
+    );
     assert!(
         f.store
             .list_sessions(&Default::default())
