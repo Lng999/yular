@@ -96,6 +96,10 @@ impl SessionStore for MemoryStore {
         Ok(record)
     }
 
+    fn session_record(&self, id: &SessionId) -> Result<SessionRecord, StoreError> {
+        Ok(session_mut(&mut self.sessions(), id)?.record.clone())
+    }
+
     fn load_session(&self, id: &SessionId) -> Result<StoredSession, StoreError> {
         let mut sessions = self.sessions();
         let session = session_mut(&mut sessions, id)?;
@@ -196,7 +200,7 @@ impl SessionStore for MemoryStore {
         let mut matches: Vec<SessionId> = self
             .sessions()
             .keys()
-            .filter(|id| id.as_str().starts_with(&prefix))
+            .filter(|id| id.as_str().starts_with(&prefix) || id.as_str().ends_with(&prefix))
             .cloned()
             .collect();
         matches.sort();
