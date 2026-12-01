@@ -26,6 +26,8 @@ pub(crate) mod request;
 mod session;
 mod store;
 
+use reqwest::Url;
+
 pub use login::{
     BrowserPages, SignInAttempt, SignInError, SignInOutcome, SignOutOutcome, sign_out,
 };
@@ -70,11 +72,37 @@ pub(crate) const DYNAMIC_CLIENT_ID: &str = "dynamic_agent_client";
 /// response ever leaves out `expires_in`.
 pub(crate) const DEFAULT_ACCESS_TOKEN_LIFETIME: u64 = 3600;
 
+/// Describes why a JSON document could not be decoded, without quoting any
+/// of it.
+///
+/// serde_json's own messages quote the values they reject (`invalid type:
+/// string "...", expected u64`), so a token in a field of the wrong type
+/// would end up in the error message. This keeps only the kind of problem
+/// and its position. `what` names the document, such as "the token
+/// response".
+pub(crate) fn json_error(what: &str, err: &serde_json::Error) -> String {
+    use serde_json::error::Category;
+    let problem = match err.classify() {
+        Category::Io => "could not be read",
+        Category::Syntax => "is not valid JSON",
+        Category::Data => "has a field that is missing or has the wrong type",
+        Category::Eof => "ends too early",
+    };
+    format!(
+        "{what} {problem} (line {}, column {})",
+        err.line(),
+        err.column()
+    )
+}
+
 /// The production issuer, which hosts the sign-in endpoints.
 const PRODUCTION_ISSUER: &str = "https://auth.openai.com";
 
 /// The production API base, which serves model requests on this route.
 const PRODUCTION_API_BASE: &str = "https://api.openai.com/v1";
+
+/// The domain every URL in OpenAI's discovery document must be on.
+const PRODUCTION_DOMAIN: &str = "openai.com";
 
 /// Where the sign-in and the model requests go.
 ///
@@ -84,21 +112,65 @@ const PRODUCTION_API_BASE: &str = "https://api.openai.com/v1";
 pub struct Endpoints {
     issuer: String,
     api_base: String,
+    /// The domain that URLs from the discovery document must be on, or
+    /// `None` to require the issuer's own scheme, host and port.
+    trusted_domain: Option<&'static str>,
 }
 
 impl Endpoints {
     /// OpenAI's real endpoints.
     pub fn production() -> Self {
-        Self::custom(PRODUCTION_ISSUER, PRODUCTION_API_BASE)
+        Self {
+            trusted_domain: Some(PRODUCTION_DOMAIN),
+            ..Self::custom(PRODUCTION_ISSUER, PRODUCTION_API_BASE)
+        }
     }
 
     /// Other endpoints, for tests. `issuer` replaces `https://auth.openai.com`
     /// and `api_base` replaces `https://api.openai.com/v1`; neither has a
-    /// trailing slash.
+    /// trailing slash. URLs from the discovery document must then be on the
+    /// issuer's own scheme, host and port.
     pub fn custom(issuer: impl Into<String>, api_base: impl Into<String>) -> Self {
         Self {
             issuer: issuer.into(),
             api_base: api_base.into(),
+            trusted_domain: None,
+        }
+    }
+
+    /// Checks a URL taken from the discovery document (the key set or the
+    /// revocation endpoint) before anything is sent to it.
+    ///
+    /// The discovery document is fetched over the network, and the ID
+    /// token's check is only as good as the keys it points to; the
+    /// revocation request carries the refresh token. So these URLs must be
+    /// `https` and on OpenAI's own domain (`openai.com` or a subdomain).
+    /// With [`Endpoints::custom`], they must instead share the issuer's
+    /// scheme, host and port, which keeps tests against a local mock
+    /// working without allowing any other server.
+    pub(crate) fn check_discovered_url(&self, url: &str) -> Result<Url, String> {
+        let parsed = Url::parse(url).map_err(|_| "is not a valid URL".to_owned())?;
+        let trusted = match self.trusted_domain {
+            Some(domain) => {
+                parsed.scheme() == "https"
+                    && parsed.username().is_empty()
+                    && parsed.password().is_none()
+                    && parsed.domain().is_some_and(|host| {
+                        host == domain
+                            || host
+                                .strip_suffix(domain)
+                                .is_some_and(|prefix| prefix.ends_with('.'))
+                    })
+            }
+            None => Url::parse(&self.issuer).is_ok_and(|issuer| issuer.origin() == parsed.origin()),
+        };
+        if trusted {
+            Ok(parsed)
+        } else {
+            Err(match self.trusted_domain {
+                Some(domain) => format!("is not an https address on {domain}"),
+                None => "is not on the issuer's server".to_owned(),
+            })
         }
     }
 
@@ -151,5 +223,66 @@ mod tests {
             endpoints.responses_url(),
             "https://api.openai.com/v1/responses"
         );
+    }
+
+    #[test]
+    fn json_errors_never_quote_the_document() {
+        let wrong_type: Result<u64, _> = serde_json::from_str(r#""tok-secret""#);
+        let err = wrong_type.unwrap_err();
+        // serde_json itself would quote the value.
+        assert!(err.to_string().contains("tok-secret"));
+        let message = json_error("the token response", &err);
+        assert!(!message.contains("tok-secret"), "{message}");
+        assert!(
+            message.starts_with("the token response has a field"),
+            "{message}"
+        );
+        let syntax = serde_json::from_str::<u64>("{tok-secret").unwrap_err();
+        assert!(!json_error("x", &syntax).contains("tok-secret"));
+    }
+
+    #[test]
+    fn discovered_urls_must_be_https_on_openai_com() {
+        let endpoints = Endpoints::production();
+        for url in [
+            "https://auth.openai.com/.well-known/jwks.json",
+            "https://auth.openai.com/api/accounts/oauth/revoke",
+            "https://openai.com/keys",
+            "https://a.b.openai.com:8443/keys",
+        ] {
+            assert!(endpoints.check_discovered_url(url).is_ok(), "{url}");
+        }
+        for url in [
+            "http://auth.openai.com/.well-known/jwks.json",
+            "https://evil.example/jwks.json",
+            "https://evilopenai.com/jwks.json",
+            "https://openai.com.evil.example/jwks.json",
+            "https://auth.openai.com@evil.example/jwks.json",
+            "https://user@auth.openai.com/jwks.json",
+            "https://127.0.0.2/jwks.json",
+            "ftp://auth.openai.com/jwks.json",
+            "/.well-known/jwks.json",
+            "not a url",
+        ] {
+            assert!(endpoints.check_discovered_url(url).is_err(), "{url}");
+        }
+    }
+
+    #[test]
+    fn with_custom_endpoints_discovered_urls_stay_on_the_issuer() {
+        let endpoints = Endpoints::custom("http://127.0.0.1:4000", "http://127.0.0.1:4000/v1");
+        assert!(
+            endpoints
+                .check_discovered_url("http://127.0.0.1:4000/jwks.json")
+                .is_ok()
+        );
+        for url in [
+            "http://127.0.0.1:4001/jwks.json",
+            "https://127.0.0.1:4000/jwks.json",
+            "http://localhost:4000/jwks.json",
+            "https://auth.openai.com/.well-known/jwks.json",
+        ] {
+            assert!(endpoints.check_discovered_url(url).is_err(), "{url}");
+        }
     }
 }

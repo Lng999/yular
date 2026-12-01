@@ -34,12 +34,18 @@ jsonwebtoken = { version = "10.3", default-features = false, features = ["rust_c
 # Unix only: lets the shell tool kill a timed-out command's whole process group.
 nix = { version = "0.32", default-features = false, features = ["signal"] }
 reqwest = { version = "0.13", features = ["form", "json", "stream"] }
+# The session database. `bundled` compiles SQLite into yular, so no system
+# SQLite is needed on any platform. Newer releases require a newer Rust than
+# 1.85.
+rusqlite = { version = "0.40", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # SHA-256 for the PKCE code challenge.
 sha2 = "0.10"
 tempfile = "3"
 thiserror = "2"
+# Reads and writes the permission rule files (yular-permissions).
+toml = "1"
 tokio = { version = "1", features = [
     "fs",
     "io-std",
@@ -53,6 +59,8 @@ tokio = { version = "1", features = [
 ] }
 # `CancellationToken`, which tells a running tool call to stop.
 tokio-util = "0.7"
+# Session ids: UUID version 7, which sort by creation time.
+uuid = { version = "1.18", features = ["v7"] }
 # Opens the user's browser on the ChatGPT sign-in page.
 webbrowser = "1"
 wiremock = "0.6"

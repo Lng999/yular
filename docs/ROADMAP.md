@@ -13,19 +13,23 @@ The first public release, v0.1, covers stages 0 to 5.
 
 - **Stage 0 is done.** The workspace builds, and CI checks formatting, lints
   and tests on macOS, Linux and Windows.
-- **Stage 1 is implemented; verification against the live APIs is pending.**
-  Both provider clients, the agent loop, the four tools and the line-based
-  command line exist. End-to-end tests run the real binary against local mock
-  servers that imitate both APIs: it reads a file, fixes a bug in it, runs a
-  shell command and answers, on all three platforms. It has not yet been run
-  against the real Anthropic or OpenAI APIs, so the stage's check ("it can find
-  and fix a given bug in a small repository") has been met only against mocks.
+- **Stage 1 is done.** Both provider clients, the agent loop, the four tools
+  and the line-based command line exist. End-to-end tests run the real binary
+  against local mock servers that imitate both APIs: it reads a file, fixes a
+  bug in it, runs a shell command and answers, on all three platforms. On
+  2026-11-30 it ran against a live model for the first time, on macOS, signed
+  in with a ChatGPT plan: in a real three-step task it read a file, found the
+  bug, fixed it with `edit`, ran the test with `shell` and reported. That meets
+  the stage's check ("it can find and fix a given bug in a small repository").
+  Still not verified live: the Anthropic API, the OpenAI API-key path, and any
+  live run on Linux or Windows; those are covered only by tests against mock
+  servers.
 - **Stage 2 has not started.**
 
 | Stage | What gets built | Done when | Status |
 |---|---|---|---|
 | **0. Groundwork** | Repository, licenses, workspace skeleton, CI on three platforms | The workspace builds and tests pass on macOS, Linux and Windows | Done |
-| **1. Smallest working loop** | Streaming provider clients, the agent loop, four tools (read, write, edit, shell), plain terminal output | It can find and fix a given bug in a small repository | Implemented; live-API check pending |
+| **1. Smallest working loop** | Streaming provider clients, the agent loop, four tools (read, write, edit, shell), plain terminal output | It can find and fix a given bug in a small repository | Done (live check on macOS with a ChatGPT plan) |
 | **2. Core architecture** | The core/front-end protocol, session storage, the permission system, interrupting a running agent, project instruction files | A closed session resumes where it stopped; the core is tested without any interface | Not started |
 | **3. Terminal interface** | Streaming output, permission dialogs, diff view, session list, a scriptable non-interactive mode | It is good enough for daily work | Not started |
 | **4. Robustness** | Context compaction, prompt caching, live cost display, error recovery, background processes, sandboxing, MCP client | A session of several hours neither crashes nor loses its thread | Not started |

@@ -9,13 +9,17 @@ terminal arayüzü ve masaüstü uygulaması.
 dil modeli için aynı işi görür: modele araç, hafıza ve sınır verir, onu göreve
 odaklı tutar.
 
-> **Durum: [yol haritasının](docs/ROADMAP.tr.md) 1. aşaması uygulandı.**
-> `yular` komutu bir modeli dört araçla döngü içinde çalıştırabiliyor. Ancak
-> şimdiye kadar yalnızca sağlayıcı API'lerini taklit eden yerel sahte
-> sunuculara karşı test edildi; **canlı Anthropic ve OpenAI API'leriyle (ve
-> gerçek bir ChatGPT girişiyle) henüz denenmedi**. Gerçek bir API'ye
-> bağladığınızda pürüzler çıkabilir. Ayrıca
-> **henüz sandbox yok**: araç çağrıları sizin kullanıcı yetkilerinizle çalışır.
+> **Durum: [yol haritasının](docs/ROADMAP.tr.md) 1. aşaması tamamlandı.**
+> `yular` komutu bir modeli dört araçla döngü içinde çalıştırıyor.
+> 30.11.2026'da ilk kez canlı bir modelle, macOS'te, ChatGPT aboneliğiyle
+> giriş yapılarak çalıştı: üç adımlık gerçek bir görevde bir dosyayı okudu,
+> hatayı buldu, `edit` ile düzeltti, testi `shell` ile çalıştırdı ve sonucu
+> bildirdi. **Canlı olarak henüz denenmeyenler:** Anthropic API'si, OpenAI'ın
+> API anahtarıyla kullanımı ve Linux ya da Windows'ta herhangi bir canlı
+> çalıştırma. Bunlar yalnızca yerel sahte sunuculara karşı yapılan testlerle
+> sınanıyor. **Henüz sandbox yok**: araç çağrıları sizin kullanıcı
+> yetkilerinizle çalışır ([Güvenlik notları](#güvenlik-notları) bölümüne
+> bakın).
 
 ## Bugün neler çalışıyor
 
@@ -52,6 +56,18 @@ cargo test
 
 Derlenen program `target/release/yular` konumundadır. Kaynak ağacından
 doğrudan `cargo run -p yular-cli -- <seçenekler>` ile de çalıştırabilirsiniz.
+
+`yular` komutunu `PATH` üzerinden her dizinde kullanabilmek için klonladığınız
+depodan kurun:
+
+```sh
+cargo install --path crates/yular-cli
+```
+
+Bu komut programı sürüm modunda derler ve Cargo'nun bin dizinine koyar
+(`~/.cargo/bin`, Windows'ta `%USERPROFILE%\.cargo\bin`); rustup bu dizini
+`PATH`'inize ekler. `git pull` sonrasında güncellemek için aynı komutu
+yeniden çalıştırın.
 
 ### Ortam değişkenleri
 
@@ -161,9 +177,15 @@ anahtar zincirinde (keychain) saklamak sonraki bir aşamada planlanıyor.
 Yanındaki `host-id` dosyası, giriş akışının istediği ve bu bilgisayarı
 tanımlayan rastgele bir kimliği tutar; gizli bir bilgi değildir.
 
-**Canlı hizmetle henüz denenmedi.** Giriş şimdiye kadar yalnızca OpenAI'ın
-sunucularını taklit eden yerel sahte sunuculara karşı test edildi; gerçek bir
-ChatGPT hesabıyla denenmedi.
+**Çıktıdaki e-posta adresiniz.** yular hesabın e-posta adresini kısaltarak
+gösterir (örneğin `m…@example.com`); ev dizininizdeki yolları da `~` ile
+başlatır. Böylece çıktısını bir hata bildirimine yapıştırabilirsiniz. Adresin
+tamamı yalnızca kimlik bilgileri dosyasında saklanır.
+
+**Canlı hizmetle yalnızca macOS'te denendi.** 30.11.2026'da yular macOS'te
+gerçek bir ChatGPT hesabıyla giriş yaptı ve bu girişle gerçek bir görevi
+tamamladı. Linux ve Windows'ta giriş şimdiye kadar yalnızca OpenAI'ın
+sunucularını taklit eden yerel sahte sunuculara karşı test edildi.
 
 Claude aboneliğiyle giriş sunulmuyor; Anthropic API anahtarıyla kullanılır.
 
@@ -193,6 +215,19 @@ Onay sorusunda `y` o çağrıya izin verir, `a` aynı aracın bu oturumdaki sonr
 bütün çağrılarına izin verir, `n` ise reddeder. Bunların dışında yazdığınız her
 şey de reddetmek anlamına gelir ve gerekçe olarak modele iletilir; böylece
 modele ne yapması gerektiğini aynı cevapta söyleyebilirsiniz.
+
+## Güvenlik notları
+
+- **Henüz sandbox yok.** Araç çağrıları sizin kullanıcı yetkilerinizle
+  çalışır: `shell` sizin çalıştırabileceğiniz her komutu çalıştırabilir,
+  `write` ve `edit` sizin değiştirebileceğiniz her dosyayı değiştirebilir.
+- **Kayıtlı giriş düz metin bir dosyadır.** Bir model kandırılırsa (örneğin
+  okuduğu bir dosyaya gizlenmiş talimatlarla) yular'ın kendi `read` ve
+  `shell` araçları bu dosyayı okuyabilir. Bunun önündeki engel onay
+  sorularıdır; bu yüzden güvenmediğiniz içerik üzerinde `--yes`
+  kullanmayın.
+- **Planlananlar:** girişi işletim sisteminin anahtar zincirinde (keychain)
+  saklamak ve araçları bir sandbox içinde çalıştırmak.
 
 ## Ne olacak
 
