@@ -305,6 +305,27 @@ async fn a_broken_permission_file_prevents_opening_and_names_the_file() {
 }
 
 #[tokio::test]
+async fn a_data_directory_in_a_repository_is_refused_only_inside_the_project() {
+    // A home directory kept in git puts every data directory inside a
+    // repository; that must not stop yular from opening other projects.
+    let f = Fixture::new(vec![]);
+    std::fs::create_dir(f.temp.path().join(".git")).unwrap();
+    let h = f.open(OpenMode::New).await;
+    let mut rx = h.subscribe();
+    close(&h, &mut rx).await;
+
+    // Inside the project being opened, the repository itself could supply
+    // the grants file, so that is still refused before anything is stored.
+    let mut setup = f.setup(OpenMode::New);
+    setup.dirs.data_dir = f.cwd.join("yular-data");
+    let error = match start_session(setup).await {
+        Ok(_) => panic!("opened with grants inside the project"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("grants"), "{error}");
+}
+
+#[tokio::test]
 async fn truncated_tool_responses_never_run_and_empty_text_is_not_stored() {
     for reason in [
         StopReason::MaxTokens,

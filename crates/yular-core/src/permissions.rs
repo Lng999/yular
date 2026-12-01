@@ -18,12 +18,13 @@ pub(crate) fn load(
     let hash = Sha256::digest(root.to_string_lossy().as_bytes());
     let name = format!("{hash:x}.toml");
     let grants = dirs.data_dir.join("grants").join(name);
-    if grants
-        .ancestors()
-        .any(|dir| dir.join(".git").symlink_metadata().is_ok())
-    {
+    // A grants file inside the project could be supplied by the repository
+    // itself. Any other repository is fine: refusing every data directory
+    // under a `.git` would lock out users who keep their home directory in
+    // git. Both paths are already resolved, so links cannot hide the overlap.
+    if grants.starts_with(root) {
         return Err(PermissionError::InvalidConfig(
-            "the grants file must be outside repositories; choose a data directory outside them"
+            "the grants file must be outside the project; choose a data directory outside it"
                 .into(),
         ));
     }

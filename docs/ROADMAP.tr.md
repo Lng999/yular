@@ -60,7 +60,7 @@ seçenekleri vardır. Kullanıcının kuralları yapılandırma dizinindeki
 `permissions.toml` dosyasında, deponun kısıtlamaları `.yular/permissions.toml`
 dosyasında tutulur. Depo kuralları izin veremez. Örneğin `[[rule]]` altında
 `effect = "deny"`, `tool = "write"` ve `path = "secrets/**"` yazmak o yolun
-altına yazmayı reddeder. Hatırlanan proje izinleri veri dizininde, depoların
+altına yazmayı reddeder. Hatırlanan proje izinleri veri dizininde, projenin
 dışında tutulur. Kontroller izin verilen komutları yalıtmaz ve komutların
 eriştiği yolları incelemez; eşleştirme kuralları ile açık kalan sınırlar
 [izin crate'inin belgelerinde](../crates/yular-permissions/src/lib.rs) anlatılır.
