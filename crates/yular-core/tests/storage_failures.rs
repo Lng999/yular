@@ -95,6 +95,12 @@ impl SessionStore for FailingStore {
 }
 
 fn assert_store_failure(events: &[EventEnvelope]) {
+    // Every ending must follow its start, even when the input was never saved.
+    assert!(
+        matches!(events[0].event, Event::TurnStarted { .. }),
+        "{:?}",
+        events[0].event
+    );
     assert!(matches!(
         &events.last().unwrap().event,
         Event::TurnFailed {
