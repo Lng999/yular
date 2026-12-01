@@ -6,8 +6,8 @@
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
-use yular_core::AgentError;
 use yular_protocol::Usage;
+use yular_protocol::{ErrorInfo, ErrorKind, RememberOption};
 use yular_providers::ProviderError;
 use yular_providers::openai::chatgpt::{
     SignInError, SignInState, SignInSummary, SignOutOutcome, StoreError, USAGE_SETTINGS_URL,
@@ -26,9 +26,10 @@ pub const HELP_PROMPT: &str =
 pub const HELP_PROVIDER: &str = "The model provider to use [default: Anthropic if \
 ANTHROPIC_API_KEY is set, otherwise OpenAI with OPENAI_API_KEY or a ChatGPT sign-in]";
 /// Help for `--model`.
-pub const HELP_MODEL: &str = "The model to use [default: the provider's default model]";
+pub const HELP_MODEL: &str =
+    "The model to use [default: provider default for new sessions, stored model on resume]";
 /// Help for `--yes`.
-pub const HELP_YES: &str = "Approve every tool call without asking";
+pub const HELP_YES: &str = "Allow tool calls without asking, except deny rules and protected paths";
 /// Help for `--max-steps`.
 pub const HELP_MAX_STEPS: &str = "The most model calls one turn may make";
 /// Help for `--cwd`.
@@ -388,8 +389,13 @@ pub fn turn_usage(usage: &Usage) -> String {
 // --- Approval ----------------------------------------------------------------
 
 /// The question asked before a tool call that changes something.
-pub fn approval_prompt(summary: &str) -> String {
-    format!("Allow {summary}? [y]es / [n]o / [a]lways: ")
+pub fn approval_prompt(summary: &str, options: &[RememberOption]) -> String {
+    let mut prompt = format!("Allow {summary}? [y]es");
+    for (index, option) in options.iter().enumerate() {
+        prompt.push_str(&format!(" / [{}] {}", index + 1, option.label));
+    }
+    prompt.push_str(" / [n]o: ");
+    prompt
 }
 
 /// Shown to the user when a tool call is denied because nobody can be asked.
@@ -400,7 +406,7 @@ pub fn denied_without_terminal(summary: &str) -> String {
 /// Sent to the model as the reason for that denial, so it can tell the user.
 pub const NO_ONE_TO_APPROVE: &str = "No one is available to approve tool calls, because yular \
 is not running in an interactive terminal. The user must rerun yular with --yes to allow tool \
-calls that change anything.";
+calls that require approval.";
 
 // --- Errors ------------------------------------------------------------------
 
@@ -444,17 +450,32 @@ pub fn setup_error(error: &SetupError) -> String {
 }
 
 /// Explains why a turn failed, and what the user can do about it.
-pub fn agent_error(error: &AgentError, credentials: impl Into<CredentialKind>) -> String {
-    let message = match error {
-        AgentError::StepLimit { max_steps } => format!(
-            "stopped after {max_steps} model calls without finishing. Send another message to \
-             let it continue, or allow more with --max-steps."
+pub fn agent_error(error: &ErrorInfo, credentials: impl Into<CredentialKind>) -> String {
+    let message = match error.kind {
+        ErrorKind::StepLimit => format!(
+            "{}. Send another message to continue, or allow more with --max-steps.",
+            error.message
         ),
-        AgentError::InvalidHistory(error) => format!("internal error: {error}"),
-        AgentError::Provider(error) => match credentials.into() {
-            CredentialKind::ApiKey(provider) => provider_error(error, provider),
-            CredentialKind::ChatGptSignIn => sign_in_provider_error(error),
-        },
+        ErrorKind::Store | ErrorKind::Internal | ErrorKind::Provider => error.message.clone(),
+        _ => {
+            let provider_error = match error.kind {
+                ErrorKind::Auth => ProviderError::Auth(error.message.clone()),
+                ErrorKind::RateLimited => ProviderError::RateLimited {
+                    retry_after: error.retry_after_ms.map(Duration::from_millis),
+                    message: error.message.clone(),
+                },
+                ErrorKind::Overloaded => ProviderError::Overloaded(error.message.clone()),
+                ErrorKind::InvalidRequest => ProviderError::InvalidRequest(error.message.clone()),
+                ErrorKind::Network => ProviderError::Network(error.message.clone()),
+                _ => ProviderError::Protocol(error.message.clone()),
+            };
+            match credentials.into() {
+                CredentialKind::ApiKey(provider) => {
+                    provider_error_message(&provider_error, provider)
+                }
+                CredentialKind::ChatGptSignIn => sign_in_provider_error(&provider_error),
+            }
+        }
     };
     format!("error: {message}")
 }
@@ -489,11 +510,11 @@ fn sign_in_provider_error(error: &ProviderError) -> String {
             "the provider rejected the request: {message}. Check the model name given with \
              --model: with a ChatGPT sign-in, only the models of your ChatGPT plan are available."
         ),
-        other => provider_error(other, ProviderKind::OpenAi),
+        other => provider_error_message(other, ProviderKind::OpenAi),
     }
 }
 
-fn provider_error(error: &ProviderError, provider: ProviderKind) -> String {
+fn provider_error_message(error: &ProviderError, provider: ProviderKind) -> String {
     match error {
         ProviderError::Auth(message) => format!(
             "the provider did not accept the API key ({message}). Check that {} holds a valid \
@@ -531,8 +552,112 @@ fn provider_error(error: &ProviderError, provider: ProviderKind) -> String {
     }
 }
 
+/// Help for continuing the newest session in this directory.
+pub const HELP_CONTINUE: &str = "Resume the most recently used session in this directory";
+/// Help for selecting a saved session.
+pub const HELP_RESUME: &str = "Resume a session by a unique id prefix or suffix";
+/// Help for memory-only sessions.
+pub const HELP_EPHEMERAL: &str = "Keep this session in memory only";
+/// Help for listing sessions.
+pub const HELP_SESSIONS: &str = "List saved sessions for the current directory";
+/// Help for listing across directories.
+pub const HELP_SESSIONS_ALL: &str = "List sessions from every directory";
+/// Printed after cooperative interruption.
+pub const INTERRUPTED: &str = "interrupted";
+/// No saved session is available to continue.
+pub const NO_SESSION: &str = "error: no saved session exists for this directory.";
+/// Empty session list.
+pub const NO_SESSIONS: &str = "No saved sessions.";
+/// An event stream closed before its terminal event.
+pub const SESSION_CLOSED: &str = "error: the session closed before the turn ended.";
+/// Unsupported provider stored by another build.
+pub const UNKNOWN_PROVIDER: &str = "error: the saved provider is not supported by this build.";
+
+/// A generic opening or store failure.
+pub fn start_error(error: impl std::fmt::Display) -> String {
+    format!("error: {error}")
+}
+/// A setup or runtime warning.
+pub fn warning(message: &str) -> String {
+    format!("warning: {message}")
+}
+/// A rejected session command.
+pub fn rejected(reason: &str) -> String {
+    format!("command rejected: {reason}")
+}
+/// Confirmation that an existing history was opened.
+pub fn resumed(info: &yular_core::SessionInfo) -> String {
+    format!(
+        "Resumed session {} ({} messages).",
+        short_id(&info.id),
+        info.message_count
+    )
+}
+/// The instruction files used to build a new prompt.
+pub fn instructions(files: &[std::path::PathBuf]) -> String {
+    format!(
+        "Instructions: {}",
+        files
+            .iter()
+            .map(|path| display_path(path))
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+/// A human-sized id suitable for suffix resolution.
+pub fn short_id(id: &yular_protocol::SessionId) -> &str {
+    &id.as_str()[id.as_str().len().saturating_sub(8)..]
+}
+/// One session list row. Titles are flattened so a prompt cannot inject rows.
+pub fn session_row(record: &yular_store::SessionRecord, now_ms: i64, all: bool) -> String {
+    let age = Duration::from_millis(now_ms.saturating_sub(record.updated_at_ms).max(0) as u64);
+    let title = record
+        .title
+        .as_deref()
+        .unwrap_or("(untitled)")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let directory = if all {
+        format!("  {}", display_path(&record.cwd))
+    } else {
+        String::new()
+    };
+    format!(
+        "{}  {} ago  {} messages  {}{}",
+        short_id(&record.id),
+        duration(age),
+        record.message_count,
+        title,
+        directory
+    )
+}
+
 #[cfg(test)]
 mod tests {
+    fn failure(error: ProviderError) -> ErrorInfo {
+        let kind = match error {
+            ProviderError::Auth(_) => ErrorKind::Auth,
+            ProviderError::Network(_) => ErrorKind::Network,
+            ProviderError::RateLimited { .. } => ErrorKind::RateLimited,
+            _ => ErrorKind::Provider,
+        };
+        let retry_after_ms = if let ProviderError::RateLimited {
+            retry_after: Some(delay),
+            ..
+        } = &error
+        {
+            Some(delay.as_millis() as u64)
+        } else {
+            None
+        };
+        ErrorInfo {
+            kind,
+            message: error.to_string(),
+            retry_after_ms,
+        }
+    }
+
     use super::*;
     use std::path::PathBuf;
     use std::time::Duration;
@@ -568,8 +693,8 @@ mod tests {
     #[test]
     fn the_approval_prompt_shows_the_summary_and_the_choices() {
         assert_eq!(
-            approval_prompt("edit src/main.rs"),
-            "Allow edit src/main.rs? [y]es / [n]o / [a]lways: "
+            approval_prompt("edit src/main.rs", &[]),
+            "Allow edit src/main.rs? [y]es / [n]o: "
         );
     }
 
@@ -591,7 +716,7 @@ mod tests {
 
     #[test]
     fn an_auth_error_points_at_the_right_variable() {
-        let error = AgentError::Provider(ProviderError::Auth("invalid x-api-key".into()));
+        let error = failure(ProviderError::Auth("invalid x-api-key".into()));
         let text = agent_error(&error, ProviderKind::Anthropic);
         assert!(text.starts_with("error: "));
         assert!(text.contains("ANTHROPIC_API_KEY"));
@@ -600,13 +725,13 @@ mod tests {
 
     #[test]
     fn a_network_error_mentions_the_base_url_variable() {
-        let error = AgentError::Provider(ProviderError::Network("timed out".into()));
+        let error = failure(ProviderError::Network("timed out".into()));
         assert!(agent_error(&error, ProviderKind::OpenAi).contains("OPENAI_BASE_URL"));
     }
 
     #[test]
     fn a_rate_limit_says_how_long_to_wait() {
-        let error = AgentError::Provider(ProviderError::RateLimited {
+        let error = failure(ProviderError::RateLimited {
             retry_after: Some(Duration::from_secs(30)),
             message: "slow down".into(),
         });
@@ -622,27 +747,27 @@ mod tests {
 
     #[test]
     fn sign_in_errors_say_what_to_do() {
-        let expired = AgentError::Provider(ProviderError::Auth(
+        let expired = failure(ProviderError::Auth(
             "the ChatGPT sign-in can no longer be renewed (invalid_grant)".into(),
         ));
         let text = agent_error(&expired, CredentialKind::ChatGptSignIn);
         assert!(text.contains("yular login openai"), "{text}");
         assert!(!text.contains("OPENAI_API_KEY"), "{text}");
 
-        let limit = AgentError::Provider(ProviderError::RateLimited {
+        let limit = failure(ProviderError::RateLimited {
             retry_after: None,
             message: "subscription_sharing_usage_limit_exceeded: Usage limit reached.".into(),
         });
         let text = agent_error(&limit, CredentialKind::ChatGptSignIn);
         assert!(text.contains(USAGE_SETTINGS_URL), "{text}");
 
-        let not_eligible = AgentError::Provider(ProviderError::Auth(
+        let not_eligible = failure(ProviderError::Auth(
             "subscription_sharing_user_not_eligible: no".into(),
         ));
         let text = agent_error(&not_eligible, CredentialKind::ChatGptSignIn);
         assert!(!text.contains("yular login"), "{text}");
 
-        let network = AgentError::Provider(ProviderError::Network("timed out".into()));
+        let network = failure(ProviderError::Network("timed out".into()));
         let text = agent_error(&network, CredentialKind::ChatGptSignIn);
         assert!(!text.contains("OPENAI_BASE_URL"), "{text}");
     }
@@ -736,10 +861,46 @@ mod tests {
     #[test]
     fn the_step_limit_explains_how_to_continue() {
         let text = agent_error(
-            &AgentError::StepLimit { max_steps: 50 },
+            &ErrorInfo {
+                kind: ErrorKind::StepLimit,
+                message: "stopped after 50 calls".into(),
+                retry_after_ms: None,
+            },
             ProviderKind::Anthropic,
         );
         assert!(text.contains("50"));
         assert!(text.contains("--max-steps"));
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+    use yular_store::{MemoryStore, NewSession, SessionStore};
+    #[test]
+    fn list_rows_use_suffix_age_count_title_and_optional_directory() {
+        let store = MemoryStore::new();
+        let record = store
+            .create_session(NewSession {
+                cwd: std::env::temp_dir().join("project"),
+                provider: "fake".into(),
+                model: "model".into(),
+                system_prompt: String::new(),
+                title: Some("fix\n the   tests".into()),
+                parent: None,
+            })
+            .unwrap();
+        let row = session_row(&record, record.updated_at_ms + 120_000, false);
+        assert_eq!(
+            row,
+            format!(
+                "{}  2 minutes ago  0 messages  fix the tests",
+                short_id(&record.id)
+            )
+        );
+        assert!(
+            session_row(&record, record.updated_at_ms, true).contains(&display_path(&record.cwd))
+        );
+        assert!(session_row(&record, 0, false).contains("less than a minute"));
     }
 }

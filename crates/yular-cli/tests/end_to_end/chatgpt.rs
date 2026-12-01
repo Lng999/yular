@@ -31,6 +31,7 @@ fn yular(mock: &MockSignIn, config_dir: &Path, cwd: &Path) -> tokio::process::Co
         .env_remove("OPENAI_API_KEY")
         .env_remove("OPENAI_BASE_URL")
         .env("YULAR_TEST_CONFIG_DIR", config_dir)
+        .env("YULAR_TEST_DATA_DIR", config_dir.join("test-data"))
         .env("YULAR_TEST_OPENAI_ISSUER", mock.issuer())
         .env("YULAR_TEST_OPENAI_API_BASE", mock.api_base())
         .env("YULAR_TEST_NO_BROWSER", "1")
@@ -395,7 +396,9 @@ async fn login_status_and_logout() {
         ALL_SCOPES,
     )))
     .await;
-    let (status, page) = return_to(
+    // This is a local browser imitation, so system proxy settings must
+    // never send the callback to a different server.
+    let callback = reqwest::Url::parse_with_params(
         &params["redirect_uri"],
         &[
             ("code", "the-code"),
@@ -404,7 +407,17 @@ async fn login_status_and_logout() {
             ("scope", ALL_SCOPES),
         ],
     )
-    .await;
+    .unwrap();
+    let response = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .get(callback)
+        .send()
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    let page = response.text().await.unwrap();
     assert_eq!(status, 200);
     assert!(page.contains("signed in"), "{page}");
 

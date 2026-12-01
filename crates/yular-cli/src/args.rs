@@ -47,6 +47,15 @@ pub struct Args {
     #[arg(short = 'y', long, help = text::HELP_YES)]
     pub yes: bool,
 
+    #[arg(short = 'c', long = "continue", conflicts_with_all = ["resume", "ephemeral"], help = text::HELP_CONTINUE)]
+    pub continue_session: bool,
+
+    #[arg(short = 'r', long, value_name = "ID", conflicts_with = "ephemeral", help = text::HELP_RESUME)]
+    pub resume: Option<String>,
+
+    #[arg(long, help = text::HELP_EPHEMERAL)]
+    pub ephemeral: bool,
+
     // At least 1: a turn that may not call the model at all could never succeed.
     #[arg(
         long,
@@ -79,6 +88,11 @@ pub enum Command {
         provider: SignInProvider,
         #[arg(long, help = text::HELP_FORGET)]
         forget: bool,
+    },
+    #[command(about = text::HELP_SESSIONS)]
+    Sessions {
+        #[arg(long, help = text::HELP_SESSIONS_ALL)]
+        all: bool,
     },
     // `yular auth`
     #[command(about = text::HELP_AUTH)]
@@ -259,5 +273,37 @@ mod tests {
         // at the first run of the program.
         use clap::CommandFactory;
         Args::command().debug_assert();
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+    #[test]
+    fn session_flags_and_commands_parse_and_conflict_deliberately() {
+        let parse = |args: &[&str]| {
+            Args::try_parse_from(std::iter::once("yular").chain(args.iter().copied()))
+        };
+        assert!(parse(&["-c", "task"]).unwrap().continue_session);
+        assert_eq!(
+            parse(&["-r", "abcd", "task"]).unwrap().resume.as_deref(),
+            Some("abcd")
+        );
+        assert!(parse(&["--ephemeral", "task"]).unwrap().ephemeral);
+        assert_eq!(
+            parse(&["sessions"]).unwrap().command,
+            Some(Command::Sessions { all: false })
+        );
+        assert_eq!(
+            parse(&["sessions", "--all"]).unwrap().command,
+            Some(Command::Sessions { all: true })
+        );
+        for args in [
+            &["-c", "-r", "abcd"][..],
+            &["-c", "--ephemeral"],
+            &["-r", "abcd", "--ephemeral"],
+        ] {
+            assert!(parse(args).is_err());
+        }
     }
 }

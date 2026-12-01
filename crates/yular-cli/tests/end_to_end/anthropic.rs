@@ -424,3 +424,264 @@ async fn an_empty_answer_leaves_a_valid_history() {
         ] }])
     );
 }
+
+fn simple_answer(answer: &str) -> ResponseTemplate {
+    response(
+        message_start(1, 0, 0),
+        vec![text_block(0, &[answer])],
+        message_end("end_turn", 1),
+    )
+}
+
+#[tokio::test]
+async fn a_second_process_continues_saved_history_and_the_frozen_prompt() {
+    let api = FakeApi::start(
+        Provider::Anthropic,
+        vec![
+            simple_answer("first answer"),
+            simple_answer("second answer"),
+        ],
+    )
+    .await;
+    let project = Project::new();
+    std::fs::write(
+        project.path().join("AGENTS.md"),
+        "Original project guidance.",
+    )
+    .unwrap();
+    let first = run_yular(Invocation {
+        api: &api,
+        project: &project,
+        args: &["first question"],
+        stdin: None,
+        output: Output::Separate,
+    })
+    .await;
+    assert_success(&first);
+    assert!(first.stderr.contains("Instructions:"));
+    std::fs::write(
+        project.path().join("AGENTS.md"),
+        "Changed project guidance.",
+    )
+    .unwrap();
+    let second = run_yular(Invocation {
+        api: &api,
+        project: &project,
+        args: &["--continue", "second question"],
+        stdin: None,
+        output: Output::Separate,
+    })
+    .await;
+    assert_success(&second);
+    assert!(second.stderr.contains("Resumed session"));
+    assert!(second.stderr.contains("2 messages"));
+    let bodies = api.request_bodies().await;
+    assert_eq!(bodies[1]["messages"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        bodies[1]["messages"][0]["content"][0]["text"],
+        "first question"
+    );
+    assert_eq!(
+        bodies[1]["messages"][1]["content"][0]["text"],
+        "first answer"
+    );
+    assert_eq!(
+        bodies[1]["messages"][2]["content"][0]["text"],
+        "second question"
+    );
+    assert_eq!(bodies[0]["system"], bodies[1]["system"]);
+    assert!(
+        bodies[0]["system"]
+            .to_string()
+            .contains("Original project guidance.")
+    );
+}
+
+#[tokio::test]
+async fn session_listing_and_resume_by_suffix_work_without_loading_credentials() {
+    let api = FakeApi::start(
+        Provider::Anthropic,
+        vec![simple_answer("one"), simple_answer("two")],
+    )
+    .await;
+    let project = Project::new();
+    assert_success(&run_one_shot(&api, &project, &[]).await);
+    std::fs::create_dir_all(project.config_dir()).unwrap();
+    std::fs::write(
+        project.config_dir().join("credentials.json"),
+        "invalid credentials JSON",
+    )
+    .unwrap();
+    let list = run_yular(Invocation {
+        api: &api,
+        project: &project,
+        args: &["sessions"],
+        stdin: None,
+        output: Output::Separate,
+    })
+    .await;
+    assert_success(&list);
+    let suffix = list.stdout.split_whitespace().next().unwrap();
+    assert_eq!(suffix.len(), 8);
+    assert!(list.stdout.contains("2 messages"));
+    assert!(list.stdout.contains("fix the bug in math_utils.py"));
+    let resumed = run_yular(Invocation {
+        api: &api,
+        project: &project,
+        args: &["--resume", suffix, "another question"],
+        stdin: None,
+        output: Output::Separate,
+    })
+    .await;
+    assert_success(&resumed);
+    assert!(resumed.stderr.contains(suffix));
+    let list = run_yular(Invocation {
+        api: &api,
+        project: &project,
+        args: &["sessions", "--all"],
+        stdin: None,
+        output: Output::Separate,
+    })
+    .await;
+    assert_success(&list);
+    assert!(list.stdout.contains("4 messages"));
+    assert!(
+        list.stdout
+            .contains(&project.path().canonicalize().unwrap().display().to_string())
+    );
+    assert_eq!(api.request_bodies().await.len(), 2);
+}
+
+#[tokio::test]
+async fn ephemeral_sessions_leave_no_database_or_session_directory() {
+    let api = FakeApi::start(Provider::Anthropic, vec![simple_answer("ok")]).await;
+    let project = Project::new();
+    assert_success(&run_one_shot(&api, &project, &["--ephemeral"]).await);
+    assert!(!project.data_dir().exists());
+    assert!(!project.config_dir().exists());
+}
+
+#[tokio::test]
+async fn a_project_deny_rule_stops_a_tool_even_with_yes() {
+    let api = FakeApi::start(
+        Provider::Anthropic,
+        vec![
+            response(
+                message_start(1, 0, 0),
+                vec![tool_block(0, "denied", "edit", &edit_arguments())],
+                message_end("tool_use", 1),
+            ),
+            simple_answer("denied"),
+        ],
+    )
+    .await;
+    let project = Project::new();
+    std::fs::create_dir(project.path().join(".yular")).unwrap();
+    std::fs::write(
+        project.path().join(".yular/permissions.toml"),
+        "[[rule]]\neffect = \"deny\"\ntool = \"edit\"\npath = \"math_utils.py\"\n",
+    )
+    .unwrap();
+    let run = run_one_shot(&api, &project, &["--yes"]).await;
+    assert_success(&run);
+    assert_eq!(project.source(), BUGGY_SOURCE);
+    let bodies = api.request_bodies().await;
+    assert_eq!(tool_result(&bodies[1], "denied")["is_error"], true);
+    assert!(
+        tool_result(&bodies[1], "denied")["content"]
+            .as_str()
+            .unwrap()
+            .contains("denied by a rule")
+    );
+}
+
+#[tokio::test]
+async fn malformed_project_rules_fail_before_a_model_request() {
+    let api = FakeApi::start(Provider::Anthropic, vec![]).await;
+    let project = Project::new();
+    std::fs::create_dir(project.path().join(".yular")).unwrap();
+    std::fs::write(
+        project.path().join(".yular/permissions.toml"),
+        "[[rule]]\neffect = \"typo\"\n",
+    )
+    .unwrap();
+    let run = run_one_shot(&api, &project, &["--yes"]).await;
+    assert!(!run.status.success());
+    assert!(run.stderr.contains("permissions.toml"));
+    assert!(api.request_bodies().await.is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ctrl_c_interrupts_a_running_turn_and_the_next_prompt_succeeds() {
+    use nix::sys::signal::{Signal, kill};
+    use nix::unistd::Pid;
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let api = FakeApi::start(
+        Provider::Anthropic,
+        vec![
+            simple_answer("discarded").set_delay(std::time::Duration::from_secs(10)),
+            simple_answer("next succeeded"),
+        ],
+    )
+    .await;
+    let project = Project::new();
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_yular"))
+        .current_dir(project.path())
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("OPENAI_BASE_URL")
+        .env("ANTHROPIC_API_KEY", API_KEY)
+        .env("ANTHROPIC_BASE_URL", api.uri())
+        .env("YULAR_TEST_CONFIG_DIR", project.config_dir())
+        .env("YULAR_TEST_DATA_DIR", project.data_dir())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"first\n").await.unwrap();
+    tokio::time::timeout(RUN_TIMEOUT, async {
+        while api.request_bodies().await.is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    kill(Pid::from_raw(child.id().unwrap() as i32), Signal::SIGINT).unwrap();
+    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    tokio::time::timeout(RUN_TIMEOUT, async {
+        loop {
+            let mut line = String::new();
+            assert!(stderr.read_line(&mut line).await.unwrap() > 0);
+            if line.trim() == "interrupted" {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    stdin.write_all(b"second\n/exit\n").await.unwrap();
+    drop(stdin);
+    let output = tokio::time::timeout(RUN_TIMEOUT, child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "next succeeded\n"
+    );
+    let bodies = api.request_bodies().await;
+    assert_eq!(bodies.len(), 2);
+    assert_eq!(bodies[1]["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        bodies[1]["messages"][0]["content"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}
