@@ -11,6 +11,8 @@ repository = "https://github.com/Lng999/yular"
 publish = false
 
 [workspace.dependencies]
+yular-store = { path = "crates/yular-store" }
+yular-permissions = { path = "crates/yular-permissions" }
 yular-core = { path = "crates/yular-core" }
 yular-protocol = { path = "crates/yular-protocol" }
 yular-providers = { path = "crates/yular-providers" }
@@ -55,6 +57,7 @@ tokio = { version = "1", features = [
     "process",
     "rt-multi-thread",
     "sync",
+    "signal",
     "time",
 ] }
 # `CancellationToken`, which tells a running tool call to stop.

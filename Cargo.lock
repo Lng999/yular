@@ -2836,6 +2836,7 @@ dependencies = [
  "dirs",
  "futures",
  "jsonwebtoken",
+ "nix",
  "reqwest",
  "serde_json",
  "tempfile",
@@ -2845,6 +2846,7 @@ dependencies = [
  "yular-core",
  "yular-protocol",
  "yular-providers",
+ "yular-store",
  "yular-tools",
 ]
 
@@ -2855,11 +2857,16 @@ dependencies = [
  "async-trait",
  "futures",
  "serde_json",
+ "sha2",
+ "tempfile",
  "thiserror",
  "tokio",
  "tokio-util",
+ "uuid",
+ "yular-permissions",
  "yular-protocol",
  "yular-providers",
+ "yular-store",
  "yular-tools",
 ]
 
