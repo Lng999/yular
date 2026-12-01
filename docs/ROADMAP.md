@@ -58,7 +58,7 @@ or project. User rules live in the configuration directory's `permissions.toml`;
 repository restrictions live in `.yular/permissions.toml`. Repository rules
 cannot grant permissions. For example, `[[rule]]` with `effect = "deny"`,
 `tool = "write"` and `path = "secrets/**"` refuses writes under that path.
-Grants live outside repositories in the data directory. These checks do not
+Grants live in the data directory, outside the project. These checks do not
 contain allowed commands or inspect their path accesses; the
 [permission crate documentation](../crates/yular-permissions/src/lib.rs) lists
 the matching rules and remaining gaps. The shell child environment removes

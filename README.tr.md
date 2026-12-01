@@ -168,7 +168,7 @@ Soruda `y` bir kez izin verir. Numaralı her seçenek, neyin hangi kapsamda
 hatırlanacağını açıkça gösterir. `n` reddeder; başka bir metin yazarsanız
 çağrı reddedilir ve metniniz gerekçe olarak modele iletilir. Eski `a` yanıtı
 artık izin vermez. Proje için seçimler veri dizininde,
-`grants/<proje-özeti>.toml` altında, depoların dışında tutulur. Oturumluk
+`grants/<proje-özeti>.toml` altında, projenin dışında tutulur. Oturumluk
 seçimler aktör kapanınca biter. Seçim kaydedilemezse uyarı çıkar ama o çağrıya
 yine izin verilir. Standart girdi terminal değilse sorular reddedilir ve
 modele, kullanıcının `--yes` ile yeniden çalıştırması gerektiği bildirilir.

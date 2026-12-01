@@ -160,7 +160,7 @@ At a question, `y` allows once; each numbered option shows exactly what will
 be remembered and whether it lasts for the session or the project. `n` denies;
 other text denies with that text as the reason. The old `a` answer no longer
 allows anything. Project choices are saved under `grants/<project-hash>.toml`
-in yular's data directory, outside repositories. Session choices end when the
+in yular's data directory, outside the project. Session choices end when the
 actor closes. If a choice cannot be saved, yular warns but still allows that
 call. With non-terminal stdin, questions are denied and the model is told to
 ask the user to rerun with `--yes`.
