@@ -8,7 +8,9 @@ use std::sync::Arc;
 
 use serde_json::json;
 use tempfile::TempDir;
-use yular_protocol::{ContentBlock, Message, Reasoning, Role, ToolResult, ToolUse, Usage};
+use yular_protocol::{
+    ContentBlock, Message, Reasoning, Role, ToolResult, ToolStatus, ToolUse, Usage,
+};
 use yular_store::{MemoryStore, NewSession, SessionStore, SqliteStore, TurnRecord, TurnStatus};
 
 /// A store under test, plus a way to get a second handle on the same data,
@@ -101,6 +103,7 @@ pub fn messages_of_every_kind() -> Vec<Message> {
                 }),
                 ContentBlock::Text {
                     text: "I will read it.".to_owned(),
+                    meta: None,
                 },
                 ContentBlock::ToolUse(ToolUse {
                     id: "call_1".to_owned(),
@@ -115,12 +118,12 @@ pub fn messages_of_every_kind() -> Vec<Message> {
                 ContentBlock::ToolResult(ToolResult {
                     tool_use_id: "call_1".to_owned(),
                     content: "fn main() {\n\tprintln!(\"hi\");\n}\n".to_owned(),
-                    is_error: false,
+                    status: ToolStatus::Ok,
                 }),
                 ContentBlock::ToolResult(ToolResult {
                     tool_use_id: "call_2".to_owned(),
                     content: "permission denied".to_owned(),
-                    is_error: true,
+                    status: ToolStatus::Error,
                 }),
             ],
         },
@@ -128,6 +131,7 @@ pub fn messages_of_every_kind() -> Vec<Message> {
             role: Role::Assistant,
             content: vec![ContentBlock::Text {
                 text: String::new(),
+                meta: None,
             }],
         },
     ]

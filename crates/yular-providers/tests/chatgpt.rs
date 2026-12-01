@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use sign_in::*;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, ResponseTemplate};
-use yular_protocol::{Message, ToolSpec};
+use yular_protocol::{ContentBlock, Message, Role, ToolResult, ToolSpec, ToolStatus};
 use yular_providers::openai::OpenAiCredentials;
 use yular_providers::openai::chatgpt::{
     BrowserPages, ChatGptSession, CredentialStore, Endpoints, SignInAttempt, SignInError,
@@ -1216,6 +1216,69 @@ async fn requests_follow_the_documented_rules_for_this_route() {
     );
     assert_eq!(body["tools"][0]["type"], "namespace");
     assert_eq!(body["tools"][0]["tools"][0]["name"], "read");
+}
+
+#[tokio::test]
+async fn tool_statuses_and_assistant_message_items_follow_the_api_key_rules() {
+    // The route has no error flag either, and replays an assistant message
+    // item the same way; only the namespace on function calls differs.
+    let mock = MockSignIn::start().await;
+    let (_dir, store) = new_store();
+    write_credentials(&store, &mock, now());
+    let answer = json!({ "id": "msg_9", "type": "message", "role": "assistant",
+        "status": "completed", "phase": "commentary",
+        "content": [{ "type": "output_text", "text": "Reading.", "annotations": [] }] });
+    let call = json!({ "id": "fc_1", "type": "function_call", "status": "completed",
+        "call_id": "call_1", "name": "read", "namespace": "yular", "arguments": "{}" });
+    mount_responses(
+        &mock,
+        sse(&[
+            json!({ "type": "response.output_text.delta", "delta": "Reading." }),
+            json!({ "type": "response.completed", "response": { "status": "completed",
+                "output": [answer, call], "usage": { "input_tokens": 5, "output_tokens": 1 } } }),
+        ]),
+    )
+    .await;
+    let provider = provider(session(&store, &mock));
+
+    let mut request = model_request();
+    let stream = provider.stream(request.clone()).await.unwrap();
+    let events: Vec<StreamEvent> = stream
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let Some(StreamEvent::Completed(completion)) = events.last() else {
+        panic!("{events:?}");
+    };
+
+    request.messages.push(completion.message.clone());
+    request.messages.push(Message {
+        role: Role::User,
+        content: vec![ContentBlock::ToolResult(ToolResult {
+            tool_use_id: "call_1".to_owned(),
+            content: "The user said no.".to_owned(),
+            status: ToolStatus::Denied,
+        })],
+    });
+    let stream = provider.stream(request).await.unwrap();
+    stream.collect::<Vec<_>>().await;
+
+    let requests = mock.responses_requests().await;
+    let body: Value = serde_json::from_slice(&requests[1].body).unwrap();
+    assert_eq!(
+        body["input"][1],
+        json!({ "type": "message", "role": "assistant", "id": "msg_9",
+                "status": "completed", "phase": "commentary",
+                "content": [{ "type": "output_text", "text": "Reading.", "annotations": [] }] })
+    );
+    assert_eq!(body["input"][2]["namespace"], "yular");
+    assert_eq!(
+        body["input"][3],
+        json!({ "type": "function_call_output", "call_id": "call_1",
+                "output": "[tool call denied]\nThe user said no." })
+    );
 }
 
 #[tokio::test]

@@ -188,14 +188,17 @@ async fn fixes_the_bug_with_the_real_tools() {
     }
 
     // The second request replays the first response item by item: the
-    // reasoning exactly as received, the text, the call to `read`, and the
+    // reasoning exactly as received, the answer, the call to `read`, and the
     // call's real result, the file's content with line numbers.
     assert_eq!(
         bodies[1]["input"],
         json!([
             user_message("fix the bug in math_utils.py"),
             reasoning_item(),
-            { "type": "message", "role": "assistant", "content": "I'll look at the file first." },
+            // The answer goes back as the item the API produced, with its id.
+            { "type": "message", "role": "assistant", "id": "msg_1", "status": "completed",
+              "content": [{ "type": "output_text", "text": "I'll look at the file first.",
+                            "annotations": [] }] },
             { "type": "function_call", "call_id": "call_read", "name": "read",
               "arguments": read_arguments().to_string() },
             { "type": "function_call_output", "call_id": "call_read",

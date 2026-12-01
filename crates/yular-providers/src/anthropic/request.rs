@@ -83,8 +83,10 @@ fn translate_block(block: &ContentBlock) -> Option<Value> {
     match block {
         // The API rejects empty text blocks, and an empty block carries no
         // information, so it is simply left out.
-        ContentBlock::Text { text } if text.is_empty() => None,
-        ContentBlock::Text { text } => Some(json!({ "type": "text", "text": text })),
+        ContentBlock::Text { text, .. } if text.is_empty() => None,
+        // Anthropic needs nothing back beyond the text itself, so `meta` is
+        // ignored, whichever provider set it.
+        ContentBlock::Text { text, .. } => Some(json!({ "type": "text", "text": text })),
 
         ContentBlock::ToolUse(tool_use) => Some(json!({
             "type": "tool_use",
@@ -97,7 +99,9 @@ fn translate_block(block: &ContentBlock) -> Option<Value> {
             "type": "tool_result",
             "tool_use_id": result.tool_use_id,
             "content": result.content,
-            "is_error": result.is_error,
+            // Anthropic has a single error flag; the reason (failed, denied,
+            // not run, cancelled) is in the content written for the model.
+            "is_error": result.is_error(),
         })),
 
         // Anthropic verifies thinking blocks by their signature, so its own
@@ -113,7 +117,7 @@ fn translate_block(block: &ContentBlock) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use yular_protocol::{Reasoning, ToolResult, ToolUse};
+    use yular_protocol::{Reasoning, ToolResult, ToolStatus, ToolUse};
 
     fn request_with(messages: Vec<Message>) -> Request {
         Request {
@@ -161,17 +165,12 @@ mod tests {
                 content: vec![ContentBlock::ToolResult(ToolResult {
                     tool_use_id: "toolu_1".into(),
                     content: "ok".into(),
-                    is_error: false,
+                    status: ToolStatus::Ok,
                 })],
             },
             Message {
                 role: Role::Assistant,
-                content: vec![
-                    foreign_reasoning,
-                    ContentBlock::Text {
-                        text: String::new(),
-                    },
-                ],
+                content: vec![foreign_reasoning, ContentBlock::text("")],
             },
             Message::user_text("next"),
         ]));

@@ -6,9 +6,10 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use yular_protocol::ToolSpec;
 
 use crate::args::{
-    as_object, optional_positive_integer, required_non_empty_string, resolve_path, summary_field,
+    as_object, optional_positive_integer, path_argument, required_non_empty_string, resolve_path,
+    summary_field,
 };
-use crate::{Tool, ToolContext, ToolOutput};
+use crate::{Access, Tool, ToolContext, ToolOutput};
 
 /// How many lines are returned when the model does not ask for fewer. It is
 /// also the most a single call returns, so one call can never flood the
@@ -70,7 +71,19 @@ impl Tool for ReadTool {
         format!("read {}", summary_field(input, "path"))
     }
 
+    fn access(&self, input: &Value, ctx: &ToolContext) -> Access {
+        match path_argument(input, ctx) {
+            Some(path) => Access::Read { path },
+            None => Access::Unknown,
+        }
+    }
+
     async fn call(&self, input: Value, ctx: &ToolContext) -> ToolOutput {
+        // Reading is quick and changes nothing, so checking once before
+        // starting is enough.
+        if ctx.cancel.is_cancelled() {
+            return ToolOutput::cancelled();
+        }
         read_file(&input, ctx).await.unwrap_or_else(|error| error)
     }
 }
@@ -193,9 +206,7 @@ mod tests {
     use super::*;
 
     fn context(dir: &tempfile::TempDir) -> ToolContext {
-        ToolContext {
-            cwd: dir.path().to_path_buf(),
-        }
+        ToolContext::new(dir.path())
     }
 
     async fn read(dir: &tempfile::TempDir, input: Value) -> ToolOutput {
@@ -335,5 +346,39 @@ mod tests {
         assert_eq!(ReadTool.summarize(&json!(null)), "read ?");
         assert_eq!(ReadTool.summarize(&json!({ "path": 7 })), "read ?");
         assert_eq!(ReadTool.summarize(&json!([1, 2])), "read ?");
+    }
+
+    #[tokio::test]
+    async fn does_nothing_once_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "secret\n").unwrap();
+        let ctx = context(&dir);
+        ctx.cancel.cancel();
+        let output = ReadTool.call(json!({ "path": "a.txt" }), &ctx).await;
+        assert_eq!(output, ToolOutput::cancelled());
+    }
+
+    #[test]
+    fn access_is_a_read_of_the_normalized_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(&dir);
+        assert_eq!(
+            ReadTool.access(&json!({ "path": "src/../a.txt", "offset": 2 }), &ctx),
+            Access::Read {
+                path: dir.path().join("a.txt")
+            }
+        );
+        for malformed in [
+            json!({}),
+            json!({ "path": "" }),
+            json!({ "path": 1 }),
+            json!("a.txt"),
+        ] {
+            assert_eq!(
+                ReadTool.access(&malformed, &ctx),
+                Access::Unknown,
+                "{malformed}"
+            );
+        }
     }
 }
