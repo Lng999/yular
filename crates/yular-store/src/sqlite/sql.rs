@@ -106,7 +106,7 @@ pub(super) const LIST_SESSIONS: &str = "
 /// are not wildcards.
 pub(super) const SESSIONS_WITH_PREFIX: &str = "
     SELECT id FROM sessions
-    WHERE substr(id, 1, length(?1)) = ?1
+    WHERE substr(id, 1, length(?1)) = ?1 OR substr(id, -length(?1)) = ?1
     ORDER BY id";
 
 pub(super) const SELECT_MESSAGE_COUNT: &str = "

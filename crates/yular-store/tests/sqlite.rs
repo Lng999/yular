@@ -332,3 +332,23 @@ fn only_the_user_can_read_the_directory_and_the_files() {
     }
     assert!(side_files > 0, "the database uses write-ahead logging");
 }
+
+#[test]
+fn session_record_does_not_decode_message_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = database_path(&dir);
+    let store = SqliteStore::open(&path).unwrap();
+    let record = store.create_session(new_session()).unwrap();
+    store
+        .append_messages(&record.id, 0, &[text("message")])
+        .unwrap();
+    let expected = store.session_record(&record.id).unwrap();
+    raw(&path)
+        .execute("UPDATE messages SET message_json = 'invalid'", [])
+        .unwrap();
+    assert_eq!(store.session_record(&record.id).unwrap(), expected);
+    assert!(matches!(
+        store.load_session(&record.id),
+        Err(StoreError::Corrupt(_))
+    ));
+}

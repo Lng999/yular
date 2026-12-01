@@ -4,6 +4,8 @@
 //!
 //! Nothing here contacts the network beyond `127.0.0.1`.
 
+#![cfg(debug_assertions)]
+
 mod anthropic;
 // The sign-in tests point the binary at a mock through test variables that
 // only a debug build reads.

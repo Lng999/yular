@@ -9,15 +9,12 @@ interface and a desktop app on top of it.
 horse. A harness does the same job for a language model: it gives the model
 tools, memory and limits, and keeps it pointed at the task.
 
-> **Status: stage 1 of the [roadmap](docs/ROADMAP.md) is done.** The `yular`
-> command line runs a model in a loop with four tools. On 2026-11-30 it ran
-> against a live model for the first time, on macOS, signed in with a ChatGPT
-> plan: in a real three-step task it read a file, found the bug, fixed it with
-> `edit`, ran the test with `shell` and reported. **Not yet tried live:** the
-> Anthropic API, the OpenAI API-key path, and any live run on Linux or
-> Windows. Those are covered only by tests against local mock servers. There
-> is **no sandbox yet**: tool calls run with your own user's permissions (see
-> [Security notes](#security-notes)).
+> **Stage 2 is implemented.** The line-based CLI uses a session actor with
+> saved history, permission decisions, interruption and project instructions.
+> Tests exercise the core without a user interface and resume conversations in
+> separate CLI processes against local mock providers. This change was checked
+> on macOS; Linux and Windows still need CI verification. No live model or
+> real sign-in was used for this stage. There is no sandbox yet.
 
 ## What works today
 
@@ -27,16 +24,21 @@ tools, memory and limits, and keeps it pointed at the task.
   a ChatGPT Plus or Pro account ([see below](#using-a-chatgpt-plan-instead-of-an-api-key)).
 - **Four tools:** `read` a file, `write` a file, `edit` part of a file, and run
   a `shell` command (bash or sh on macOS and Linux, PowerShell on Windows).
-- **Approval prompts:** `read` runs without asking. Every call to `write`,
-  `edit` or `shell` asks first, unless you pass `--yes`. When standard input
-  is not a terminal (for example in a pipe or a script), nobody can answer, so
-  those calls are denied and the model is told why.
+- **Permission decisions:** project reads normally run without asking; secret-looking
+  files and outside reads ask, as do writes and commands. Deny rules and yular's
+  protected paths still apply with `--yes`. Questions offer approval once,
+  refusal, and the engine's specific remember choices.
+- **Saved sessions:** every run saves its history. Use `--continue` to resume
+  the newest session for the current directory, `--resume ID` to select one,
+  and `yular sessions` to list them. `--ephemeral` keeps history in memory.
+- **Project instructions:** user and project `AGENTS.md` files, with
+  `CLAUDE.md` as the project fallback, are included in the system prompt.
+- **Interruption:** Ctrl-C stops a turn and leaves a valid saved history.
 - **One-shot and interactive modes:** give a prompt as an argument to run one
   task and exit, or start `yular` without one to type prompts line by line.
 
-Not there yet: saved sessions, the full-screen terminal interface, the desktop
-app, project instruction files, and everything else listed in the
-[roadmap](docs/ROADMAP.md).
+The full-screen terminal interface, desktop app, sandbox and context compaction
+remain for later stages in the [roadmap](docs/ROADMAP.md).
 
 ## Building and running
 
@@ -84,7 +86,10 @@ server echoes it in.
 | `PROMPT` or `-p, --prompt PROMPT` | Run this one prompt and exit. Without it, yular reads prompts line by line until `/exit` or end of input |
 | `--provider anthropic\|openai` | The provider to use |
 | `--model ID` | The model to use. Defaults: `claude-opus-5-5` for Anthropic, `gpt-6.2-astra` for OpenAI with an API key, `gpt-6.2-sol` for OpenAI with a ChatGPT sign-in |
-| `-y, --yes` | Approve every tool call without asking |
+| `-y, --yes` | Allow tool calls without asking, except deny rules and protected paths |
+| `-c, --continue` | Resume the most recently used session in the current directory |
+| `-r, --resume ID` | Resume by a unique id prefix or suffix (at least four characters) |
+| `--ephemeral` | Keep the session in memory only; cannot be combined with resume flags |
 | `--max-steps N` | The most model calls one prompt may lead to (default 50) |
 | `-C, --cwd DIR` | The directory to work in (default: the current directory) |
 
@@ -100,6 +105,99 @@ prompt was answered, and not 0 when it failed or yular could not start.
 | `yular logout openai` | Sign out: revoke and remove the stored tokens |
 | `yular logout openai --forget` | Also forget yular's registration with your account |
 | `yular auth` | Show which credentials are set up, without showing any secret |
+| `yular sessions [--all]` | List saved sessions in this directory, or all directories |
+
+### Saved sessions
+
+```sh
+yular "investigate the failing test"
+yular --continue "apply the fix"
+yular sessions
+yular --resume 12ab34cd "run the tests"
+yular sessions --all
+```
+
+The list shows the last eight characters of each id, time since last use,
+message count and title, newest first. `--all` includes other directories.
+Sessions use a SQLite database, `sessions.db`, in yular's local data directory:
+`~/.local/share/yular` on Linux (or `$XDG_DATA_HOME/yular`),
+`~/Library/Application Support/yular` on macOS, and `%LOCALAPPDATA%\yular`
+on Windows. Histories contain prompts, model responses and tool results; treat
+the database as private. `--ephemeral` saves no session database.
+
+Resuming uses the saved working directory, model and identical system prompt,
+even if instruction files have since changed. An explicit `--model` changes
+the saved model (and the selected provider); otherwise the saved provider must
+be used. When another process has written to the session, the turn fails and
+asks you to reopen it; histories are never merged. This check compares message
+counts only, so two processes that both add input to a session whose last turn
+did not finish can overwrite each other unnoticed. Use a session from one
+process at a time.
+
+### Permissions and approval choices
+
+Yular reads `permissions.toml` in its configuration directory (the same
+directory as `credentials.json`) and `.yular/permissions.toml` under the
+project root. The nearest ancestor with a `.git` entry is the root; without
+one, the working directory is the root.
+
+Rules are TOML `[[rule]]` tables. `effect` is `"allow"`, `"ask"` or `"deny"`;
+`tool` is optional. A rule can have one target: `command` for an exact command,
+`command_prefix` for a simple command prefix, or `path` for a glob relative
+to the root (absolute and `~/` paths also work). For example:
+
+```toml
+[[rule]]
+effect = "deny"
+tool = "write"
+path = "secrets/**"
+```
+
+A repository's own file can only restrict: its allow rules are ignored with a
+warning. Invalid files stop startup rather than silently dropping a deny rule.
+Protected configuration and data paths are denied for path-based tools, then
+deny rules apply, then `--yes`, then ask rules, remembered/user allows, and
+defaults. Reads inside the project are allowed by default except secret-looking
+names such as `.env` and `*.key`. Other accesses ask.
+
+At a question, `y` allows once; each numbered option shows exactly what will
+be remembered and whether it lasts for the session or the project. `n` denies;
+other text denies with that text as the reason. The old `a` answer no longer
+allows anything. Project choices are saved under `grants/<project-hash>.toml`
+in yular's data directory, outside the project. Session choices end when the
+actor closes. If a choice cannot be saved, yular warns but still allows that
+call. With non-terminal stdin, questions are denied and the model is told to
+ask the user to rerun with `--yes`.
+
+These rules are not a sandbox. An allowed command can read protected files,
+use the network, execute build scripts or modify files; path rules do not
+inspect shell command contents. Command-prefix denies do not cover alternate
+spellings, compound commands, wrappers or aliases. File changes after a check,
+hard links and Unicode-normalisation differences are also outside the engine's
+guarantees. Read the [permission crate documentation](crates/yular-permissions/src/lib.rs)
+for the decision order, matching details and limits.
+
+### Project instructions
+
+A new prompt contains the default instructions, then `AGENTS.md` in yular's
+configuration directory, then one file for each directory from the project
+root down to the working directory: `AGENTS.md` if present, otherwise
+`CLAUDE.md`. User-level `CLAUDE.md` is not loaded. Paths label each file.
+The CLI names loaded files and prints warnings once at startup.
+
+Files are limited to 64 KiB each, with a truncation note, and the whole section
+to 256 KiB. Invalid UTF-8 is skipped with a warning. Instructions are content;
+they cannot change a permission decision. A resumed session reuses its stored
+prompt and does not reread these files.
+
+### Interrupting
+
+Ctrl-C during a turn cancels it. A partial model response is discarded; tools
+finish cancellation cleanup, and pending tool calls receive cancelled results.
+The interactive prompt then accepts another message. A second Ctrl-C before
+the turn ends exits immediately, and Ctrl-C at an idle prompt exits. A forced
+exit cannot guarantee that a running tool has finished cleanup. The CLI prints
+usage after successful, failed and interrupted turns.
 
 ### Using a ChatGPT plan instead of an API key
 
@@ -183,41 +281,30 @@ an API key.
 ### Example session
 
 ```text
-$ export ANTHROPIC_API_KEY=...
 $ yular "fix the bug in math_utils.py"
 I'll look at the file first.
 * read math_utils.py
   done
-Allow edit math_utils.py? [y]es / [n]o / [a]lways: y
+Allow edit math_utils.py? [y]es / [1] Allow `edit` on this file for this session / [2] Allow `edit` on any file in this project for this session / [3] Always allow `edit` on any file in this project / [n]o: y
 * edit math_utils.py
-  done
-Allow shell: cat math_utils.py? [y]es / [n]o / [a]lways: y
-* shell: cat math_utils.py
   done
 Fixed: `add` now returns a + b.
 tokens: 270 input, 450 cached, 77 output
 ```
 
-This is the task the end-to-end tests run, so the model's lines here come from
-the mock server, not from a real model. The interface is in English only for
-now.
-
-At an approval prompt, `y` allows the call, `a` allows every later call of the
-same tool in this session, and `n` denies it. Anything else you type also
-denies it and is passed to the model as your reason, so you can say what to do
-instead.
+This illustrates the event-driven line interface; text and counts depend on
+the model response. The interface is in English only for now.
 
 ## Security notes
 
-- **There is no sandbox yet.** Tool calls run with your own user's
-  permissions: `shell` can run any command you could run, and `write` and
-  `edit` can change any file you can change.
-- **The stored sign-in is a plain-text file.** yular's own `read` and `shell`
-  tools could read it if a model were tricked into doing so, for example by
-  instructions hidden in a file it reads. The approval prompts are what stand
-  in the way, so do not use `--yes` on content you do not trust.
-- **Planned:** keeping the sign-in in the operating system's keychain, and
-  running tools in a sandbox.
+- Tool calls run with your user's permissions. Approval is not containment.
+- Direct reads and writes of yular's configuration and data are protected by
+  the permission engine. An allowed shell command can still access those
+  files, including plain-text sign-in tokens and saved conversations.
+- The `shell` child environment removes `ANTHROPIC_API_KEY` and
+  `OPENAI_API_KEY` so commands such as `env` do not hand those variables to
+  the model. Other inherited secrets and files are not isolated.
+- Operating-system keychain storage and sandboxing remain planned.
 
 ## What it is going to be
 
@@ -230,7 +317,7 @@ instead.
 - **A single binary.** No runtime to install.
 - **Bilingual.** The interface and the documentation come in English and
   Turkish.
-- **Plays well with what you already have.** It will read `AGENTS.md` and
+- **Plays well with what you already have.** It reads `AGENTS.md` and
   `CLAUDE.md` project instructions; skill and hook compatibility is planned.
 
 See the [roadmap](docs/ROADMAP.md) for the order things will be built in.
@@ -242,8 +329,8 @@ See the [roadmap](docs/ROADMAP.md) for the order things will be built in.
 | `yular-protocol` | Event, command and message types shared by the core and its front ends |
 | `yular-providers` | Model provider clients (HTTP + streaming) |
 | `yular-tools` | Built-in tools: read, write, edit, shell (search is planned) |
-| `yular-permissions` | Permission rules and sandboxing (not started) |
-| `yular-store` | Session storage (not started) |
+| `yular-permissions` | Permission decisions and remembered grants (no sandbox) |
+| `yular-store` | SQLite and in-memory session storage |
 | `yular-core` | The agent loop, session state, context management |
 | `yular-tui` | Full-screen terminal interface (not started) |
 | `yular-cli` | The `yular` binary, with a plain line-based interface |

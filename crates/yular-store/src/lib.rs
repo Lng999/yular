@@ -24,7 +24,7 @@ mod sqlite;
 pub use memory::MemoryStore;
 pub use sqlite::SqliteStore;
 
-/// The shortest prefix [`SessionStore::resolve_id`] accepts, so that a
+/// The shortest prefix or suffix [`SessionStore::resolve_id`] accepts, so that a
 /// typing slip of one or two characters cannot pick a session at random.
 pub const MIN_PREFIX_LEN: usize = 4;
 
@@ -38,6 +38,9 @@ pub const MIN_PREFIX_LEN: usize = 4;
 pub trait SessionStore: Send + Sync {
     /// Creates a session with no messages and returns its record.
     fn create_session(&self, new: NewSession) -> Result<SessionRecord, StoreError>;
+
+    /// Reads the record without loading or decoding any messages.
+    fn session_record(&self, id: &SessionId) -> Result<SessionRecord, StoreError>;
 
     /// Reads a session and its whole message history.
     fn load_session(&self, id: &SessionId) -> Result<StoredSession, StoreError>;
@@ -85,10 +88,10 @@ pub trait SessionStore: Send + Sync {
     /// Lists sessions, most recently written first.
     fn list_sessions(&self, filter: &SessionFilter) -> Result<Vec<SessionRecord>, StoreError>;
 
-    /// Finds the session a full id or an id prefix of at least
+    /// Finds the session a full id or an id prefix or suffix of at least
     /// [`MIN_PREFIX_LEN`] characters names. Upper and lower case are the same.
     ///
-    /// The prefix must name exactly one session: no match is
+    /// The fragment must name exactly one session: no match is
     /// [`StoreError::NotFound`], several are [`StoreError::Ambiguous`].
     fn resolve_id(&self, prefix: &str) -> Result<SessionId, StoreError>;
 
@@ -208,7 +211,7 @@ pub struct SessionFilter {
 /// Why a store operation failed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum StoreError {
-    /// No session has this id, or no session id starts with this prefix.
+    /// No session has this id, or no id has this prefix or suffix.
     #[error("no saved session matches {id:?}")]
     NotFound {
         /// The id or prefix that was looked up.
@@ -226,9 +229,9 @@ pub enum StoreError {
         /// The message count actually stored.
         actual: u64,
     },
-    /// An id prefix matches more than one session.
+    /// An id prefix or suffix matches more than one session.
     #[error(
-        "several sessions start with that prefix ({}); type more of the id",
+        "several sessions match that prefix or suffix ({}); type more of the id",
         matches.iter().map(SessionId::as_str).collect::<Vec<_>>().join(", ")
     )]
     Ambiguous {
@@ -284,13 +287,13 @@ fn cwd_text(path: &std::path::Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
-/// Checks the prefix given to `resolve_id` and brings it into the stored
+/// Checks the prefix or suffix given to `resolve_id` and brings it into the stored
 /// lowercase spelling.
 fn normalise_prefix(prefix: &str) -> Result<String, StoreError> {
     let prefix = prefix.trim().to_lowercase();
     if prefix.chars().count() < MIN_PREFIX_LEN {
         return Err(StoreError::InvalidInput(format!(
-            "a session id prefix needs at least {MIN_PREFIX_LEN} characters, {prefix:?} is too short"
+            "a session id prefix or suffix needs at least {MIN_PREFIX_LEN} characters, {prefix:?} is too short"
         )));
     }
     Ok(prefix)

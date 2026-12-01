@@ -401,3 +401,57 @@ async fn an_answer_with_only_reasoning_leaves_a_valid_history() {
         json!([user_message("hi"), user_message("hello?")])
     );
 }
+
+#[tokio::test]
+async fn continue_replays_saved_openai_items_and_provider_metadata() {
+    let api = FakeApi::start(
+        Provider::OpenAi,
+        vec![
+            sse_response(&[
+                text_delta("first answer"),
+                completed(
+                    vec![reasoning_item(), message_item("first answer")],
+                    1,
+                    0,
+                    1,
+                ),
+            ]),
+            sse_response(&[
+                text_delta("second answer"),
+                completed(vec![message_item("second answer")], 1, 0, 1),
+            ]),
+        ],
+    )
+    .await;
+    let project = Project::new();
+    let run = run_yular(Invocation {
+        api: &api,
+        project: &project,
+        args: &["first question"],
+        stdin: None,
+        output: Output::Separate,
+    })
+    .await;
+    assert_success(&run);
+    let run = run_yular(Invocation {
+        api: &api,
+        project: &project,
+        args: &["-c", "second question"],
+        stdin: None,
+        output: Output::Separate,
+    })
+    .await;
+    assert_success(&run);
+    let bodies = api.request_bodies().await;
+    let input = bodies[1]["input"].as_array().unwrap();
+    assert!(input.iter().any(|item| item["type"] == "reasoning"
+        && item["encrypted_content"] == "gAAAAABencrypted-blob=="));
+    assert!(
+        input
+            .iter()
+            .any(|item| item["role"] == "assistant" && item["id"] == "msg_1")
+    );
+    assert!(input.contains(&user_message("first question")));
+    assert!(input.contains(&user_message("second question")));
+    assert_eq!(bodies[0]["instructions"], bodies[1]["instructions"]);
+}

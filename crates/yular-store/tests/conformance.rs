@@ -398,6 +398,17 @@ fn ids_resolve_from_full_ids_and_unique_prefixes(fixture: &Fixture) {
         "case does not matter"
     );
 
+    assert_eq!(
+        store.session_record(&a).unwrap(),
+        store.load_session(&a).unwrap().record
+    );
+    let suffix = (MIN_PREFIX_LEN..=a.as_str().len())
+        .map(|len| &a.as_str()[a.as_str().len() - len..])
+        .find(|part| !b.as_str().starts_with(part) && !b.as_str().ends_with(part))
+        .unwrap();
+    assert_eq!(store.resolve_id(suffix).unwrap(), a);
+    assert_eq!(store.resolve_id(&suffix.to_uppercase()).unwrap(), a);
+
     // Version 7 ids start with the creation time, so two ids created
     // together share a long prefix; one character more than that is unique.
     let shared = common_prefix(&a, &b);

@@ -168,6 +168,7 @@ pub fn sse_response(events: &[Value]) -> ResponseTemplate {
 /// A temporary project directory holding the buggy file.
 pub struct Project {
     dir: tempfile::TempDir,
+    state: tempfile::TempDir,
 }
 
 impl Project {
@@ -175,12 +176,25 @@ impl Project {
     pub fn new() -> Self {
         let dir = tempfile::tempdir().expect("a temporary directory");
         std::fs::write(dir.path().join(BUGGY_FILE), BUGGY_SOURCE).expect("write the buggy file");
-        Self { dir }
+        Self {
+            dir,
+            state: tempfile::tempdir().unwrap(),
+        }
     }
 
     /// Where the directory is.
     pub fn path(&self) -> &Path {
         self.dir.path()
+    }
+
+    /// Isolated configuration shared across runs in this project.
+    pub fn config_dir(&self) -> PathBuf {
+        self.state.path().join("config")
+    }
+
+    /// Isolated data shared across runs in this project.
+    pub fn data_dir(&self) -> PathBuf {
+        self.state.path().join("data")
     }
 
     /// The buggy file's current content.
@@ -230,12 +244,11 @@ pub async fn run_yular(invocation: Invocation<'_>) -> Run {
     // yular reads the stored ChatGPT sign-in at startup even when an API key
     // is set. An empty configuration directory keeps a real sign-in on the
     // developer's machine out of these tests.
-    let config_dir = tempfile::tempdir().expect("a temporary directory");
+
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_yular"));
     command
-        .env("YULAR_TEST_CONFIG_DIR", config_dir.path())
-        .arg("--provider")
-        .arg(provider.name())
+        .env("YULAR_TEST_CONFIG_DIR", invocation.project.config_dir())
+        .env("YULAR_TEST_DATA_DIR", invocation.project.data_dir())
         .args(invocation.args)
         .current_dir(invocation.project.path())
         // Real keys or servers from the developer's environment must never
@@ -248,6 +261,10 @@ pub async fn run_yular(invocation: Invocation<'_>) -> Run {
         .env(provider.base_url_var(), invocation.api.server.uri())
         // Kill the binary if the test gives up on it.
         .kill_on_drop(true);
+
+    if invocation.args.first() != Some(&"sessions") {
+        command.arg("--provider").arg(provider.name());
+    }
 
     match &invocation.output {
         Output::Separate => {

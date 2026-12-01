@@ -8,8 +8,7 @@
 use std::io::Write;
 use std::sync::{Mutex, MutexGuard};
 
-use yular_core::EventSink;
-use yular_protocol::AgentEvent;
+use yular_protocol::{Event, ToolStatus};
 
 use crate::text;
 
@@ -25,6 +24,7 @@ struct PrinterState {
     stderr: Box<dyn Write + Send>,
     /// Whether the model's text so far ends in the middle of a line.
     stdout_mid_line: bool,
+    summaries: std::collections::HashMap<String, String>,
 }
 
 impl Printer {
@@ -40,6 +40,7 @@ impl Printer {
                 stdout,
                 stderr,
                 stdout_mid_line: false,
+                summaries: std::collections::HashMap::new(),
             }),
         }
     }
@@ -94,19 +95,32 @@ impl PrinterState {
     }
 }
 
-/// How the line-based front end shows the agent's events.
-impl EventSink for Printer {
-    fn emit(&self, event: AgentEvent) {
+impl Printer {
+    /// Render progress in event order; terminal errors are worded by the client.
+    pub fn event(&self, event: Event) {
         match event {
-            AgentEvent::TextDelta { text } => self.text(&text),
-            AgentEvent::ToolCallStarted { summary, .. } => self.line(&text::tool_started(&summary)),
-            AgentEvent::ToolCallFinished {
-                content, is_error, ..
-            } => self.line(&text::tool_finished(&content, is_error)),
-            AgentEvent::TurnFinished { usage, .. } => self.line(&text::turn_usage(&usage)),
-            // Reasoning is not shown in this stage, and per-step usage would be
-            // noise next to the per-turn summary.
-            AgentEvent::ReasoningDelta { .. } | AgentEvent::StepFinished { .. } => {}
+            Event::TextDelta { text } => self.text(&text),
+            Event::ToolCallRequested { call } => {
+                self.lock().summaries.insert(call.id, call.summary);
+            }
+            Event::ToolCallStarted { id } => {
+                let summary = self.lock().summaries.get(&id).cloned().unwrap_or(id);
+                self.line(&text::tool_started(&summary));
+            }
+            Event::ToolCallFinished {
+                id,
+                content,
+                status,
+            } => {
+                self.lock().summaries.remove(&id);
+                self.line(&text::tool_finished(&content, status != ToolStatus::Ok));
+            }
+            Event::TurnFinished { usage, .. }
+            | Event::TurnFailed { usage, .. }
+            | Event::TurnInterrupted { usage, .. } => self.line(&text::turn_usage(&usage)),
+            Event::Warning { message } => self.line(&text::warning(&message)),
+            Event::CommandRejected { reason } => self.line(&text::rejected(&reason)),
+            _ => {}
         }
     }
 }
@@ -197,29 +211,35 @@ mod tests {
         let capture = Capture::default();
         let printer = capture.printer();
 
-        printer.emit(AgentEvent::TextDelta {
+        printer.event(Event::TextDelta {
             text: "Let me look".into(),
         });
-        printer.emit(AgentEvent::ReasoningDelta {
+        printer.event(Event::ReasoningDelta {
             text: "hidden".into(),
         });
-        printer.emit(AgentEvent::StepFinished {
+        printer.event(Event::StepFinished {
             usage: Usage::default(),
         });
-        printer.emit(AgentEvent::ToolCallStarted {
-            id: "1".into(),
-            name: "read".into(),
-            summary: "read a.txt".into(),
+        printer.event(Event::ToolCallRequested {
+            call: yular_protocol::ToolCall {
+                id: "1".into(),
+                name: "read".into(),
+                summary: "read a.txt".into(),
+                input: serde_json::json!({}),
+            },
         });
-        printer.emit(AgentEvent::ToolCallFinished {
+        printer.event(Event::ToolCallStarted { id: "1".into() });
+        printer.event(Event::ToolCallFinished {
             id: "1".into(),
             content: "contents".into(),
-            is_error: false,
+            status: ToolStatus::Ok,
         });
-        printer.emit(AgentEvent::TextDelta {
+        printer.event(Event::TextDelta {
             text: "Done.".into(),
         });
-        printer.emit(AgentEvent::TurnFinished {
+        printer.event(Event::TurnFinished {
+            turn: 1,
+            steps: 1,
             stop_reason: StopReason::EndTurn,
             usage: Usage {
                 input_tokens: 5,
@@ -268,10 +288,10 @@ mod tests {
     fn a_failed_tool_call_shows_its_first_error_line() {
         let capture = Capture::default();
         let printer = capture.printer();
-        printer.emit(AgentEvent::ToolCallFinished {
+        printer.event(Event::ToolCallFinished {
             id: "1".into(),
             content: "No such file\nmore".into(),
-            is_error: true,
+            status: ToolStatus::Error,
         });
         assert_eq!(capture.stream("err"), "  error: No such file\n");
     }

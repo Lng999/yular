@@ -15,6 +15,7 @@ dirs.workspace = true
 tokio.workspace = true
 webbrowser.workspace = true
 yular-core.workspace = true
+yular-store.workspace = true
 yular-protocol.workspace = true
 yular-providers.workspace = true
 yular-tools.workspace = true
@@ -27,6 +28,9 @@ reqwest.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 wiremock.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+nix.workspace = true
 
 [lints]
 workspace = true

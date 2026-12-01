@@ -25,19 +25,51 @@ aşama başlamaz.
   hâlâ doğrulanmayanlar: Anthropic API'si, OpenAI'ın API anahtarıyla
   kullanımı ve Linux ya da Windows'ta herhangi bir canlı çalıştırma. Bunlar
   yalnızca sahte sunuculara karşı yapılan testlerle sınanıyor.
-- **2. aşamaya henüz başlanmadı.**
+- **2. aşama uygulandı.** CLI, serileştirilebilir komut/olay protokolüyle
+  oturum aktörüne bağlanıyor. Geçmiş ve tur özetleri SQLite'a kaydediliyor;
+  kapatılan oturum aynı sistem istemiyle devam ediyor. İzin kuralları,
+  hatırlanan seçimler, iptal ve proje talimatları çekirdeğe bağlandı. Testler
+  çekirdeği arayüz olmadan çalıştırıyor ve yerel sahte sağlayıcılarla ayrı CLI
+  süreçleri arasında devam etmeyi kontrol ediyor. Bu değişiklik macOS'te
+  doğrulandı; Linux/Windows CI kontrolü ve yeni oturum akışıyla canlı kullanım
+  henüz doğrulanmadı. Windows'ta Ctrl-C davranışı gerçek konsolda denenmeli.
+  Sandbox, olayları yeniden oynatma, istem kuyruğu ve bağlam sıkıştırma yok.
 
 | Aşama | Ne yapılır | Bitti ölçütü | Durum |
 |---|---|---|---|
 | **0. Hazırlık** | Depo, lisanslar, çalışma alanı iskeleti, üç platformda CI | Çalışma alanı macOS, Linux ve Windows'ta derlenir, testler geçer | Bitti |
 | **1. En küçük çalışan döngü** | Streaming sağlayıcı istemcileri, ajan döngüsü, dört araç (oku, yaz, düzenle, kabuk), düz terminal çıktısı | Küçük bir depoda verilen hatayı bulup düzeltir | Bitti (macOS'te ChatGPT aboneliğiyle canlı kontrol) |
-| **2. Çekirdek mimari** | Çekirdek–arayüz protokolü, oturum deposu, izin sistemi, çalışan ajanı durdurma, proje talimat dosyaları | Kapatılan oturum kaldığı yerden devam eder; çekirdek arayüz olmadan test edilir | Başlanmadı |
+| **2. Çekirdek mimari** | Çekirdek–arayüz protokolü, oturum deposu, izin sistemi, çalışan ajanı durdurma, proje talimat dosyaları | Kapatılan oturum kaldığı yerden devam eder; çekirdek arayüz olmadan test edilir | Uygulandı (macOS testleri; Linux/Windows doğrulaması bekleniyor) |
 | **3. Terminal arayüzü** | Akışlı çıktı, izin diyalogları, fark görünümü, oturum listesi, betiklenebilir etkileşimsiz mod | Günlük işte kullanılacak kadar iyidir | Başlanmadı |
 | **4. Sağlamlık** | Bağlam sıkıştırma, prompt cache, canlı maliyet göstergesi, hata kurtarma, arka plan süreçleri, sandbox, MCP istemcisi | Birkaç saatlik oturum çökmez ve bağlamını kaybetmez | Başlanmadı |
 | **5. İlk açık sürüm (v0.1)** | Belgeler, sürüm derlemeleri, tek komutla kurulum | Yeni biri tek komutla kurup kullanır | Başlanmadı |
 | **6. Masaüstü uygulaması** | Çekirdeğin gömülü olduğu Tauri kabuğu: sohbet, fark görüntüleyici, oturum sekmeleri | Aynı oturum iki arayüzden de tutarlı açılır | Başlanmadı |
 | **7. Çoklu model ve alt ajanlar** | Başka sağlayıcılar, yedek zincirler, ayrı worktree'lerde alt ajanlar, model yönlendirme tablosu, bütçeler, çekirdeği başka makinede çalıştırma | Güçlü model planlar, ucuz model uygular, maliyet dökümü görünür | Başlanmadı |
 | **8. Temelin ötesi** | Geri alma ve çatallama içeren zaman çizelgesi, kalıcı hafıza, bildirim ve uzaktan onay, hedef olarak uzak makineler, skill ve hook'lar, yerleşik değerlendirme seti | Bu sırayla, birer birer eklenir | Başlanmadı |
+
+## 2. aşamanın kullanımı
+
+CLI oturumları varsayılan olarak kaydeder. Bulunduğunuz dizindeki son oturuma
+`yular --continue` ile, id'nin tek bir oturumu belirleyen başlangıcı ya da
+sonuyla `yular --resume ID` üzerinden dönülür. `yular sessions [--all]`
+oturumları listeler. `--ephemeral` geçmişi yalnızca bellekte tutar.
+Ctrl-C turu keser; ikinci Ctrl-C doğrudan çıkar.
+
+Onay sorularında `y`, `n` ve oturum ya da proje için numaralı hatırlama
+seçenekleri vardır. Kullanıcının kuralları yapılandırma dizinindeki
+`permissions.toml` dosyasında, deponun kısıtlamaları `.yular/permissions.toml`
+dosyasında tutulur. Depo kuralları izin veremez. Örneğin `[[rule]]` altında
+`effect = "deny"`, `tool = "write"` ve `path = "secrets/**"` yazmak o yolun
+altına yazmayı reddeder. Hatırlanan proje izinleri veri dizininde, projenin
+dışında tutulur. Kontroller izin verilen komutları yalıtmaz ve komutların
+eriştiği yolları incelemez; eşleştirme kuralları ile açık kalan sınırlar
+[izin crate'inin belgelerinde](../crates/yular-permissions/src/lib.rs) anlatılır.
+Kabuk alt sürecinin ortamından `ANTHROPIC_API_KEY` ve `OPENAI_API_KEY` çıkarılır.
+
+Yeni oturumlar kullanıcının `AGENTS.md` dosyasını ve proje kökünden çalışma
+dizinine kadar her dizinin `AGENTS.md` dosyasını (yoksa `CLAUDE.md`) boyut
+sınırları içinde okur. Devam edilen oturumda kayıtlı sistem istemi korunur.
+Konumlar, örnekler ve kesme ayrıntıları [README'de](../README.tr.md) yer alır.
 
 ## Tasarım taahhütleri
 
