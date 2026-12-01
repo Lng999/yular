@@ -478,8 +478,6 @@ impl Usage {
     }
 }
 
-/// Something the core tells a front end while a turn is running.
-///
 #[cfg(test)]
 mod tests {
     use super::*;
