@@ -27,11 +27,13 @@ use yular_tools::Tool;
 mod actor;
 mod control;
 mod instructions;
+mod paths;
 mod permissions;
 mod tool_call;
 mod turn;
 
 pub use actor::SessionHandle;
+pub use paths::normalise_canonical_path;
 
 /// Where yular keeps its own files. Both paths must be absolute.
 #[derive(Debug, Clone)]
@@ -137,6 +139,7 @@ pub async fn start_session(setup: SessionSetup) -> Result<SessionHandle, CoreErr
 /// It stays short on purpose: the tools describe themselves through their
 /// specs, so this only sets the scene and a few working habits.
 pub fn default_system_prompt(cwd: &Path) -> String {
+    let cwd = normalise_canonical_path(cwd);
     format!(
         "You are yular, a coding agent working in the user's project. You help with \
 software engineering tasks by reading and changing files and running commands with \

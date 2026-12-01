@@ -135,9 +135,8 @@ talimat dosyalarının sonradan değişmesi bunu etkilemez. Açıkça `--model`
 verilirse kayıtlı model ve seçilen sağlayıcı güncellenir; aksi hâlde kayıtlı
 sağlayıcı kullanılmalıdır. Başka bir süreç aynı oturuma yazmışsa tur başarısız
 olur ve oturumu yeniden açmanız istenir; geçmişler hiçbir zaman birleştirilmez.
-Bu kontrol yalnızca mesaj sayısına baktığı için, son turu yarım kalmış bir
-oturuma iki süreç aynı anda girdi eklerse biri diğerinin girdisini fark
-edilmeden ezebilir. Bir oturumu aynı anda tek bir süreçten kullanın.
+Her mesaj yazımı oturumun revizyonunu kontrol eder; eski geçmişle yazmaya
+çalışan ikinci süreç, bekleyen girdiyi değiştirmeye çalıştığında da reddedilir.
 
 ### İzin kuralları ve onay seçenekleri
 
@@ -204,7 +203,8 @@ dosyalar yeniden okunmaz, kayıtlı sistem istemi kullanılır.
 Tur sürerken Ctrl-C onu iptal eder. Modelin yarım yanıtı atılır; çalışan araç
 iptal temizliğini tamamlar ve bekleyen çağrılara iptal sonucu yazılır.
 Etkileşimli kullanımda sonra yeni bir mesaj girebilirsiniz. Tur bitmeden
-ikinci Ctrl-C doğrudan çıkar; boşta istem beklerken Ctrl-C de çıkar.
+ikinci Ctrl-C temizliğin bitmesini en fazla bir saniye bekleyip 130 koduyla
+çıkar; boşta istem beklerken Ctrl-C de çıkar.
 Zorla çıkış, çalışan aracın temizliği bitirdiğini garanti edemez. Başarılı,
 başarısız ve kesilmiş turların hepsinde kullanım özeti yazdırılır.
 
@@ -301,7 +301,7 @@ Allow edit math_utils.py? [y]es / [1] Allow `edit` on this file for this session
 * edit math_utils.py
   done
 Fixed: `add` now returns a + b.
-tokens: 270 input, 450 cached, 77 output
+tokens: 230 input, 300 cached, 62 output
 ```
 
 Bu örnek, olaylarla çalışan satır arayüzünü gösterir; metin ve sayılar modelin

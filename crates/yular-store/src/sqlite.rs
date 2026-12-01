@@ -16,7 +16,8 @@ use yular_protocol::{Message, SessionId, Usage};
 
 use crate::{
     NewSession, SessionFilter, SessionRecord, SessionStore, SessionUpdate, StoreError,
-    StoredSession, TurnRecord, TurnStatus, cwd_text, normalise_prefix, nothing_to_replace, now_ms,
+    StoredSession, TurnRecord, TurnStatus, cwd_text, next_revision, normalise_prefix,
+    nothing_to_replace, now_ms,
 };
 
 mod sql;
@@ -171,7 +172,7 @@ impl SqliteStore {
     /// The transaction takes the database's write lock at its start
     /// (`BEGIN IMMEDIATE`), waiting up to [`BUSY_TIMEOUT`] for another
     /// writer. Taking the lock only at the first write would let two
-    /// processes both read the same message count and then one of them fail
+    /// processes both read the same revision and then one of them fail
     /// with "database is locked" instead of waiting.
     fn write<T>(
         &self,
@@ -244,14 +245,15 @@ impl SessionStore for SqliteStore {
     fn append_messages(
         &self,
         id: &SessionId,
-        expected_count: u64,
+        expected_revision: u64,
         messages: &[Message],
-    ) -> Result<(), StoreError> {
+    ) -> Result<u64, StoreError> {
         self.write(|tx| {
-            let count = checked_message_count(tx, id, expected_count)?;
+            let (count, revision) = checked_message_state(tx, id, expected_revision)?;
             if messages.is_empty() {
-                return Ok(());
+                return Ok(revision);
             }
+            let revision = next_revision(revision)?;
             let now = now_ms();
             let mut insert = tx.prepare_cached(sql::INSERT_MESSAGE).map_err(db_error)?;
             for (offset, message) in messages.iter().enumerate() {
@@ -261,32 +263,39 @@ impl SessionStore for SqliteStore {
                     .map_err(db_error)?;
             }
             let new_count = to_db_int(count + messages.len() as u64)?;
-            tx.execute(sql::SET_MESSAGE_COUNT, params![id.as_str(), new_count, now])
-                .map_err(db_error)?;
-            Ok(())
+            tx.execute(
+                sql::SET_MESSAGE_COUNT,
+                params![id.as_str(), new_count, now, to_db_int(revision)?],
+            )
+            .map_err(db_error)?;
+            Ok(revision)
         })
     }
 
     fn replace_last_message(
         &self,
         id: &SessionId,
-        expected_count: u64,
+        expected_revision: u64,
         message: &Message,
-    ) -> Result<(), StoreError> {
+    ) -> Result<u64, StoreError> {
         self.write(|tx| {
-            let count = checked_message_count(tx, id, expected_count)?;
+            let (count, revision) = checked_message_state(tx, id, expected_revision)?;
             let Some(last) = count.checked_sub(1) else {
                 return Err(nothing_to_replace(id));
             };
+            let revision = next_revision(revision)?;
             let now = now_ms();
             tx.execute(
                 sql::REPLACE_MESSAGE,
                 params![id.as_str(), to_db_int(last)?, to_json(message)?, now],
             )
             .map_err(db_error)?;
-            tx.execute(sql::TOUCH_SESSION, params![id.as_str(), now])
-                .map_err(db_error)?;
-            Ok(())
+            tx.execute(
+                sql::SET_REVISION,
+                params![id.as_str(), now, to_db_int(revision)?],
+            )
+            .map_err(db_error)?;
+            Ok(revision)
         })
     }
 
@@ -457,23 +466,24 @@ fn select_messages(tx: &Transaction<'_>, id: &SessionId) -> Result<Vec<Message>,
     Ok(messages)
 }
 
-/// Reads a session's message count and fails with [`StoreError::Conflict`]
-/// unless it is `expected`.
-fn checked_message_count(
+/// Reads the message count and revision under the write lock, refusing stale writers.
+fn checked_message_state(
     tx: &Transaction<'_>,
     id: &SessionId,
     expected: u64,
-) -> Result<u64, StoreError> {
-    let actual: i64 = tx
-        .query_row(sql::SELECT_MESSAGE_COUNT, [id.as_str()], |row| row.get(0))
+) -> Result<(u64, u64), StoreError> {
+    let (count, revision): (i64, i64) = tx
+        .query_row(sql::SELECT_MESSAGE_STATE, [id.as_str()], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
         .optional()
         .map_err(db_error)?
         .ok_or_else(|| not_found(id))?;
-    let actual = from_db_int(actual, "message count")?;
+    let actual = from_db_int(revision, "revision")?;
     if actual != expected {
         return Err(StoreError::Conflict { expected, actual });
     }
-    Ok(actual)
+    Ok((from_db_int(count, "message count")?, actual))
 }
 
 /// A row of the `sessions` table as SQLite returns it, before the checks
@@ -492,6 +502,7 @@ struct SessionRow {
     system_prompt: String,
     title: Option<String>,
     parent: Option<String>,
+    revision: i64,
     message_count: i64,
     turn_count: i64,
     usage: UsageColumns,
@@ -511,6 +522,7 @@ impl SessionRow {
             system_prompt: row.get(6)?,
             title: row.get(7)?,
             parent: row.get(8)?,
+            revision: row.get(15)?,
             message_count: row.get(9)?,
             turn_count: row.get(10)?,
             usage: UsageColumns {
@@ -534,6 +546,7 @@ impl SessionRow {
             system_prompt: self.system_prompt,
             title: self.title,
             parent: self.parent.map(session_id).transpose()?,
+            revision: from_db_int(self.revision, "revision")?,
             message_count: from_db_int(self.message_count, "message count")?,
             turn_count: from_db_int(self.turn_count, "turn count")?,
             usage: self.usage.into_usage()?,

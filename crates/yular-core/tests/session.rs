@@ -297,7 +297,7 @@ async fn a_broken_permission_file_prevents_opening_and_names_the_file() {
     };
     // The session resolves its directories, so the message names the
     // resolved path: on Windows that expands short names such as RUNNER~1.
-    let resolved = file.canonicalize().unwrap();
+    let resolved = yular_core::normalise_canonical_path(&file.canonicalize().unwrap());
     assert!(
         error.to_string().contains(&resolved.display().to_string()),
         "{error}"
@@ -962,4 +962,60 @@ async fn a_zero_step_budget_fails_the_turn_without_calling_the_provider() {
     assert!(f.provider.requests.lock().unwrap().is_empty());
     assert_eq!(f.history(&h), [Message::user_text("task")]);
     close(&h, &mut rx).await;
+}
+
+#[tokio::test]
+async fn two_actors_merging_pending_input_cannot_silently_overwrite_each_other() {
+    for sqlite in [false, true] {
+        let mut f = Fixture::new(vec![
+            Script::Fail(ProviderError::Network("failed".into())),
+            Script::StallStream,
+        ]);
+        if sqlite {
+            f.store = Arc::new(SqliteStore::open(f.dirs.data_dir.join("sessions.db")).unwrap());
+        }
+        let original = f.open(OpenMode::New).await;
+        let id = original.info().id.clone();
+        let mut original_events = original.subscribe();
+        send(&original, "pending");
+        finish(&mut original_events).await;
+        close(&original, &mut original_events).await;
+
+        let first = f.open(OpenMode::Resume(id.clone())).await;
+        let second = f.open(OpenMode::Resume(id.clone())).await;
+        let mut first_events = first.subscribe();
+        let mut second_events = second.subscribe();
+        send(&second, "second input");
+        until(&mut second_events, |event| {
+            matches!(event, Event::TextDelta { .. })
+        })
+        .await;
+        let saved = f.store.load_session(&id).unwrap();
+        assert_eq!(saved.record.message_count, 1);
+        assert_eq!(
+            saved.messages[0].content,
+            [
+                ContentBlock::text("pending"),
+                ContentBlock::text("second input")
+            ]
+        );
+
+        send(&first, "stale input");
+        let events = finish(&mut first_events).await;
+        assert!(matches!(&events.last().unwrap().event,
+            Event::TurnFailed { error, .. } if error.kind == ErrorKind::Store
+                && error.message.contains("another yular process")
+                && error.message.contains("reopen")));
+        assert_eq!(f.store.load_session(&id).unwrap().messages, saved.messages);
+        assert_eq!(f.provider.requests.lock().unwrap().len(), 2);
+        send(&first, "try again");
+        let rejected = next(&mut first_events).await;
+        assert!(matches!(rejected.event, Event::CommandRejected { .. }));
+
+        second.send(Command::Interrupt).unwrap();
+        finish(&mut second_events).await;
+        assert_eq!(f.store.load_session(&id).unwrap().messages, saved.messages);
+        close(&first, &mut first_events).await;
+        close(&second, &mut second_events).await;
+    }
 }

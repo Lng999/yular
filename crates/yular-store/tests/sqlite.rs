@@ -3,6 +3,11 @@
 
 mod common;
 
+// Reuse the released migration to build a real version-1 database.
+#[allow(dead_code)]
+#[path = "../src/sqlite/sql.rs"]
+mod sql;
+
 use std::path::Path;
 
 use common::*;
@@ -10,7 +15,7 @@ use rusqlite::Connection;
 use yular_store::{SessionFilter, SessionStore, SqliteStore, StoreError, TurnStatus};
 
 /// The format version this build writes.
-const CURRENT_VERSION: i64 = 1;
+const CURRENT_VERSION: i64 = 2;
 
 /// A plain connection to the database file, for looking at or damaging it
 /// the way another program could.
@@ -43,7 +48,7 @@ fn a_reopened_database_holds_everything_that_was_written() {
     );
     // And the resumed session can be continued.
     store
-        .append_messages(&id, before.record.message_count, &[text("continue")])
+        .append_messages(&id, before.record.revision, &[text("continue")])
         .unwrap();
 }
 
@@ -351,4 +356,105 @@ fn session_record_does_not_decode_message_json() {
         store.load_session(&record.id),
         Err(StoreError::Corrupt(_))
     ));
+}
+
+#[test]
+fn a_version_one_database_upgrades_without_losing_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = database_path(&dir);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let id = yular_protocol::SessionId::generate();
+    let messages = [text("pending"), text("more input")];
+    {
+        let connection = raw(&path);
+        connection.execute_batch(sql::MIGRATIONS[0]).unwrap();
+        connection.pragma_update(None, "user_version", 1).unwrap();
+        connection
+            .execute(
+                sql::INSERT_SESSION,
+                rusqlite::params![
+                    id.as_str(),
+                    1000,
+                    "/work/project",
+                    "anthropic",
+                    "test-model",
+                    "stored prompt",
+                    "saved title",
+                    Option::<String>::None
+                ],
+            )
+            .unwrap();
+        for (position, message) in messages.iter().enumerate() {
+            connection
+                .execute(
+                    sql::INSERT_MESSAGE,
+                    rusqlite::params![
+                        id.as_str(),
+                        position as i64,
+                        serde_json::to_string(message).unwrap(),
+                        1000
+                    ],
+                )
+                .unwrap();
+        }
+        connection
+            .execute("UPDATE sessions SET message_count = 2", [])
+            .unwrap();
+        connection
+            .execute(
+                sql::INSERT_TURN,
+                rusqlite::params![
+                    id.as_str(),
+                    "failed",
+                    1,
+                    1000,
+                    2000,
+                    "network failure",
+                    2,
+                    3,
+                    4,
+                    5
+                ],
+            )
+            .unwrap();
+        connection.execute("UPDATE sessions SET turn_count = 1, input_tokens = 2, output_tokens = 3, cache_read_input_tokens = 4, cache_creation_input_tokens = 5", []).unwrap();
+    }
+    let store = SqliteStore::open(&path).unwrap();
+    let loaded = store.load_session(&id).unwrap();
+    assert_eq!(loaded.messages, messages);
+    assert_eq!(loaded.record.revision, 0);
+    assert_eq!(loaded.record.message_count, 2);
+    assert_eq!(loaded.record.turn_count, 1);
+    assert_eq!(loaded.record.title.as_deref(), Some("saved title"));
+    assert_eq!(loaded.record.system_prompt, "stored prompt");
+    assert_eq!(
+        loaded.record.usage,
+        yular_protocol::Usage {
+            input_tokens: 2,
+            output_tokens: 3,
+            cache_read_input_tokens: 4,
+            cache_creation_input_tokens: 5,
+        }
+    );
+    let connection = raw(&path);
+    assert_eq!(
+        connection
+            .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+    let error: String = connection
+        .query_row("SELECT error FROM turns", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(error, "network failure");
+    assert_eq!(
+        store
+            .replace_last_message(&id, 0, &text("continued"))
+            .unwrap(),
+        1
+    );
+    drop(connection);
+    drop(store);
+    let reopened = SqliteStore::open(&path).unwrap();
+    assert_eq!(reopened.session_record(&id).unwrap().revision, 1);
 }

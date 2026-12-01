@@ -52,7 +52,7 @@ impl SessionStore for FailingStore {
         id: &SessionId,
         expected: u64,
         messages: &[Message],
-    ) -> Result<(), StoreError> {
+    ) -> Result<u64, StoreError> {
         self.check("append")?;
         if std::mem::take(&mut *self.conflict.lock().unwrap()) {
             self.inner
@@ -65,7 +65,7 @@ impl SessionStore for FailingStore {
         id: &SessionId,
         expected: u64,
         message: &Message,
-    ) -> Result<(), StoreError> {
+    ) -> Result<u64, StoreError> {
         self.check("replace")?;
         self.inner.replace_last_message(id, expected, message)
     }

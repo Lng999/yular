@@ -110,7 +110,7 @@ impl Actor {
             next.push(Message::user_text(text));
         }
         validate_history(&next).map_err(invalid_history)?;
-        let expected = self.history.len() as u64;
+        let expected = self.revision;
         let message = next.last().expect("input added a message").clone();
         let write = self
             .store(move |store, id| {
@@ -121,9 +121,10 @@ impl Actor {
                 }
             })
             .await;
-        if let Err(error) = write {
-            return Err(self.store_error(error).await);
-        }
+        self.revision = match write {
+            Ok(revision) => revision,
+            Err(error) => return Err(self.store_error(error).await),
+        };
         self.history = next;
         if self.record.title.is_none() {
             let update = SessionUpdate {
@@ -138,6 +139,7 @@ impl Actor {
                 Err(error) => return Err(self.store_error(error).await),
             };
         }
+        self.record.cwd = crate::normalise_canonical_path(&self.record.cwd);
         Ok(())
     }
 
@@ -340,13 +342,14 @@ impl Actor {
         let mut next = self.history.clone();
         next.extend_from_slice(&messages);
         validate_history(&next).map_err(invalid_history)?;
-        let expected = self.history.len() as u64;
-        if let Err(error) = self
+        let expected = self.revision;
+        self.revision = match self
             .store(move |store, id| store.append_messages(&id, expected, &messages))
             .await
         {
-            return Err(self.store_error(error).await);
-        }
+            Ok(revision) => revision,
+            Err(error) => return Err(self.store_error(error).await),
+        };
         self.history = next;
         Ok(())
     }

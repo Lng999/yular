@@ -589,10 +589,31 @@ async fn session_listing_and_resume_by_suffix_work_without_loading_credentials()
     })
     .await;
     assert_success(&list);
-    assert!(list.stdout.contains("4 messages"));
+    assert!(list.stdout.contains("4 messages"), "{}", list.stdout);
+    // `--all` names each session's directory the way yular prints every path:
+    // inside the home directory it starts with `~`, so the user name is not
+    // shown. The temporary directory is inside the home directory on Windows
+    // (under the user's profile) but not on macOS or Linux, so the expected
+    // spelling is worked out the same way rather than assumed.
+    let cwd = yular_core::normalise_canonical_path(&project.path().canonicalize().unwrap());
+    let expected = dirs::home_dir()
+        .map(|home| yular_core::normalise_canonical_path(&home))
+        .filter(|home| !home.as_os_str().is_empty())
+        .and_then(|home| {
+            cwd.strip_prefix(home)
+                .ok()
+                .map(std::path::Path::to_path_buf)
+        })
+        .map_or_else(
+            || cwd.display().to_string(),
+            |rest| format!("~{}{}", std::path::MAIN_SEPARATOR, rest.display()),
+        );
     assert!(
         list.stdout
-            .contains(&project.path().canonicalize().unwrap().display().to_string())
+            .lines()
+            .any(|line| line.ends_with(&format!("  {expected}"))),
+        "expected a row ending in {expected:?}, got:\n{}",
+        list.stdout
     );
     assert_eq!(api.request_bodies().await.len(), 2);
 }
@@ -729,4 +750,38 @@ async fn ctrl_c_interrupts_a_running_turn_and_the_next_prompt_succeeds() {
             .len(),
         2
     );
+}
+
+#[tokio::test]
+async fn the_two_tool_readme_example_has_matching_usage() {
+    let mut script = fix_the_bug_script();
+    // The example reads and edits, then answers, without the shell step.
+    script.remove(2);
+    let api = FakeApi::start(Provider::Anthropic, script).await;
+    let project = Project::new();
+    let run = run_one_shot(&api, &project, &["--yes"]).await;
+    assert_success(&run);
+    assert_eq!(project.source(), FIXED_SOURCE);
+    let usage = run.stderr.lines().last().unwrap();
+    assert_eq!(usage, "tokens: 230 input, 300 cached, 62 output");
+    for (name, readme) in [
+        ("README.md", include_str!("../../../../README.md")),
+        ("README.tr.md", include_str!("../../../../README.tr.md")),
+    ] {
+        // Git on Windows checks text files out with CRLF line endings when
+        // `core.autocrlf` is set, as it is on the CI runners, so the embedded
+        // text is compared with its line endings made uniform.
+        let readme = readme.replace("\r\n", "\n");
+        for expected in [
+            usage,
+            "* read math_utils.py\n  done",
+            "* edit math_utils.py\n  done",
+        ] {
+            assert!(
+                readme.contains(expected),
+                "{name} does not contain {expected:?}"
+            );
+        }
+    }
+    assert_eq!(api.request_bodies().await.len(), 3);
 }

@@ -47,32 +47,30 @@ pub trait SessionStore: Send + Sync {
 
     /// Adds messages to the end of a session's history, in order.
     ///
-    /// `expected_count` is the number of messages the caller believes the
-    /// session holds. If the stored number differs, another process has
-    /// written to the session since the caller last loaded it; nothing is
-    /// written and the result is [`StoreError::Conflict`]. This keeps two
-    /// processes that opened the same session from interleaving their
-    /// histories.
-    ///
-    /// Appending no messages only performs that check.
+    /// The expected revision must match the session's current revision, or
+    /// nothing is written and the result is a conflict. The check and write
+    /// are atomic, including replacement of the last message.
+    /// A nonempty append advances the revision once and returns it; appending
+    /// no messages only checks and returns the unchanged revision.
     fn append_messages(
         &self,
         id: &SessionId,
-        expected_count: u64,
+        expected_revision: u64,
         messages: &[Message],
-    ) -> Result<(), StoreError>;
+    ) -> Result<u64, StoreError>;
 
     /// Replaces the last message of a session's history.
     ///
-    /// Checks `expected_count` like [`append_messages`](Self::append_messages).
+    /// Checks `expected_revision` like [`append_messages`](Self::append_messages).
+    /// Returns the new revision, advanced once even if the message is identical.
     /// A session without messages has nothing to replace, which is
     /// [`StoreError::InvalidInput`].
     fn replace_last_message(
         &self,
         id: &SessionId,
-        expected_count: u64,
+        expected_revision: u64,
         message: &Message,
-    ) -> Result<(), StoreError>;
+    ) -> Result<u64, StoreError>;
 
     /// Records a finished turn and adds its usage to the session's total.
     fn record_turn(&self, id: &SessionId, turn: &TurnRecord) -> Result<(), StoreError>;
@@ -142,6 +140,8 @@ pub struct SessionRecord {
     /// The session this one was forked from. The parent may since have been
     /// deleted.
     pub parent: Option<SessionId>,
+    /// Message-history revision: starts at zero and advances once per message write.
+    pub revision: u64,
     /// How many messages the history holds.
     pub message_count: u64,
     /// How many turns have been recorded.
@@ -220,13 +220,13 @@ pub enum StoreError {
     /// The session changed since the caller last read it, most likely
     /// because another yular process wrote to it. Nothing was written.
     #[error(
-        "the session was changed by another yular process (expected {expected} messages, \
+        "the session was changed by another yular process (expected revision {expected}, \
          found {actual}); reopen the session to continue from its current state"
     )]
     Conflict {
-        /// The message count the caller expected.
+        /// The revision the caller expected.
         expected: u64,
-        /// The message count actually stored.
+        /// The revision actually stored.
         actual: u64,
     },
     /// An id prefix or suffix matches more than one session.
@@ -304,4 +304,14 @@ fn nothing_to_replace(id: &SessionId) -> StoreError {
     StoreError::InvalidInput(format!(
         "session {id} has no messages, so there is no last message to replace"
     ))
+}
+
+/// Keep both stores within SQLite's signed integer range without wrapping.
+fn next_revision(revision: u64) -> Result<u64, StoreError> {
+    revision
+        .checked_add(1)
+        .filter(|next| *next <= i64::MAX as u64)
+        .ok_or_else(|| {
+            StoreError::InvalidInput("the session revision is too large to advance".into())
+        })
 }

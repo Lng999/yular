@@ -34,6 +34,7 @@ fn creating_returns_an_empty_session_with_what_was_given(fixture: &Fixture) {
     assert_eq!(record.system_prompt, "You are a helpful assistant.");
     assert_eq!(record.title.as_deref(), Some("Fix the parser"));
     assert_eq!(record.parent.as_ref(), Some(&parent.id));
+    assert_eq!(record.revision, 0);
     assert_eq!(record.message_count, 0);
     assert_eq!(record.turn_count, 0);
     assert_eq!(record.usage, Usage::default());
@@ -73,20 +74,19 @@ fn many_appends_keep_their_order(fixture: &Fixture) {
     let store = &fixture.store;
     let id = store.create_session(new_session()).unwrap().id;
     let mut expected = Vec::new();
+    let mut revision = 0;
     // Batches of 1 to 4 messages, 300 messages in all.
     while expected.len() < 300 {
         let batch: Vec<Message> = (0..expected.len() % 4 + 1)
             .map(|offset| text(&format!("message {}", expected.len() + offset)))
             .collect();
-        store
-            .append_messages(&id, expected.len() as u64, &batch)
-            .unwrap();
+        revision = store.append_messages(&id, revision, &batch).unwrap();
         expected.extend(batch);
     }
     assert_eq!(store.load_session(&id).unwrap().messages, expected);
 }
 
-fn appending_checks_the_expected_count(fixture: &Fixture) {
+fn appending_checks_the_expected_revision(fixture: &Fixture) {
     let store = &fixture.store;
     let id = store.create_session(new_session()).unwrap().id;
     store
@@ -94,12 +94,12 @@ fn appending_checks_the_expected_count(fixture: &Fixture) {
         .unwrap();
     let before = store.load_session(&id).unwrap();
 
-    for wrong in [0, 1, 3] {
+    for wrong in [0, 2, 3] {
         assert_eq!(
             store.append_messages(&id, wrong, &[text("c")]).unwrap_err(),
             StoreError::Conflict {
                 expected: wrong,
-                actual: 2
+                actual: 1
             }
         );
     }
@@ -116,14 +116,14 @@ fn appending_to_a_missing_session_is_not_found(fixture: &Fixture) {
     ));
 }
 
-fn appending_nothing_only_checks_the_count(fixture: &Fixture) {
+fn appending_nothing_only_checks_the_revision(fixture: &Fixture) {
     let store = &fixture.store;
     let id = store.create_session(new_session()).unwrap().id;
     store.append_messages(&id, 0, &[text("a")]).unwrap();
     let before = store.load_session(&id).unwrap();
     next_millisecond();
 
-    store.append_messages(&id, 1, &[]).unwrap();
+    assert_eq!(store.append_messages(&id, 1, &[]).unwrap(), 1);
     assert_eq!(store.load_session(&id).unwrap(), before);
     assert!(matches!(
         store.append_messages(&id, 0, &[]),
@@ -142,7 +142,7 @@ fn the_last_message_can_be_replaced(fixture: &Fixture) {
         .unwrap();
 
     store
-        .replace_last_message(&id, 2, &text("second, merged with more input"))
+        .replace_last_message(&id, 1, &text("second, merged with more input"))
         .unwrap();
     let loaded = store.load_session(&id).unwrap();
     assert_eq!(
@@ -156,7 +156,7 @@ fn the_last_message_can_be_replaced(fixture: &Fixture) {
     assert_eq!(store.load_session(&id).unwrap().messages.len(), 3);
 }
 
-fn replacing_checks_the_expected_count(fixture: &Fixture) {
+fn replacing_checks_the_expected_revision(fixture: &Fixture) {
     let store = &fixture.store;
     let id = store.create_session(new_session()).unwrap().id;
     store.append_messages(&id, 0, &[text("a")]).unwrap();
@@ -211,6 +211,7 @@ fn turns_add_up_their_usage(fixture: &Fixture) {
         }
     );
     // Turns do not touch the history.
+    assert_eq!(record.revision, 0);
     assert_eq!(record.message_count, 0);
 
     assert!(matches!(
@@ -238,6 +239,7 @@ fn updating_changes_only_the_given_fields(fixture: &Fixture) {
             },
         )
         .unwrap();
+    assert_eq!(updated.revision, created.revision);
     assert_eq!(updated.model, "other-model");
     assert_eq!(updated.provider, "anthropic");
     assert_eq!(updated.title.as_deref(), Some("old title"));
@@ -562,13 +564,13 @@ fn a_second_handle_sees_the_writes_of_the_first(fixture: &Fixture) {
     assert_eq!(second.resolve_id(id.as_str()).unwrap(), id);
 }
 
-fn a_handle_with_a_stale_count_gets_a_conflict(fixture: &Fixture) {
+fn a_handle_with_a_stale_revision_gets_a_conflict(fixture: &Fixture) {
     let first = &fixture.store;
     let second = fixture.second_handle();
     let id = first.create_session(new_session()).unwrap().id;
     // Both open the session while it is empty.
-    let seen_by_first = first.load_session(&id).unwrap().record.message_count;
-    let seen_by_second = second.load_session(&id).unwrap().record.message_count;
+    let seen_by_first = first.load_session(&id).unwrap().record.revision;
+    let seen_by_second = second.load_session(&id).unwrap().record.revision;
 
     first
         .append_messages(&id, seen_by_first, &[text("from first")])
@@ -627,7 +629,7 @@ fn concurrent_writers_to_one_session_cannot_both_win(fixture: &Fixture) {
     let id = fixture.store.create_session(new_session()).unwrap().id;
     let handles = [Arc::clone(&fixture.store), fixture.second_handle()];
     let start = Barrier::new(2);
-    let results: Vec<Result<(), StoreError>> = std::thread::scope(|scope| {
+    let results: Vec<Result<u64, StoreError>> = std::thread::scope(|scope| {
         let threads: Vec<_> = handles
             .iter()
             .enumerate()
@@ -649,6 +651,75 @@ fn concurrent_writers_to_one_session_cannot_both_win(fixture: &Fixture) {
         actual: 1
     })));
     assert_eq!(fixture.store.load_session(&id).unwrap().messages.len(), 1);
+}
+
+fn replacing_pending_input_refuses_a_second_writer(fixture: &Fixture) {
+    let first = &fixture.store;
+    let second = fixture.second_handle();
+    let id = first.create_session(new_session()).unwrap().id;
+    assert_eq!(
+        first.append_messages(&id, 0, &[text("pending")]).unwrap(),
+        1
+    );
+    let seen_by_first = first.load_session(&id).unwrap();
+    let seen_by_second = second.load_session(&id).unwrap();
+    let mut merged = seen_by_second.messages[0].clone();
+    merged
+        .content
+        .push(yular_protocol::ContentBlock::text("second input"));
+    assert_eq!(
+        second
+            .replace_last_message(&id, seen_by_second.record.revision, &merged)
+            .unwrap(),
+        2
+    );
+    let before = first.load_session(&id).unwrap();
+    assert_eq!(
+        before.record.message_count,
+        seen_by_first.record.message_count
+    );
+    assert_eq!(
+        first.replace_last_message(&id, seen_by_first.record.revision, &text("overwritten")),
+        Err(StoreError::Conflict {
+            expected: 1,
+            actual: 2
+        })
+    );
+    assert_eq!(
+        first.append_messages(&id, seen_by_first.record.revision, &[text("stale append")]),
+        Err(StoreError::Conflict {
+            expected: 1,
+            actual: 2
+        })
+    );
+    assert_eq!(first.load_session(&id).unwrap(), before);
+}
+
+fn message_writes_advance_once_per_operation(fixture: &Fixture) {
+    let store = &fixture.store;
+    let id = store.create_session(new_session()).unwrap().id;
+    assert_eq!(
+        store
+            .append_messages(&id, 0, &[text("a"), text("b")])
+            .unwrap(),
+        1
+    );
+    assert_eq!(store.session_record(&id).unwrap().revision, 1);
+    // Even identical replacements count as writes, so stale writers are refused.
+    assert_eq!(store.replace_last_message(&id, 1, &text("b")).unwrap(), 2);
+    assert_eq!(store.append_messages(&id, 2, &[]).unwrap(), 2);
+    store
+        .record_turn(&id, &turn(TurnStatus::Finished, 1))
+        .unwrap();
+    store.update_session(&id, SessionUpdate::default()).unwrap();
+    assert_eq!(store.session_record(&id).unwrap().revision, 2);
+    assert_eq!(
+        store
+            .append_messages(&id, 2, &[text("c"), text("d")])
+            .unwrap(),
+        3
+    );
+    assert_eq!(store.load_session(&id).unwrap().record.revision, 3);
 }
 
 fn errors_explain_themselves(_fixture: &Fixture) {
@@ -697,11 +768,11 @@ for_both_stores!(
     loading_a_missing_session_is_not_found,
     messages_of_every_kind_round_trip,
     many_appends_keep_their_order,
-    appending_checks_the_expected_count,
+    appending_checks_the_expected_revision,
     appending_to_a_missing_session_is_not_found,
-    appending_nothing_only_checks_the_count,
+    appending_nothing_only_checks_the_revision,
     the_last_message_can_be_replaced,
-    replacing_checks_the_expected_count,
+    replacing_checks_the_expected_revision,
     replacing_in_an_empty_session_is_an_error,
     turns_add_up_their_usage,
     updating_changes_only_the_given_fields,
@@ -714,8 +785,10 @@ for_both_stores!(
     working_directories_that_are_not_unicode_are_stored_lossily,
     very_large_messages_are_stored_whole,
     a_second_handle_sees_the_writes_of_the_first,
-    a_handle_with_a_stale_count_gets_a_conflict,
+    a_handle_with_a_stale_revision_gets_a_conflict,
     concurrent_writers_to_different_sessions_do_not_interfere,
     concurrent_writers_to_one_session_cannot_both_win,
+    replacing_pending_input_refuses_a_second_writer,
+    message_writes_advance_once_per_operation,
     errors_explain_themselves,
 );

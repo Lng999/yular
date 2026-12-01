@@ -8,7 +8,8 @@ use yular_protocol::{Message, SessionId, Usage};
 
 use crate::{
     NewSession, SessionFilter, SessionRecord, SessionStore, SessionUpdate, StoreError,
-    StoredSession, TurnRecord, cwd_text, normalise_prefix, nothing_to_replace, now_ms,
+    StoredSession, TurnRecord, cwd_text, next_revision, normalise_prefix, nothing_to_replace,
+    now_ms,
 };
 
 /// A [`SessionStore`] that keeps sessions in memory and forgets them when
@@ -55,15 +56,14 @@ fn session_mut<'a>(
         .ok_or_else(|| StoreError::NotFound { id: id.to_string() })
 }
 
-/// Fails with [`StoreError::Conflict`] unless the session holds
-/// `expected_count` messages.
-fn check_count(session: &Session, expected_count: u64) -> Result<(), StoreError> {
-    let actual = session.record.message_count;
-    if actual == expected_count {
+/// Refuses a writer whose revision no longer matches the stored history.
+fn check_revision(session: &Session, expected_revision: u64) -> Result<(), StoreError> {
+    let actual = session.record.revision;
+    if actual == expected_revision {
         Ok(())
     } else {
         Err(StoreError::Conflict {
-            expected: expected_count,
+            expected: expected_revision,
             actual,
         })
     }
@@ -84,6 +84,7 @@ impl SessionStore for MemoryStore {
             system_prompt: new.system_prompt,
             title: new.title,
             parent: new.parent,
+            revision: 0,
             message_count: 0,
             turn_count: 0,
             usage: Usage::default(),
@@ -112,36 +113,40 @@ impl SessionStore for MemoryStore {
     fn append_messages(
         &self,
         id: &SessionId,
-        expected_count: u64,
+        expected_revision: u64,
         messages: &[Message],
-    ) -> Result<(), StoreError> {
+    ) -> Result<u64, StoreError> {
         let mut sessions = self.sessions();
         let session = session_mut(&mut sessions, id)?;
-        check_count(session, expected_count)?;
+        check_revision(session, expected_revision)?;
         if messages.is_empty() {
-            return Ok(());
+            return Ok(session.record.revision);
         }
+        let revision = next_revision(session.record.revision)?;
         session.messages.extend_from_slice(messages);
         session.record.message_count = session.messages.len() as u64;
         session.record.updated_at_ms = now_ms();
-        Ok(())
+        session.record.revision = revision;
+        Ok(revision)
     }
 
     fn replace_last_message(
         &self,
         id: &SessionId,
-        expected_count: u64,
+        expected_revision: u64,
         message: &Message,
-    ) -> Result<(), StoreError> {
+    ) -> Result<u64, StoreError> {
         let mut sessions = self.sessions();
         let session = session_mut(&mut sessions, id)?;
-        check_count(session, expected_count)?;
+        check_revision(session, expected_revision)?;
+        let revision = next_revision(session.record.revision)?;
         let Some(last) = session.messages.last_mut() else {
             return Err(nothing_to_replace(id));
         };
         *last = message.clone();
         session.record.updated_at_ms = now_ms();
-        Ok(())
+        session.record.revision = revision;
+        Ok(revision)
     }
 
     fn record_turn(&self, id: &SessionId, turn: &TurnRecord) -> Result<(), StoreError> {
