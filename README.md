@@ -129,10 +129,9 @@ Resuming uses the saved working directory, model and identical system prompt,
 even if instruction files have since changed. An explicit `--model` changes
 the saved model (and the selected provider); otherwise the saved provider must
 be used. When another process has written to the session, the turn fails and
-asks you to reopen it; histories are never merged. This check compares message
-counts only, so two processes that both add input to a session whose last turn
-did not finish can overwrite each other unnoticed. Use a session from one
-process at a time.
+asks you to reopen it; histories are never merged. Every message write checks
+the session revision, so a second process writing from an older history is
+refused, including when it tries to replace pending input.
 
 ### Permissions and approval choices
 
@@ -195,8 +194,8 @@ prompt and does not reread these files.
 Ctrl-C during a turn cancels it. A partial model response is discarded; tools
 finish cancellation cleanup, and pending tool calls receive cancelled results.
 The interactive prompt then accepts another message. A second Ctrl-C before
-the turn ends exits immediately, and Ctrl-C at an idle prompt exits. A forced
-exit cannot guarantee that a running tool has finished cleanup. The CLI prints
+the turn ends waits up to one second for cleanup, then exits with code 130.
+Ctrl-C at an idle prompt exits. A forced exit cannot guarantee that a running tool has finished cleanup. The CLI prints
 usage after successful, failed and interrupted turns.
 
 ### Using a ChatGPT plan instead of an API key
@@ -289,7 +288,7 @@ Allow edit math_utils.py? [y]es / [1] Allow `edit` on this file for this session
 * edit math_utils.py
   done
 Fixed: `add` now returns a + b.
-tokens: 270 input, 450 cached, 77 output
+tokens: 230 input, 300 cached, 62 output
 ```
 
 This illustrates the event-driven line interface; text and counts depend on
