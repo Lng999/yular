@@ -5,10 +5,11 @@ use serde_json::{Value, json};
 use yular_protocol::ToolSpec;
 
 use crate::args::{
-    as_object, required_non_empty_string, required_string, resolve_path, summary_field,
+    as_object, path_argument, required_non_empty_string, required_string, resolve_path,
+    summary_field,
 };
 use crate::read::io_error;
-use crate::{Tool, ToolContext, ToolOutput};
+use crate::{Access, Tool, ToolContext, ToolOutput};
 
 /// Writes a whole file, creating it and any missing parent directories.
 #[derive(Debug, Default, Clone, Copy)]
@@ -56,7 +57,17 @@ impl Tool for WriteTool {
         }
     }
 
+    fn access(&self, input: &Value, ctx: &ToolContext) -> Access {
+        match path_argument(input, ctx) {
+            Some(path) => Access::Write { path },
+            None => Access::Unknown,
+        }
+    }
+
     async fn call(&self, input: Value, ctx: &ToolContext) -> ToolOutput {
+        if ctx.cancel.is_cancelled() {
+            return ToolOutput::cancelled();
+        }
         write_file(&input, ctx).await.unwrap_or_else(|error| error)
     }
 }
@@ -114,9 +125,7 @@ mod tests {
     use super::*;
 
     fn context(dir: &tempfile::TempDir) -> ToolContext {
-        ToolContext {
-            cwd: dir.path().to_path_buf(),
-        }
+        ToolContext::new(dir.path())
     }
 
     #[tokio::test]
@@ -202,5 +211,36 @@ mod tests {
             "write x"
         );
         assert_eq!(WriteTool.summarize(&json!(42)), "write ?");
+    }
+
+    #[tokio::test]
+    async fn does_nothing_once_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(&dir);
+        ctx.cancel.cancel();
+        let output = WriteTool
+            .call(json!({ "path": "a.txt", "content": "x" }), &ctx)
+            .await;
+        assert_eq!(output, ToolOutput::cancelled());
+        assert!(!dir.path().join("a.txt").exists());
+    }
+
+    #[test]
+    fn access_is_a_write_of_the_normalized_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(&dir);
+        assert_eq!(
+            WriteTool.access(&json!({ "path": "./new/../b.txt", "content": "x" }), &ctx),
+            Access::Write {
+                path: dir.path().join("b.txt")
+            }
+        );
+        for malformed in [json!(null), json!({ "path": "" }), json!({ "path": ["a"] })] {
+            assert_eq!(
+                WriteTool.access(&malformed, &ctx),
+                Access::Unknown,
+                "{malformed}"
+            );
+        }
     }
 }

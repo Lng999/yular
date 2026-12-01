@@ -132,7 +132,7 @@ pub(crate) fn error_message(status: StatusCode, headers: &HeaderMap, body: &str)
 mod tests {
     use super::*;
     use reqwest::header::HeaderValue;
-    use yular_protocol::{ContentBlock, Message, Role, ToolSpec, ToolUse};
+    use yular_protocol::{ContentBlock, Message, Role, ToolResult, ToolSpec, ToolStatus, ToolUse};
 
     fn request() -> Request {
         Request {
@@ -189,6 +189,34 @@ mod tests {
                 }],
             })
         );
+    }
+
+    #[test]
+    fn every_tool_status_is_marked_in_the_output() {
+        let statuses = [
+            (ToolStatus::Ok, "out"),
+            (ToolStatus::Error, "[tool call failed]\nout"),
+            (ToolStatus::Denied, "[tool call denied]\nout"),
+            (ToolStatus::NotRun, "[tool call not run]\nout"),
+            (ToolStatus::Cancelled, "[tool call cancelled]\nout"),
+        ];
+        for (status, expected) in statuses {
+            let mut req = request();
+            req.messages.push(Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult(ToolResult {
+                    tool_use_id: "call_1".to_owned(),
+                    content: "out".to_owned(),
+                    status,
+                })],
+            });
+            let body = build_body(&req);
+            assert_eq!(
+                body["input"][2],
+                json!({ "type": "function_call_output", "call_id": "call_1", "output": expected }),
+                "{status:?}"
+            );
+        }
     }
 
     #[test]

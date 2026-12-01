@@ -4,6 +4,11 @@
 //! anything that waits for keyboard input fails at once instead of hanging.
 //! Stdout and stderr are collected into one buffer in the order the chunks
 //! arrive, which is how they would appear interleaved in a terminal.
+//!
+//! A command ends in one of three ways: it exits, it runs past its timeout, or
+//! the call is cancelled through [`ToolContext::cancel`]. In the last two
+//! cases the command is killed together with every process it started, so
+//! nothing it began keeps running behind the user's back.
 
 use std::path::PathBuf;
 use std::process::{ExitStatus, Stdio};
@@ -18,7 +23,7 @@ use tokio::task::JoinHandle;
 use yular_protocol::ToolSpec;
 
 use crate::args::{as_object, one_line, optional_positive_integer, required_non_empty_string};
-use crate::{Tool, ToolContext, ToolOutput};
+use crate::{Access, Tool, ToolContext, ToolOutput};
 
 /// How long a command may run when the model does not say.
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
@@ -116,9 +121,31 @@ impl Tool for ShellTool {
         }
     }
 
+    fn access(&self, input: &Value, _ctx: &ToolContext) -> Access {
+        match input.get("command").and_then(Value::as_str) {
+            Some(command) if !command.is_empty() => Access::Execute {
+                command: command.to_string(),
+            },
+            _ => Access::Unknown,
+        }
+    }
+
     async fn call(&self, input: Value, ctx: &ToolContext) -> ToolOutput {
+        if ctx.cancel.is_cancelled() {
+            return ToolOutput::cancelled();
+        }
         run_command(&input, ctx).await.unwrap_or_else(|error| error)
     }
+}
+
+/// How the wait for a running command ended.
+enum Ending {
+    /// The command exited (or waiting for it failed).
+    Exited(std::io::Result<ExitStatus>),
+    /// The timeout passed first.
+    TimedOut,
+    /// The call was cancelled first.
+    Cancelled,
 }
 
 async fn run_command(input: &Value, ctx: &ToolContext) -> Result<ToolOutput, ToolOutput> {
@@ -167,8 +194,18 @@ async fn run_command(input: &Value, ctx: &ToolContext) -> Result<ToolOutput, Too
     }
 
     let timeout = Duration::from_millis(timeout_ms);
-    match tokio::time::timeout(timeout, child.wait()).await {
-        Ok(Ok(status)) => {
+    // Wait for whichever comes first: the command exits, the timeout passes,
+    // or the call is cancelled.
+    let ending = tokio::select! {
+        waited = tokio::time::timeout(timeout, child.wait()) => match waited {
+            Ok(result) => Ending::Exited(result),
+            Err(_elapsed) => Ending::TimedOut,
+        },
+        () = ctx.cancel.cancelled() => Ending::Cancelled,
+    };
+
+    match ending {
+        Ending::Exited(Ok(status)) => {
             let pipes_closed = wait_for_readers(readers).await;
             let mut text = take_text(&captured);
             if !pipes_closed {
@@ -179,14 +216,14 @@ async fn run_command(input: &Value, ctx: &ToolContext) -> Result<ToolOutput, Too
             }
             Ok(finish(text, status))
         }
-        Ok(Err(error)) => {
+        Ending::Exited(Err(error)) => {
             kill_process_tree(&mut child).await;
             wait_for_readers(readers).await;
             Err(ToolOutput::error(format!(
                 "Could not wait for the command to finish: {error}."
             )))
         }
-        Err(_elapsed) => {
+        Ending::TimedOut => {
             kill_process_tree(&mut child).await;
             wait_for_readers(readers).await;
             let text = take_text(&captured);
@@ -194,14 +231,28 @@ async fn run_command(input: &Value, ctx: &ToolContext) -> Result<ToolOutput, Too
                 "The command timed out after {timeout_ms} ms and was stopped. If it needs more \
                  time, run it again with a larger `timeout_ms` (at most {MAX_TIMEOUT_MS}). \
                  Output before the timeout:\n{}",
-                if text.is_empty() {
-                    "(no output)"
-                } else {
-                    &text
-                }
+                or_no_output(&text)
+            )))
+        }
+        Ending::Cancelled => {
+            // The same path as a timeout: kill the whole process tree, then
+            // collect what was printed. Both steps are bounded in time, so
+            // cancelling never waits on a command that refuses to stop.
+            kill_process_tree(&mut child).await;
+            wait_for_readers(readers).await;
+            let text = take_text(&captured);
+            Err(ToolOutput::error(format!(
+                "{} The command was stopped. Output before it was stopped:\n{}",
+                ToolOutput::cancelled().content,
+                or_no_output(&text)
             )))
         }
     }
+}
+
+/// The text, or a note saying there was none.
+fn or_no_output(text: &str) -> &str {
+    if text.is_empty() { "(no output)" } else { text }
 }
 
 /// Builds the final result from the captured output and the exit status.
@@ -496,9 +547,7 @@ mod tests {
     use std::time::Instant;
 
     fn context(dir: &tempfile::TempDir) -> ToolContext {
-        ToolContext {
-            cwd: dir.path().to_path_buf(),
-        }
+        ToolContext::new(dir.path())
     }
 
     async fn run(command: &str) -> ToolOutput {
@@ -736,5 +785,124 @@ mod tests {
         let description = ShellTool.spec().description;
         assert!(description.contains(detect_shell().kind.name()));
         assert!(description.contains(operating_system_name()));
+    }
+
+    #[tokio::test]
+    async fn does_nothing_once_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(&dir);
+        ctx.cancel.cancel();
+        let output = ShellTool
+            .call(json!({ "command": "echo hi > made.txt" }), &ctx)
+            .await;
+        assert_eq!(output, ToolOutput::cancelled());
+        assert!(!dir.path().join("made.txt").exists());
+    }
+
+    #[test]
+    fn access_is_the_full_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(&dir);
+        let command = "cd sub && cargo test\nrm -rf target";
+        assert_eq!(
+            ShellTool.access(&json!({ "command": command, "timeout_ms": 5 }), &ctx),
+            Access::Execute {
+                command: command.to_string()
+            }
+        );
+        for malformed in [
+            json!({}),
+            json!({ "command": "" }),
+            json!({ "command": 1 }),
+            json!(null),
+        ] {
+            assert_eq!(
+                ShellTool.access(&malformed, &ctx),
+                Access::Unknown,
+                "{malformed}"
+            );
+        }
+    }
+
+    /// Waits until `file` exists and is not empty, which the command under
+    /// test uses to say it is running. Returns its trimmed content. The bytes
+    /// are decoded leniently because Windows PowerShell may not write UTF-8.
+    async fn wait_for_file(file: &std::path::Path) -> String {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Ok(bytes) = std::fs::read(file) {
+                if !bytes.is_empty() {
+                    return String::from_utf8_lossy(&bytes).trim().to_string();
+                }
+            }
+            assert!(Instant::now() < deadline, "the command never started");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelling_kills_the_command_and_its_children_without_hanging() {
+        // The backgrounded `sleep` keeps the output pipes open and would
+        // outlive the shell if only the shell were killed. Its process id is
+        // written to a file so the test can check that it is gone.
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(&dir);
+        let cancel = ctx.cancel.clone();
+        let call = tokio::spawn(async move {
+            ShellTool
+                .call(
+                    json!({ "command": "echo started; sleep 30 & echo $! > child.pid; wait" }),
+                    &ctx,
+                )
+                .await
+        });
+
+        let pid: i32 = wait_for_file(&dir.path().join("child.pid"))
+            .await
+            .parse()
+            .unwrap();
+        let cancelled_at = Instant::now();
+        cancel.cancel();
+        let output = call.await.unwrap();
+        assert!(cancelled_at.elapsed() < Duration::from_secs(5));
+        assert!(output.is_error);
+        assert!(output.content.contains("cancelled"), "{}", output.content);
+        assert!(output.content.contains("started"), "{}", output.content);
+
+        // The child may linger for a moment as a zombie until it is reaped,
+        // and signalling a zombie still succeeds, so poll until it is gone.
+        let child = nix::unistd::Pid::from_raw(pid);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while nix::sys::signal::kill(child, None).is_ok() {
+            assert!(Instant::now() < deadline, "process {pid} is still running");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn cancelling_kills_the_command_and_its_children_without_hanging() {
+        // `ping` is a native child process that inherits the output pipes.
+        // The marker file says PowerShell is running before we cancel.
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(&dir);
+        let cancel = ctx.cancel.clone();
+        let call = tokio::spawn(async move {
+            ShellTool
+                .call(
+                    json!({ "command": "Write-Output started; Set-Content -Path started.txt -Value yes; ping -n 30 127.0.0.1" }),
+                    &ctx,
+                )
+                .await
+        });
+
+        wait_for_file(&dir.path().join("started.txt")).await;
+        let cancelled_at = Instant::now();
+        cancel.cancel();
+        let output = call.await.unwrap();
+        assert!(cancelled_at.elapsed() < Duration::from_secs(20));
+        assert!(output.is_error);
+        assert!(output.content.contains("cancelled"), "{}", output.content);
     }
 }

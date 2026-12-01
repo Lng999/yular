@@ -12,6 +12,7 @@ publish.workspace = true
 async-trait.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 yular-protocol.workspace = true
 
 # Used only to kill the whole process group of a timed-out shell command.

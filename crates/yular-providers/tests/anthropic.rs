@@ -11,7 +11,8 @@ use serde_json::{Value, json};
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 use yular_protocol::{
-    ContentBlock, Message, Reasoning, Role, StopReason, ToolResult, ToolSpec, ToolUse, Usage,
+    ContentBlock, Message, ProviderMeta, Reasoning, Role, StopReason, ToolResult, ToolSpec,
+    ToolStatus, ToolUse, Usage,
 };
 use yular_providers::{
     AnthropicProvider, Completion, Provider, ProviderError, Request, StreamEvent,
@@ -226,9 +227,7 @@ async fn text_response_streams_deltas_and_completes_once() {
     assert_eq!(completion.message.role, Role::Assistant);
     assert_eq!(
         completion.message.content,
-        vec![ContentBlock::Text {
-            text: "Hello, world!".into()
-        }]
+        vec![ContentBlock::text("Hello, world!")]
     );
     assert_eq!(completion.stop_reason, StopReason::EndTurn);
     assert_eq!(
@@ -266,9 +265,7 @@ async fn tool_call_json_split_across_deltas_is_parsed() {
     assert_eq!(
         completion.message.content,
         vec![
-            ContentBlock::Text {
-                text: "Let me check.".into()
-            },
+            ContentBlock::text("Let me check."),
             ContentBlock::ToolUse(ToolUse {
                 id: "toolu_01".into(),
                 name: "get_weather".into(),
@@ -416,9 +413,7 @@ async fn thinking_blocks_round_trip_unchanged() {
                 text: String::new(),
                 opaque: expected_redacted.clone(),
             }),
-            ContentBlock::Text {
-                text: "The GCD is 21.".into()
-            },
+            ContentBlock::text("The GCD is 21."),
         ]
     );
 
@@ -534,9 +529,7 @@ async fn history_with_tools_and_foreign_reasoning_is_translated() {
                     text: "planning".into(),
                     opaque: json!({ "type": "reasoning", "encrypted_content": "abc" }),
                 }),
-                ContentBlock::Text {
-                    text: "Reading.".into(),
-                },
+                ContentBlock::text("Reading."),
                 ContentBlock::ToolUse(ToolUse {
                     id: "toolu_a".into(),
                     name: "read".into(),
@@ -555,12 +548,12 @@ async fn history_with_tools_and_foreign_reasoning_is_translated() {
                 ContentBlock::ToolResult(ToolResult {
                     tool_use_id: "toolu_a".into(),
                     content: "contents of a".into(),
-                    is_error: false,
+                    status: ToolStatus::Ok,
                 }),
                 ContentBlock::ToolResult(ToolResult {
                     tool_use_id: "toolu_b".into(),
                     content: "no such file".into(),
-                    is_error: true,
+                    status: ToolStatus::Error,
                 }),
             ],
         },
@@ -694,9 +687,7 @@ async fn unknown_events_and_block_types_are_ignored() {
     assert_eq!(deltas, vec![StreamEvent::TextDelta("Found it.".into())]);
     assert_eq!(
         completion.message.content,
-        vec![ContentBlock::Text {
-            text: "Found it.".into()
-        }]
+        vec![ContentBlock::text("Found it.")]
     );
 }
 
@@ -893,4 +884,89 @@ fn identity_is_stable() {
     let provider = AnthropicProvider::new(API_KEY);
     assert_eq!(provider.id(), "anthropic");
     assert_eq!(provider.default_model(), "claude-opus-5-5");
+}
+
+// ----- Tool statuses and text metadata ---------------------------------------
+
+/// Every tool status, in a fixed order, with the id its call gets.
+const STATUSES: [(ToolStatus, &str); 5] = [
+    (ToolStatus::Ok, "toolu_ok"),
+    (ToolStatus::Error, "toolu_error"),
+    (ToolStatus::Denied, "toolu_denied"),
+    (ToolStatus::NotRun, "toolu_not_run"),
+    (ToolStatus::Cancelled, "toolu_cancelled"),
+];
+
+#[tokio::test]
+async fn tool_statuses_become_the_error_flag_and_text_metadata_is_ignored() {
+    let server = server_answering(sse_response(&[
+        default_start(),
+        message_delta("end_turn", json!({ "output_tokens": 1 })),
+        message_stop(),
+    ]))
+    .await;
+    let tool_uses: Vec<ContentBlock> = STATUSES
+        .iter()
+        .map(|(_, id)| {
+            ContentBlock::ToolUse(ToolUse {
+                id: (*id).into(),
+                name: "read".into(),
+                input: json!({}),
+            })
+        })
+        .collect();
+    let results = STATUSES
+        .iter()
+        .map(|(status, id)| {
+            ContentBlock::ToolResult(ToolResult {
+                tool_use_id: (*id).into(),
+                content: "output".into(),
+                status: *status,
+            })
+        })
+        .collect();
+    // Text from the OpenAI provider, with its metadata, as it would be after
+    // switching providers mid-conversation.
+    let openai_text = ContentBlock::Text {
+        text: "Earlier answer.".into(),
+        meta: Some(ProviderMeta {
+            provider: "openai".into(),
+            opaque: json!({ "id": "msg_1", "phase": "final_answer" }),
+        }),
+    };
+    let history = request(vec![
+        Message::user_text("Read everything"),
+        Message {
+            role: Role::Assistant,
+            content: std::iter::once(openai_text).chain(tool_uses).collect(),
+        },
+        Message {
+            role: Role::User,
+            content: results,
+        },
+    ]);
+
+    complete(&server, history).await;
+
+    let body = received_body(&server, 0).await;
+    assert_eq!(
+        body["messages"][1]["content"][0],
+        json!({ "type": "text", "text": "Earlier answer." })
+    );
+    let flags: Vec<Value> = body["messages"][2]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|block| block["is_error"].clone())
+        .collect();
+    assert_eq!(flags, [false, true, true, true, true]);
+    // The content is sent unchanged: Anthropic has a flag for errors, so no
+    // marker is needed.
+    assert!(
+        body["messages"][2]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|block| block["content"] == "output")
+    );
 }

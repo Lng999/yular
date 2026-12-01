@@ -57,6 +57,8 @@ tokio = { version = "1", features = [
     "sync",
     "time",
 ] }
+# `CancellationToken`, which tells a running tool call to stop.
+tokio-util = "0.7"
 # Session ids: UUID version 7, which sort by creation time.
 uuid = { version = "1.18", features = ["v7"] }
 # Opens the user's browser on the ChatGPT sign-in page.
