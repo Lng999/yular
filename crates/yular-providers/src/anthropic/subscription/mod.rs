@@ -5,6 +5,7 @@
 
 mod login;
 mod oauth;
+pub(crate) mod request;
 mod session;
 mod store;
 

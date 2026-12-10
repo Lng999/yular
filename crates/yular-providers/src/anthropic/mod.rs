@@ -37,6 +37,7 @@ const PROVIDER_ID: &str = "anthropic";
 #[derive(Clone)]
 pub struct AnthropicProvider {
     api_key: String,
+    subscription: Option<subscription::SubscriptionSession>,
     base_url: String,
     client: reqwest::Client,
 }
@@ -46,8 +47,18 @@ impl AnthropicProvider {
     pub fn new(api_key: impl Into<String>) -> Self {
         Self {
             api_key: api_key.into(),
+            subscription: None,
             base_url: DEFAULT_BASE_URL.to_owned(),
             client: reqwest::Client::new(),
+        }
+    }
+
+    /// Creates a client using yular's own Claude subscription sign-in.
+    /// This unsanctioned route always uses the session's pinned endpoints.
+    pub fn with_subscription(session: subscription::SubscriptionSession) -> Self {
+        Self {
+            subscription: Some(session),
+            ..Self::new("")
         }
     }
 
@@ -92,10 +103,17 @@ impl Provider for AnthropicProvider {
     }
 
     fn default_model(&self) -> &'static str {
-        "claude-opus-5-5"
+        if self.subscription.is_some() {
+            subscription::DEFAULT_MODEL
+        } else {
+            "claude-opus-5-5"
+        }
     }
 
     async fn stream(&self, request: Request) -> Result<EventStream, ProviderError> {
+        if let Some(session) = &self.subscription {
+            return subscription::request::stream(session, request).await;
+        }
         let body = request::build_body(&request);
         let url = format!("{}/v1/messages", self.base_url.trim_end_matches('/'));
 
