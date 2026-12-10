@@ -1,4 +1,4 @@
-//! The browser round trip uses the shared state-checked loopback reader.
+//! Loopback and pasted-code sign-ins share PKCE, exchange and persistence.
 //! omp catalog compat/rules/auth/anthropic.kdl:17-20 uses `/callback`;
 //! registry/oauth/callback-server.ts:394-448,533-598 binds both loopback
 //! families and falls back from the preferred port only on a collision.
@@ -19,6 +19,8 @@ const CALLBACK_PATH: &str = "/callback";
 /// omp catalog compat/rules/auth/anthropic.kdl:18 and callback-server.ts:23.
 const PREFERRED_PORT: u16 = 54545;
 const CALLBACK_HOST: &str = "localhost";
+/// Hermes agent/anthropic_credentials.py:44,978-996 uses a pasted code#state.
+const PASTE_REDIRECT: &str = "https://console.anthropic.com/oauth/code/callback";
 /// Sign-in failures contain no authorization codes, tokens or response bodies.
 #[derive(Debug, thiserror::Error)]
 pub enum SignInError {
@@ -37,6 +39,9 @@ pub enum SignInError {
     /// No usable code, or an embedded state from another login.
     #[error("the callback has no code or belongs to another sign-in")]
     WrongAttempt,
+    /// Pasted input is malformed or does not carry this attempt's state.
+    #[error("expected code#state from this sign-in; the pasted value was not used")]
+    InvalidPaste,
     /// Code exchange failure, with safe protocol details only.
     #[error("{0}")]
     TokenRequest(String),
@@ -51,7 +56,7 @@ pub struct SignInOutcome {
 pub struct SignInAttempt {
     store: CredentialStore,
     endpoints: Endpoints,
-    listener: LocalhostListeners,
+    listener: Option<LocalhostListeners>,
     redirect: String,
     url: String,
     state: String,
@@ -69,6 +74,20 @@ impl SignInAttempt {
             .await
             .map_err(|e| SignInError::Listener(e.to_string()))?;
         let redirect = format!("http://{CALLBACK_HOST}:{}{CALLBACK_PATH}", listener.port());
+        Self::prepare(store, endpoints, Some(listener), redirect)
+    }
+
+    /// Prepares Hermes' manual flow without opening a local listener.
+    pub fn start_paste(store: CredentialStore, endpoints: Endpoints) -> Result<Self, SignInError> {
+        Self::prepare(store, endpoints, None, PASTE_REDIRECT.into())
+    }
+
+    fn prepare(
+        store: CredentialStore,
+        endpoints: Endpoints,
+        listener: Option<LocalhostListeners>,
+        redirect: String,
+    ) -> Result<Self, SignInError> {
         let state = random::url_safe_token().map_err(|e| SignInError::Listener(e.to_string()))?;
         let verifier = Secret::new(
             random::url_safe_token().map_err(|e| SignInError::Listener(e.to_string()))?,
@@ -100,13 +119,12 @@ impl SignInAttempt {
         timeout: Duration,
         pages: &BrowserPages,
     ) -> Result<SignInOutcome, SignInError> {
-        let (mut connection, query) = tokio::time::timeout(
-            timeout,
-            self.listener.wait(CALLBACK_PATH, &self.state, pages),
-        )
-        .await
-        .map_err(|_| SignInError::TimedOut)?
-        .map_err(|e| SignInError::Listener(e.to_string()))?;
+        let listener = self.listener.as_ref().ok_or(SignInError::WrongAttempt)?;
+        let (mut connection, query) =
+            tokio::time::timeout(timeout, listener.wait(CALLBACK_PATH, &self.state, pages))
+                .await
+                .map_err(|_| SignInError::TimedOut)?
+                .map_err(|e| SignInError::Listener(e.to_string()))?;
         let outcome = self.complete(&query).await;
         let page = if outcome.is_ok() {
             &pages.success
@@ -116,6 +134,23 @@ impl SignInAttempt {
         let _ = respond(&mut connection, "200 OK", page).await;
         outcome
     }
+    /// Checks the pasted code#state before exchanging anything. Neither the
+    /// input nor token response bodies are ever part of an error or Debug.
+    pub async fn finish_paste(self, pasted: &str) -> Result<SignInOutcome, SignInError> {
+        let (code, state) = pasted
+            .trim()
+            .split_once('#')
+            .ok_or(SignInError::InvalidPaste)?;
+        if self.listener.is_some()
+            || code.is_empty()
+            || code.chars().any(char::is_whitespace)
+            || state != self.state
+        {
+            return Err(SignInError::InvalidPaste);
+        }
+        self.exchange_and_save(code).await
+    }
+
     async fn complete(&self, query: &[(String, String)]) -> Result<SignInOutcome, SignInError> {
         let param = |key: &str| {
             query
@@ -135,6 +170,10 @@ impl SignInAttempt {
             Some(_) => return Err(SignInError::WrongAttempt),
             None => code,
         };
+        self.exchange_and_save(code).await
+    }
+
+    async fn exchange_and_save(&self, code: &str) -> Result<SignInOutcome, SignInError> {
         let tokens = oauth::exchange(
             &oauth::http_client(),
             &self.endpoints,

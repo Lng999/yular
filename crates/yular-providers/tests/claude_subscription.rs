@@ -279,3 +279,97 @@ async fn a_fresh_sign_in_replaces_an_unreadable_credentials_file() {
     );
     assert!(store.summary().unwrap().is_some());
 }
+
+#[tokio::test]
+async fn pasted_code_uses_the_console_redirect_and_the_same_pkce_exchange() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = CredentialStore::new(dir.path());
+    answer_token(
+        &server,
+        "authorization_code",
+        ResponseTemplate::new(200).set_body_json(tokens(ACCESS, REFRESH, 3600)),
+    )
+    .await;
+    let attempt = SignInAttempt::start_paste(store.clone(), endpoints(&server)).unwrap();
+    let params = query(attempt.authorization_url());
+    assert_eq!(
+        params["redirect_uri"],
+        "https://console.anthropic.com/oauth/code/callback"
+    );
+    let pasted = format!("pasted-code-secret#{}", params["state"]);
+    assert!(attempt.finish_paste(&pasted).await.unwrap().first_time);
+    let requests = server.received_requests().await.unwrap();
+    let exchange: Value = requests[0].body_json().unwrap();
+    assert_eq!(exchange["code"], "pasted-code-secret");
+    assert_eq!(exchange["state"], params["state"]);
+    assert_eq!(exchange["redirect_uri"], params["redirect_uri"]);
+    assert_eq!(
+        params["code_challenge"],
+        URL_SAFE_NO_PAD.encode(Sha256::digest(
+            exchange["code_verifier"].as_str().unwrap().as_bytes()
+        ))
+    );
+    assert_eq!(read_credentials(&store)["tokens"]["access_token"], ACCESS);
+}
+
+#[tokio::test]
+async fn pasted_codes_with_the_wrong_state_never_reach_the_exchange() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = CredentialStore::new(dir.path());
+    let attempt = SignInAttempt::start_paste(store.clone(), endpoints(&server)).unwrap();
+    let error = attempt
+        .finish_paste("pasted-code-secret#other-attempt")
+        .await
+        .unwrap_err();
+    assert!(matches!(error, SignInError::InvalidPaste));
+    assert!(!error.to_string().contains("pasted-code-secret"));
+    assert!(server.received_requests().await.unwrap().is_empty());
+    assert!(!store.credentials_path().exists());
+}
+
+#[tokio::test]
+async fn malformed_pastes_are_rejected_without_echoing_them() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = CredentialStore::new(dir.path());
+    for text in [
+        "",
+        "missing-separator-secret",
+        "#",
+        "secret#state#extra",
+        "secret with spaces#state",
+    ] {
+        let attempt = SignInAttempt::start_paste(store.clone(), endpoints(&server)).unwrap();
+        let error = attempt.finish_paste(text).await.unwrap_err();
+        assert!(matches!(error, SignInError::InvalidPaste));
+        assert!(!error.to_string().contains("secret"));
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+    assert!(!store.credentials_path().exists());
+}
+
+#[tokio::test]
+async fn pasted_code_exchange_failures_preserve_credentials_and_do_not_echo_the_input() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = write_credentials(dir.path(), now());
+    let before = std::fs::read(store.credentials_path()).unwrap();
+    answer_token(
+        &server,
+        "authorization_code",
+        ResponseTemplate::new(400)
+            .set_body_json(json!({"error":"invalid_grant","description":"pasted-code-secret"})),
+    )
+    .await;
+    let attempt = SignInAttempt::start_paste(store.clone(), endpoints(&server)).unwrap();
+    let params = query(attempt.authorization_url());
+    let error = attempt
+        .finish_paste(&format!("pasted-code-secret#{}", params["state"]))
+        .await
+        .unwrap_err();
+    assert!(!format!("{error:?} {error}").contains("pasted-code-secret"));
+    assert!(matches!(error, SignInError::TokenRequest(_)));
+    assert_eq!(std::fs::read(store.credentials_path()).unwrap(), before);
+}
