@@ -1,0 +1,146 @@
+//! Individual OAuth requests, following the references' native PKCE flow.
+//!
+//! Hermes agent/anthropic_credentials.py:945-996 describes authorization
+//! and exchange; :515-530 describes refresh. No client secret or OIDC.
+
+use super::store::Tokens;
+use super::{CLIENT_ID, Endpoints, SCOPES};
+use crate::sign_in::files::{Secret, now_unix};
+use reqwest::Url;
+use serde::Deserialize;
+use serde_json::json;
+use std::time::Duration;
+
+/// omp claude-code-fingerprint.ts:18-19 pins the newer axios version.
+const TOKEN_USER_AGENT: &str = "axios/1.15.2";
+/// omp catalog compat/rules/auth/anthropic.kdl:43-46.
+const TOKEN_ACCEPT: &str = "application/json, text/plain, */*";
+
+pub(crate) fn http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        // Never forward codes or tokens through an unexpected redirect.
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("the HTTP client can be built")
+}
+pub(crate) fn authorization_url(
+    endpoints: &Endpoints,
+    redirect: &str,
+    state: &str,
+    challenge: &str,
+) -> Url {
+    Url::parse_with_params(
+        &endpoints.authorize,
+        &[
+            ("code", "true"),
+            ("client_id", CLIENT_ID),
+            ("response_type", "code"),
+            ("redirect_uri", redirect),
+            ("scope", SCOPES),
+            ("state", state),
+            ("code_challenge", challenge),
+            ("code_challenge_method", "S256"),
+        ],
+    )
+    .expect("the authorization endpoint is a valid URL")
+}
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum OAuthError {
+    #[error("the token request was refused (HTTP {0})")]
+    Rejected(u16),
+    #[error("could not reach the sign-in server")]
+    Network,
+    #[error("{0}")]
+    Protocol(String),
+}
+#[derive(Deserialize)]
+struct TokenResponse {
+    access_token: Secret,
+    #[serde(default)]
+    refresh_token: Option<Secret>,
+    #[serde(default)]
+    expires_in: Option<u64>,
+    #[serde(default)]
+    scope: Option<String>,
+}
+pub(crate) async fn exchange(
+    client: &reqwest::Client,
+    endpoints: &Endpoints,
+    code: &str,
+    state: &str,
+    verifier: &Secret,
+    redirect: &str,
+) -> Result<Tokens, OAuthError> {
+    post(
+        client,
+        endpoints,
+        json!({"grant_type":"authorization_code", "client_id":CLIENT_ID,
+        "code":code, "state":state, "code_verifier":verifier.expose(), "redirect_uri":redirect}),
+        None,
+    )
+    .await
+}
+pub(crate) async fn refresh(
+    client: &reqwest::Client,
+    endpoints: &Endpoints,
+    tokens: &Tokens,
+) -> Result<Tokens, OAuthError> {
+    let refresh = tokens
+        .refresh_token
+        .as_ref()
+        .ok_or_else(|| OAuthError::Protocol("no refresh token was issued".into()))?;
+    post(
+        client,
+        endpoints,
+        json!({"grant_type":"refresh_token", "client_id":CLIENT_ID,
+        "refresh_token":refresh.expose()}),
+        Some(tokens),
+    )
+    .await
+}
+async fn post(
+    client: &reqwest::Client,
+    endpoints: &Endpoints,
+    body: serde_json::Value,
+    previous: Option<&Tokens>,
+) -> Result<Tokens, OAuthError> {
+    let response = client
+        .post(&endpoints.token)
+        .header("user-agent", TOKEN_USER_AGENT)
+        .header("accept", TOKEN_ACCEPT)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|_| OAuthError::Network)?;
+    if !response.status().is_success() {
+        // Never surface untrusted server bodies: they can echo credentials.
+        return Err(OAuthError::Rejected(response.status().as_u16()));
+    }
+    let bytes = response.bytes().await.map_err(|_| OAuthError::Network)?;
+    let response: TokenResponse = serde_json::from_slice(&bytes)
+        .map_err(|e| OAuthError::Protocol(crate::sign_in::json_error("the token response", &e)))?;
+    let tokens = Tokens {
+        access_token: response.access_token,
+        refresh_token: response
+            .refresh_token
+            .or_else(|| previous.and_then(|t| t.refresh_token.clone())),
+        saved_at: now_unix(),
+        // Hermes anthropic_credentials.py:493-497 supplies the 1-hour fallback.
+        expires_in: response.expires_in.unwrap_or(3600),
+        scopes: response
+            .scope
+            .map(|s| s.split_whitespace().map(str::to_owned).collect())
+            .unwrap_or_else(|| {
+                previous
+                    .map(|t| t.scopes.clone())
+                    .unwrap_or_else(|| SCOPES.split_whitespace().map(str::to_owned).collect())
+            }),
+    };
+    if !tokens.valid() {
+        return Err(OAuthError::Protocol(
+            "missing inference permission, empty tokens or out-of-range expiry".into(),
+        ));
+    }
+    Ok(tokens)
+}

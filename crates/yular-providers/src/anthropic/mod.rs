@@ -11,6 +11,7 @@
 mod errors;
 mod request;
 mod response;
+pub mod subscription;
 
 use std::fmt;
 
