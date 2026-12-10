@@ -298,8 +298,10 @@ yular --provider anthropic "fix the bug"
 yular logout anthropic
 ```
 
-The browser returns to a random port on `127.0.0.1`. Use a browser on the same
-computer; a remote browser needs that callback address forwarded. There is no
+The browser returns to `http://localhost:54545/callback`, using another port
+only if that port is busy. yular reserves both available loopback address
+families. Use a browser on the same computer; a remote browser needs that
+callback address forwarded. There is no
 pasted-code fallback. `login` and `logout` require a provider argument.
 
 - **Precedence and models.** `ANTHROPIC_API_KEY`, when set, wins over this

@@ -314,9 +314,10 @@ yular --provider anthropic "hatayı düzelt"
 yular logout anthropic
 ```
 
-Tarayıcı `127.0.0.1` üzerinde rastgele bir porta döner. Aynı bilgisayardaki
-tarayıcıyı kullanın; uzaktaki tarayıcı için geri dönüş adresinin yönlendirilmesi
-gerekir. Kod yapıştırma seçeneği yoktur. `login` ve `logout` komutlarında
+Tarayıcı `http://localhost:54545/callback` adresine döner; yalnızca port
+meşgulse başka bir port seçilir. yular kullanılabilen iki geri dönüş adres
+ailesini de ayırır. Aynı bilgisayardaki tarayıcıyı kullanın; uzaktaki tarayıcı
+için geri dönüş adresinin yönlendirilmesi gerekir. Kod yapıştırma seçeneği yoktur. `login` ve `logout` komutlarında
 sağlayıcı adı zorunludur.
 
 - **Öncelik ve modeller.** `ANTHROPIC_API_KEY` ayarlıysa bu girişten önce

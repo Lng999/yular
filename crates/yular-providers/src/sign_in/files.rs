@@ -13,8 +13,8 @@ const LOCK_WAIT: Duration = Duration::from_secs(30);
 ///
 /// It must be longer than any holder can keep the lock, or a slow holder
 /// would be taken over while it still works. The longest holder is a
-/// sign-out: up to three attempts of two requests of at most ten seconds
-/// each (see `oauth::REQUEST_TIMEOUT`), plus the pauses in between.
+/// sign-out: up to three attempts of two ten-second requests, plus retry
+/// pauses. Provider-specific network timeouts must remain below this bound.
 const STALE_LOCK_AGE: Duration = Duration::from_secs(120);
 
 /// A string that must never be shown: a token or a PKCE verifier.
@@ -95,7 +95,7 @@ impl PrivateFiles {
     ///
     /// The refresh token changes with every refresh and the old one stops
     /// working, so two processes refreshing at once would lock each other
-    /// out. The docs ask to serialise refreshes for this reason. The lock is
+    /// out. Serialising refreshes prevents that race. The lock is
     /// a file that only one process can create; it is removed when the
     /// guard is dropped, or treated as abandoned once it is two minutes old.
     pub(crate) async fn lock(&self, name: &str) -> Result<StoreLock, StoreError> {

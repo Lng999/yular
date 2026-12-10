@@ -44,8 +44,8 @@ pub struct BrowserPages {
 /// another `state` (or none) gets the `wrong_attempt` page. Any local
 /// process or web page can send requests to this address, so none of them
 /// may end the sign-in; only the overall timeout does. Checking `state`
-/// here, before the request counts as the callback, is what step 3 of the
-/// docs asks for.
+/// here, before the request counts as the callback, prevents a stray or
+/// hostile request from consuming another sign-in attempt.
 pub(crate) async fn wait_for_callback(
     listener: &TcpListener,
     callback_path: &str,
@@ -139,4 +139,139 @@ pub(crate) async fn respond(
     );
     connection.write_all(response.as_bytes()).await?;
     connection.shutdown().await
+}
+
+/// Listeners for a redirect that advertises `localhost`: reserve both
+/// loopback families so a browser cannot deliver a code to another server.
+/// omp registry/oauth/callback-server.ts:533-598 uses this binding policy.
+pub(crate) struct LocalhostListeners {
+    ipv4: TcpListener,
+    ipv6: Option<TcpListener>,
+    port: u16,
+}
+
+impl LocalhostListeners {
+    /// Prefer the registered port; only address collisions select another.
+    pub(crate) async fn bind(preferred_port: u16) -> std::io::Result<Self> {
+        match Self::bind_pair(preferred_port).await {
+            Ok(listeners) => return Ok(listeners),
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {}
+            Err(error) => return Err(error),
+        }
+        // omp permits four redraws if an ephemeral IPv4 port is occupied on
+        // IPv6. Every failed pair drops its IPv4 listener before retrying.
+        for attempt in 0..=4 {
+            match Self::bind_pair(0).await {
+                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse && attempt < 4 => {}
+                result => return result,
+            }
+        }
+        unreachable!("the final bind attempt always returns")
+    }
+
+    async fn bind_pair(port: u16) -> std::io::Result<Self> {
+        let ipv4 = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
+        let port = ipv4.local_addr()?.port();
+        let ipv6 = match TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, port)).await {
+            Ok(listener) => Some(listener),
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => return Err(error),
+            // As in omp, a host without a usable IPv6 loopback keeps IPv4.
+            Err(_) => None,
+        };
+        Ok(Self { ipv4, ipv6, port })
+    }
+
+    pub(crate) fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub(crate) async fn wait(
+        &self,
+        path: &str,
+        state: &str,
+        pages: &BrowserPages,
+    ) -> std::io::Result<(TcpStream, Vec<(String, String)>)> {
+        let ipv6 = async {
+            match &self.ipv6 {
+                Some(listener) => wait_for_callback(listener, path, state, pages).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            result = wait_for_callback(&self.ipv4, path, state, pages) => result,
+            result = ipv6 => result,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn localhost_reserves_the_preferred_port_on_both_available_families() {
+        let listeners = LocalhostListeners::bind(0).await.unwrap();
+        let port = listeners.port();
+        assert!(TcpListener::bind(("127.0.0.1", port)).await.is_err());
+        if listeners.ipv6.is_some() {
+            assert!(TcpListener::bind(("::1", port)).await.is_err());
+        }
+        drop(listeners);
+        let listeners = LocalhostListeners::bind(port).await.unwrap();
+        assert_eq!(listeners.port(), port);
+    }
+
+    #[tokio::test]
+    async fn a_collision_on_either_family_selects_another_port() {
+        let occupied = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = occupied.local_addr().unwrap().port();
+        assert_ne!(LocalhostListeners::bind(port).await.unwrap().port(), port);
+        if let Ok(occupied) = TcpListener::bind(("::1", 0)).await {
+            let port = occupied.local_addr().unwrap().port();
+            assert_ne!(LocalhostListeners::bind(port).await.unwrap().port(), port);
+        }
+    }
+
+    #[tokio::test]
+    async fn either_loopback_family_can_deliver_the_callback() {
+        for ipv6 in [false, true] {
+            let listeners = LocalhostListeners::bind(0).await.unwrap();
+            if ipv6 && listeners.ipv6.is_none() {
+                continue;
+            }
+            let host = if ipv6 { "[::1]" } else { "127.0.0.1" };
+            let url = format!(
+                "http://{host}:{}/callback?state=expected&code=code",
+                listeners.port()
+            );
+            let waiting = tokio::spawn(async move {
+                let pages = BrowserPages {
+                    success: "ok".into(),
+                    failure: "failure".into(),
+                    wrong_attempt: "wrong".into(),
+                };
+                let (mut connection, query) = listeners
+                    .wait("/callback", "expected", &pages)
+                    .await
+                    .unwrap();
+                respond(&mut connection, "200 OK", "ok").await.unwrap();
+                query
+            });
+            let response = reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .unwrap()
+                .get(url)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.text().await.unwrap(), "ok");
+            assert!(
+                waiting
+                    .await
+                    .unwrap()
+                    .contains(&("code".into(), "code".into()))
+            );
+        }
+    }
 }

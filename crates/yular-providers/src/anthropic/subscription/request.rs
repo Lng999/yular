@@ -27,9 +27,9 @@ const APP: &str = "cli";
 /// Prefix every original name to make the mapping injective, even if a tool
 /// is already named mcp__something. Replies remove exactly our added prefix.
 const TOOL_PREFIX: &str = "mcp__";
-/// Keep yular's existing Messages API version. omp lists it as a supported
-/// opt-in; its default is older (catalog/src/compat/anthropic.ts:27-50).
-const API_VERSION: &str = "2026-10-21";
+/// omp catalog/src/compat/anthropic.ts:30-50 and the Hermes SDK default use
+/// this version. Keep the API-key route's version independent.
+const API_VERSION: &str = "2023-06-01";
 /// Streaming response and JSON body, as in yular's existing Messages transport.
 const ACCEPT: &str = "text/event-stream";
 

@@ -39,7 +39,7 @@ async fn sign_in_uses_pkce_and_stores_only_its_own_tokens() {
     assert_ne!(params["state"], params["code_challenge"]);
     assert!(!params.contains_key("code_verifier"));
     let redirect = reqwest::Url::parse(&params["redirect_uri"]).unwrap();
-    assert_eq!(redirect.host_str(), Some("127.0.0.1"));
+    assert_eq!(redirect.host_str(), Some("localhost"));
     assert_eq!(redirect.path(), "/callback");
     let requests = server.received_requests().await.unwrap();
     assert_eq!(requests.len(), 1);

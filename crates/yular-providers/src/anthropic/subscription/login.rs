@@ -1,6 +1,7 @@
 //! The browser round trip uses the shared state-checked loopback reader.
 //! omp catalog compat/rules/auth/anthropic.kdl:17-20 uses `/callback`;
-//! registry/engine/oauth-code.ts:54-57 explicitly permits random ports.
+//! registry/oauth/callback-server.ts:394-448,533-598 binds both loopback
+//! families and falls back from the preferred port only on a collision.
 
 use super::store::{CredentialStore, SignInRecord};
 use super::{Endpoints, oauth};
@@ -8,14 +9,16 @@ pub use crate::sign_in::callback::BrowserPages;
 use crate::sign_in::files::Secret;
 use crate::sign_in::files::StoreError;
 use crate::sign_in::{
-    callback::{respond, wait_for_callback},
+    callback::{LocalhostListeners, respond},
     random,
 };
 use std::fmt;
 use std::time::Duration;
-use tokio::net::TcpListener;
 
 const CALLBACK_PATH: &str = "/callback";
+/// omp catalog compat/rules/auth/anthropic.kdl:18 and callback-server.ts:23.
+const PREFERRED_PORT: u16 = 54545;
+const CALLBACK_HOST: &str = "localhost";
 /// Sign-in failures contain no authorization codes, tokens or response bodies.
 #[derive(Debug, thiserror::Error)]
 pub enum SignInError {
@@ -48,7 +51,7 @@ pub struct SignInOutcome {
 pub struct SignInAttempt {
     store: CredentialStore,
     endpoints: Endpoints,
-    listener: TcpListener,
+    listener: LocalhostListeners,
     redirect: String,
     url: String,
     state: String,
@@ -62,14 +65,10 @@ impl fmt::Debug for SignInAttempt {
 impl SignInAttempt {
     /// Binds before opening the browser, and generates independent state/PKCE.
     pub async fn start(store: CredentialStore, endpoints: Endpoints) -> Result<Self, SignInError> {
-        let listener = TcpListener::bind(("127.0.0.1", 0))
+        let listener = LocalhostListeners::bind(PREFERRED_PORT)
             .await
             .map_err(|e| SignInError::Listener(e.to_string()))?;
-        let port = listener
-            .local_addr()
-            .map_err(|e| SignInError::Listener(e.to_string()))?
-            .port();
-        let redirect = format!("http://127.0.0.1:{port}{CALLBACK_PATH}");
+        let redirect = format!("http://{CALLBACK_HOST}:{}{CALLBACK_PATH}", listener.port());
         let state = random::url_safe_token().map_err(|e| SignInError::Listener(e.to_string()))?;
         let verifier = Secret::new(
             random::url_safe_token().map_err(|e| SignInError::Listener(e.to_string()))?,
@@ -103,7 +102,7 @@ impl SignInAttempt {
     ) -> Result<SignInOutcome, SignInError> {
         let (mut connection, query) = tokio::time::timeout(
             timeout,
-            wait_for_callback(&self.listener, CALLBACK_PATH, &self.state, pages),
+            self.listener.wait(CALLBACK_PATH, &self.state, pages),
         )
         .await
         .map_err(|_| SignInError::TimedOut)?

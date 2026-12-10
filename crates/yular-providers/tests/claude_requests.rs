@@ -99,7 +99,7 @@ async fn requests_have_exact_headers_and_preserve_instructions_and_tool_history(
         ("authorization",format!("Bearer {ACCESS}")),
         ("anthropic-beta","interleaved-thinking-2025-05-14,fine-grained-tool-streaming-2025-05-14,claude-code-20250219,oauth-2025-04-20".into()),
         ("user-agent","claude-code/2.1.332 (external, cli)".into()),
-        ("x-app","cli".into()), ("anthropic-version","2026-10-21".into()),
+        ("x-app","cli".into()), ("anthropic-version","2023-06-01".into()),
         ("accept","text/event-stream".into()), ("content-type","application/json".into()),
     ] { assert_eq!(sent.headers[key].to_str().unwrap(),value,"{key}"); }
     assert!(!sent.headers.contains_key("x-api-key"));
