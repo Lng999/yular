@@ -326,3 +326,126 @@ async fn refresh_failure_and_corrupt_auth_report_the_anthropic_login_command() {
     cmd.args(["logout", "anthropic"]);
     assert!(finish(cmd).await.status.success());
 }
+
+async fn paste_login_binary(server: &MockServer, config: &Path, cwd: &Path, mode: &str) -> Run {
+    use tokio::io::AsyncWriteExt;
+    let mut command = command(server, config, cwd);
+    command
+        .args(["login", "anthropic", "--paste-code"])
+        .stdin(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    let mut shown = String::new();
+    let params = loop {
+        let mut line = String::new();
+        assert!(
+            tokio::time::timeout(RUN_TIMEOUT, stderr.read_line(&mut line))
+                .await
+                .unwrap()
+                .unwrap()
+                > 0,
+            "{shown}"
+        );
+        shown.push_str(&line);
+        if line.contains("/authorize?") {
+            break query(line.trim());
+        }
+    };
+    assert_eq!(
+        params["redirect_uri"],
+        "https://console.anthropic.com/oauth/code/callback"
+    );
+    let pasted = match mode {
+        "wrong state" => "pasted-code-secret#wrong-attempt".into(),
+        "malformed" => "malformed-paste-secret".into(),
+        _ => format!("pasted-code-secret#{}", params["state"]),
+    };
+    let mut stdin = child.stdin.take().unwrap();
+    stdin
+        .write_all(format!("{pasted}\n").as_bytes())
+        .await
+        .unwrap();
+    drop(stdin);
+    let mut tail = String::new();
+    tokio::time::timeout(RUN_TIMEOUT, stderr.read_to_string(&mut tail))
+        .await
+        .unwrap()
+        .unwrap();
+    let output = tokio::time::timeout(RUN_TIMEOUT, child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    shown.push_str(&tail);
+    let run = Run {
+        status: output.status,
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: shown,
+    };
+    no_secrets(&run);
+    assert!(
+        !run.stderr.contains("pasted-code-secret"),
+        "pasted code was echoed"
+    );
+    assert!(
+        !run.stdout.contains("pasted-code-secret"),
+        "pasted code was echoed"
+    );
+    assert!(
+        !run.stderr.contains("malformed-paste-secret"),
+        "malformed paste was echoed"
+    );
+    assert!(
+        !run.stdout.contains("malformed-paste-secret"),
+        "malformed paste was echoed"
+    );
+    run
+}
+
+#[tokio::test]
+async fn pasted_sign_in_completes_without_a_callback_and_without_echoing_the_code() {
+    let server = MockServer::start().await;
+    let config = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    answer_token(
+        &server,
+        "authorization_code",
+        ResponseTemplate::new(200).set_body_json(tokens(ACCESS, REFRESH, 3600)),
+    )
+    .await;
+    let run = paste_login_binary(&server, config.path(), project.path(), "valid").await;
+    assert!(run.status.success(), "{run:?}");
+    assert!(run.stderr.contains("input is hidden"));
+    assert!(run.stderr.contains("Signed in with Claude"));
+    assert!(run.stderr.contains("not sanctioned by Anthropic"));
+    assert!(config.path().join(FILE).exists());
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].body_json::<Value>().unwrap()["code"],
+        "pasted-code-secret"
+    );
+}
+
+#[tokio::test]
+async fn pasted_sign_in_errors_never_echo_the_value_or_save_tokens() {
+    for mode in ["wrong state", "malformed", "exchange failure"] {
+        let server = MockServer::start().await;
+        let config = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        answer_token(
+            &server,
+            "authorization_code",
+            ResponseTemplate::new(400)
+                .set_body_json(json!({"error":"invalid_grant","description":"pasted-code-secret"})),
+        )
+        .await;
+        let run = paste_login_binary(&server, config.path(), project.path(), mode).await;
+        assert_eq!(run.status.code(), Some(1), "{mode}: {run:?}");
+        assert!(run.stderr.contains("yular login anthropic --paste-code"));
+        assert!(!config.path().join(FILE).exists());
+        assert_eq!(
+            server.received_requests().await.unwrap().len(),
+            usize::from(mode == "exchange failure")
+        );
+    }
+}

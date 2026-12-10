@@ -38,10 +38,18 @@ async fn main() -> ExitCode {
 async fn run(args: Args, printer: Arc<Printer>) -> ExitCode {
     let env = Environment::from_process();
     match &args.command {
-        Some(Command::Login { provider }) => {
+        Some(Command::Login {
+            provider,
+            paste_code,
+        }) => {
             return match provider {
+                SignInProvider::OpenAi if *paste_code => {
+                    fail(&printer, text::PASTE_CODE_ANTHROPIC_ONLY)
+                }
                 SignInProvider::OpenAi => auth::login(&env, &printer).await,
-                SignInProvider::Anthropic => auth::login_anthropic(&env, &printer).await,
+                SignInProvider::Anthropic => {
+                    auth::login_anthropic(&env, &printer, *paste_code).await
+                }
             };
         }
         Some(Command::Logout { provider, forget }) => {

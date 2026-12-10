@@ -36,6 +36,17 @@ pub const HELP_MAX_STEPS: &str = "The most model calls one turn may make";
 pub const HELP_CWD: &str = "The directory to work in [default: the current directory]";
 /// Help for `yular login`.
 pub const HELP_LOGIN: &str = "Sign in with a plan: openai for ChatGPT, anthropic for unsanctioned Claude subscription access";
+/// Manual subscription sign-in uses a console redirect and hidden pasted input.
+pub const HELP_PASTE_CODE: &str = "Anthropic only: use the console redirect and paste code#state instead of a local callback (input is hidden)";
+/// Rejects a provider/flag combination before starting any OAuth flow.
+pub const PASTE_CODE_ANTHROPIC_ONLY: &str =
+    "error: --paste-code is available only with `yular login anthropic`.";
+/// Instruction before reading a secret from the terminal or a pipe.
+pub const CLAUDE_PASTE_PROMPT: &str =
+    "Complete sign-in in a browser, then paste code#state here and press Enter (input is hidden):";
+/// Do not echo underlying input errors or the pasted value.
+pub const CLAUDE_PASTE_READ_FAILED: &str =
+    "error: could not read the authorization code. Run `yular login anthropic --paste-code` again.";
 /// Help for `yular logout`.
 pub const HELP_LOGOUT: &str = "Sign out and remove the stored tokens";
 /// Help for `yular auth`.
@@ -374,13 +385,26 @@ pub fn subscription_store_error(error: &StoreError) -> String {
 /// Safe sign-in failure details; no response body or token is displayed.
 pub fn subscription_sign_in_error(
     error: &yular_providers::anthropic::subscription::SignInError,
+    paste_code: bool,
 ) -> String {
     use yular_providers::anthropic::subscription::SignInError;
-    match error {
+    let retry = if paste_code {
+        "yular login anthropic --paste-code"
+    } else {
+        "yular login anthropic"
+    };
+    let message = match error {
         SignInError::Store(error) => format!("error: {}", subscription_store_error(error)),
         _ => format!(
-            "error: Claude sign-in failed ({error}). Run `yular login anthropic` to try again, or set ANTHROPIC_API_KEY for the supported route."
+            "error: Claude sign-in failed ({error}). Run `{retry}` to try again, or set ANTHROPIC_API_KEY for the supported route."
         ),
+    };
+    if paste_code {
+        message
+    } else {
+        format!(
+            "{message} If the local callback does not work, use `yular login anthropic --paste-code` to sign in from another browser."
+        )
     }
 }
 /// Same status detail as ChatGPT, without inventing a refresh-token lifetime.

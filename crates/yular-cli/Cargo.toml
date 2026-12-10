@@ -12,6 +12,7 @@ publish.workspace = true
 async-trait.workspace = true
 clap.workspace = true
 dirs.workspace = true
+rpassword.workspace = true
 tokio.workspace = true
 webbrowser.workspace = true
 yular-core.workspace = true

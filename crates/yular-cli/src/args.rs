@@ -80,6 +80,8 @@ pub enum Command {
     Login {
         #[arg(value_enum, help = text::HELP_SIGN_IN_PROVIDER)]
         provider: SignInProvider,
+        #[arg(long, help = text::HELP_PASTE_CODE)]
+        paste_code: bool,
     },
     // `yular logout openai [--forget]`
     #[command(about = text::HELP_LOGOUT)]
@@ -221,7 +223,8 @@ mod tests {
         assert_eq!(
             parse(&["login", "openai"]).unwrap().command,
             Some(Command::Login {
-                provider: SignInProvider::OpenAi
+                provider: SignInProvider::OpenAi,
+                paste_code: false,
             })
         );
         assert_eq!(
@@ -256,7 +259,8 @@ mod tests {
         assert_eq!(
             parse(&["login", "anthropic"]).unwrap().command,
             Some(Command::Login {
-                provider: SignInProvider::Anthropic
+                provider: SignInProvider::Anthropic,
+                paste_code: false,
             })
         );
         assert_eq!(
@@ -308,5 +312,31 @@ mod session_tests {
         ] {
             assert!(parse(args).is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod paste_code_tests {
+    use super::*;
+    #[test]
+    fn pasted_sign_in_parses_and_is_explained_in_help() {
+        let args = Args::try_parse_from(["yular", "login", "anthropic", "--paste-code"]).unwrap();
+        assert_eq!(
+            args.command,
+            Some(Command::Login {
+                provider: SignInProvider::Anthropic,
+                paste_code: true
+            })
+        );
+        let help = Args::try_parse_from(["yular", "login", "--help"])
+            .unwrap_err()
+            .to_string();
+        assert!(help.contains("--paste-code"));
+        assert!(help.contains("input is hidden"));
+        let error = yular_providers::anthropic::subscription::SignInError::TimedOut;
+        assert!(
+            text::subscription_sign_in_error(&error, false)
+                .contains("yular login anthropic --paste-code")
+        );
     }
 }

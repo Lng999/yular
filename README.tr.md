@@ -113,6 +113,7 @@ istem başarısız olduysa ya da yular başlayamadıysa 0'dan farklıdır.
 | `yular logout openai` | Çıkış yapar: kayıtlı token'ları iptal edip siler |
 | `yular logout openai --forget` | yular'ın hesabınızdaki kaydını da unutur |
 | `yular login anthropic` | Anthropic'in onaylamadığı yoldan Claude Pro / Max ile giriş yapar |
+| `yular login anthropic --paste-code` | Konsol yönlendirmesini kullanır; yetkilendirme kodu ekrana yansıtılmadan yapıştırılır |
 | `yular logout anthropic` | yular'ın Claude token'larını siler; sunucu tarafında iptal sunulmaz |
 | `yular auth` | Hangi kimlik bilgilerinin hazır olduğunu, hiçbir gizli bilgiyi göstermeden listeler |
 | `yular sessions [--all]` | Bu dizinin ya da bütün dizinlerin kayıtlı oturumlarını listeler |
@@ -317,8 +318,12 @@ yular logout anthropic
 Tarayıcı `http://localhost:54545/callback` adresine döner; yalnızca port
 meşgulse başka bir port seçilir. yular kullanılabilen iki geri dönüş adres
 ailesini de ayırır. Aynı bilgisayardaki tarayıcıyı kullanın; uzaktaki tarayıcı
-için geri dönüş adresinin yönlendirilmesi gerekir. Kod yapıştırma seçeneği yoktur. `login` ve `logout` komutlarında
-sağlayıcı adı zorunludur.
+için geri dönüş adresinin yönlendirilmesi gerekir. Yerel tarayıcı yoksa veya
+geri dönüş kabul edilmiyorsa `yular login anthropic --paste-code` çalıştırın.
+Yazdırılan adresi bir tarayıcıda açıp dönen `code#state` değerini yular'a
+yapıştırın. Terminal girdisi gizlenir; yapıştırılan değer yazdırılmaz. Bu kip,
+yerel dinleyici yerine konsol yönlendirmesini kullanır. `login` ve `logout`
+komutlarında sağlayıcı adı zorunludur.
 
 - **Öncelik ve modeller.** `ANTHROPIC_API_KEY` ayarlıysa bu girişten önce
   kullanılır; yular girişten sonra bunu söyler. Abonelikte varsayılan model,
@@ -330,8 +335,10 @@ sağlayıcı adı zorunludur.
   dosyayı yalnız sahibi okuyabilir, Windows'ta dizinin izinleri devralınır.
   yular Claude Code'un dosyalarını veya Keychain kimlik bilgilerini hiçbir
   zaman okumaz, kopyalamaz ya da değiştirmez. Süresi dolmak üzere olan token'lar
-  süreçler arasında ortak kilitle yenilenir; yenileme başarısızsa yeniden
-  `yular login anthropic` çalıştırmanız istenir.
+  süreçler arasında ortak kilitle yenilenir. Geçici yenileme hataları bir
+  sonraki istekte tekrar denenir. Yenileme token'ı reddedilirse yeniden
+  `yular login anthropic` çalıştırmanız istenir; başka terminaldeki yeni giriş
+  çalışan oturumun da devam etmesini sağlar.
 - **Çıkış.** Çıkış yular'ın Claude kimlik bilgileri dosyasını tamamen siler;
   bu sağlayıcıda `--forget` aynı etkiye sahiptir. İki referans akış da bir
   iptal uç noktası vermediğinden yular sunucu tarafında iptal yapıldığını

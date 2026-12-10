@@ -4,6 +4,7 @@
 //! `yular-providers`; this module connects it to the terminal and the
 //! browser.
 
+use std::io::{BufRead, IsTerminal};
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime};
 
@@ -158,31 +159,46 @@ pub fn status(env: &Environment, printer: &Printer) -> ExitCode {
 }
 
 /// `yular login anthropic`: its own browser round trip, never adopted tokens.
-pub async fn login_anthropic(env: &Environment, printer: &Printer) -> ExitCode {
+pub async fn login_anthropic(env: &Environment, printer: &Printer, paste_code: bool) -> ExitCode {
     let Some(store) = crate::setup::subscription_store(env) else {
         return fail(printer, &text::setup_error(&SetupError::NoConfigDirectory));
     };
-    let attempt = match subscription::SignInAttempt::start(
-        store.clone(),
-        crate::setup::subscription_endpoints(env),
-    )
-    .await
-    {
+    let endpoints = crate::setup::subscription_endpoints(env);
+    let prepared = if paste_code {
+        subscription::SignInAttempt::start_paste(store.clone(), endpoints)
+    } else {
+        subscription::SignInAttempt::start(store.clone(), endpoints).await
+    };
+    let attempt = match prepared {
         Ok(attempt) => attempt,
-        Err(error) => return fail(printer, &text::subscription_sign_in_error(&error)),
+        Err(error) => {
+            return fail(
+                printer,
+                &text::subscription_sign_in_error(&error, paste_code),
+            );
+        }
     };
     let url = attempt.authorization_url().to_owned();
     printer.line(&text::subscription_sign_in_url(&url));
-    if opens_browser(env) && webbrowser::open(&url).is_err() {
-        printer.line(text::BROWSER_NOT_OPENED);
-    }
-    printer.line(text::WAITING_FOR_BROWSER);
-    let pages = subscription::BrowserPages {
-        success: text::BROWSER_PAGE_CLAUDE_SUCCESS.to_owned(),
-        failure: text::BROWSER_PAGE_FAILURE.to_owned(),
-        wrong_attempt: text::BROWSER_PAGE_WRONG_ATTEMPT.to_owned(),
+    let result = if paste_code {
+        printer.line(text::CLAUDE_PASTE_PROMPT);
+        let Some(pasted) = read_authorization_code().await else {
+            return fail(printer, text::CLAUDE_PASTE_READ_FAILED);
+        };
+        attempt.finish_paste(&pasted).await
+    } else {
+        if opens_browser(env) && webbrowser::open(&url).is_err() {
+            printer.line(text::BROWSER_NOT_OPENED);
+        }
+        printer.line(text::WAITING_FOR_BROWSER);
+        let pages = subscription::BrowserPages {
+            success: text::BROWSER_PAGE_CLAUDE_SUCCESS.to_owned(),
+            failure: text::BROWSER_PAGE_FAILURE.to_owned(),
+            wrong_attempt: text::BROWSER_PAGE_WRONG_ATTEMPT.to_owned(),
+        };
+        attempt.finish(SIGN_IN_TIMEOUT, &pages).await
     };
-    match attempt.finish(SIGN_IN_TIMEOUT, &pages).await {
+    match result {
         Ok(outcome) => {
             printer.line(&text::subscription_signed_in(&store.credentials_path()));
             if outcome.first_time {
@@ -193,8 +209,28 @@ pub async fn login_anthropic(env: &Environment, printer: &Printer) -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        Err(error) => fail(printer, &text::subscription_sign_in_error(&error)),
+        Err(error) => fail(
+            printer,
+            &text::subscription_sign_in_error(&error, paste_code),
+        ),
     }
+}
+
+/// The terminal path disables echo through the platform console API. Pipes
+/// have no terminal echo; read one line without ever printing the pasted value.
+async fn read_authorization_code() -> Option<String> {
+    tokio::task::spawn_blocking(|| {
+        if std::io::stdin().is_terminal() {
+            rpassword::read_password()
+        } else {
+            let mut code = String::new();
+            std::io::stdin().lock().read_line(&mut code)?;
+            Ok(code)
+        }
+    })
+    .await
+    .ok()?
+    .ok()
 }
 
 /// Both logout spellings remove the subscription's entire credentials file.

@@ -108,6 +108,7 @@ prompt was answered, and not 0 when it failed or yular could not start.
 | `yular logout openai` | Sign out: revoke and remove the stored tokens |
 | `yular logout openai --forget` | Also forget yular's registration with your account |
 | `yular login anthropic` | Sign in with Claude Pro / Max through an unsanctioned route |
+| `yular login anthropic --paste-code` | Use the console redirect and paste the authorization code without echo |
 | `yular logout anthropic` | Remove yular's stored Claude tokens; server revocation is not available |
 | `yular auth` | Show which credentials are set up, without showing any secret |
 | `yular sessions [--all]` | List saved sessions in this directory, or all directories |
@@ -301,8 +302,12 @@ yular logout anthropic
 The browser returns to `http://localhost:54545/callback`, using another port
 only if that port is busy. yular reserves both available loopback address
 families. Use a browser on the same computer; a remote browser needs that
-callback address forwarded. There is no
-pasted-code fallback. `login` and `logout` require a provider argument.
+callback address forwarded. If there is no local browser or the callback is
+not accepted, run `yular login anthropic --paste-code`. Open the printed URL
+in a browser, then paste the returned `code#state` into yular. Terminal input
+is hidden; the pasted value is never printed. This mode uses the console
+redirect instead of a loopback listener. `login` and `logout` require a provider
+argument.
 
 - **Precedence and models.** `ANTHROPIC_API_KEY`, when set, wins over this
   sign-in; yular says so after login. The subscription default is
@@ -314,7 +319,9 @@ pasted-code fallback. `login` and `logout` require a provider argument.
   inherited directory permissions on Windows, just like ChatGPT sign-in.
   yular never reads, copies or modifies Claude Code's files or Keychain
   credentials. Expiring tokens refresh under a lock shared by processes;
-  refresh failure asks you to run `yular login anthropic` again.
+  temporary renewal failures are retried on the next request. A rejected
+  refresh token asks you to run `yular login anthropic` again; a fresh sign-in
+  from another terminal recovers a running session.
 - **Signing out.** Logout deletes yular's entire Claude credentials file;
   `--forget` has the same effect for this provider. Neither reference flow
   supplies a revocation endpoint, so yular does not claim server revocation.
