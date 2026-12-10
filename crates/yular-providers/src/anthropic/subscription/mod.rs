@@ -5,10 +5,12 @@
 
 mod login;
 mod oauth;
+mod session;
 mod store;
 
 pub use crate::sign_in::files::StoreError;
 pub use login::{BrowserPages, SignInAttempt, SignInError, SignInOutcome, sign_out};
+pub use session::SubscriptionSession;
 pub use store::{CredentialStore, SignInSummary};
 
 /// omp's provider default (catalog compat/rules/providers/anthropic.kdl:4).
