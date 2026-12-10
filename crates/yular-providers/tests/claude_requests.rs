@@ -1,0 +1,339 @@
+//! Subscription request and refresh tests; no real service is contacted.
+
+#[path = "support/claude_sign_in.rs"]
+mod support;
+
+use futures::{StreamExt, future::join_all};
+use serde_json::{Value, json};
+use std::time::Duration;
+use support::*;
+use wiremock::{MockServer, ResponseTemplate};
+use yular_protocol::{ContentBlock, Message, Role, ToolSpec, ToolUse};
+use yular_providers::anthropic::subscription::{SubscriptionSession, sign_out};
+use yular_providers::{AnthropicProvider, Provider, ProviderError, Request, StreamEvent};
+
+fn request() -> Request {
+    Request {
+        model: "claude-opus-5-5".into(),
+        system: Some("original".into()),
+        messages: vec![Message::user_text("Hello")],
+        max_output_tokens: 64,
+        tools: vec![ToolSpec {
+            name: "read".into(),
+            description: "Read a file".into(),
+            input_schema: json!({"type":"object"}),
+        }],
+    }
+}
+fn provider(
+    server: &MockServer,
+    store: &yular_providers::anthropic::subscription::CredentialStore,
+) -> AnthropicProvider {
+    AnthropicProvider::with_subscription(
+        SubscriptionSession::load(store.clone(), endpoints(server))
+            .unwrap()
+            .unwrap(),
+    )
+}
+async fn drain(provider: &AnthropicProvider) -> Vec<StreamEvent> {
+    provider
+        .stream(request())
+        .await
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+        .await
+}
+
+#[tokio::test]
+async fn requests_have_exact_headers_and_preserve_instructions_and_tool_history() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = write_credentials(dir.path(), now());
+    let response = sse(vec![
+        message_start(),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"next-call","name":"mcp__read","input":{}}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"a\"}"}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":5}}),
+        json!({"type":"message_stop"}),
+    ]);
+    answer_messages(&server, response).await;
+    let provider = provider(&server, &store).with_base_url("http://127.0.0.1:1");
+    assert_eq!(provider.default_model(), "claude-opus-5-5");
+    let original = " Harness instructions.\n\nAGENTS.md:\nKeep all user rules.\nCLAUDE.md:\nDo not rewrite me.\n";
+    let mut request = request();
+    request.system = Some(original.into());
+    request.tools.push(ToolSpec {
+        name: "mcp__read".into(),
+        description: "Distinct tool".into(),
+        input_schema: json!({"type":"object"}),
+    });
+    request.messages.push(Message {
+        role: Role::Assistant,
+        content: vec![ContentBlock::ToolUse(ToolUse {
+            id: "previous-call".into(),
+            name: "read".into(),
+            input: json!({"path":"a"}),
+        })],
+    });
+    request.messages.push(Message::user_text("Continue"));
+    let events: Vec<_> = provider
+        .stream(request)
+        .await
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+        .await;
+    let StreamEvent::Completed(completion) = events.last().unwrap() else {
+        panic!("no completion")
+    };
+    let tool = completion.message.tool_uses().next().unwrap();
+    assert_eq!(tool.name, "read");
+    assert_eq!(tool.id, "next-call");
+    assert_eq!(tool.input, json!({"path":"a"}));
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    let sent = &requests[0];
+    for (key,value) in [
+        ("authorization",format!("Bearer {ACCESS}")),
+        ("anthropic-beta","interleaved-thinking-2025-05-14,fine-grained-tool-streaming-2025-05-14,claude-code-20250219,oauth-2025-04-20".into()),
+        ("user-agent","claude-code/2.1.332 (external, cli)".into()),
+        ("x-app","cli".into()), ("anthropic-version","2026-10-21".into()),
+        ("accept","text/event-stream".into()), ("content-type","application/json".into()),
+    ] { assert_eq!(sent.headers[key].to_str().unwrap(),value,"{key}"); }
+    assert!(!sent.headers.contains_key("x-api-key"));
+    let body: Value = sent.body_json().unwrap();
+    assert_eq!(
+        body["system"],
+        json!([{"type":"text","text":PREFIX},{"type":"text","text":original}])
+    );
+    assert_eq!(
+        body["tools"][0],
+        json!({"name":"mcp__read","description":"Read a file","input_schema":{"type":"object"}})
+    );
+    assert_eq!(body["tools"][1]["name"], "mcp__mcp__read");
+    assert_eq!(
+        body["messages"][1]["content"][0],
+        json!({"type":"tool_use","id":"previous-call","name":"mcp__read","input":{"path":"a"}})
+    );
+    assert_eq!(body["messages"][2]["content"][0]["text"], "Continue");
+    assert_eq!(body["stream"], true);
+    assert_eq!(body["max_tokens"], 64);
+}
+
+#[tokio::test]
+async fn api_key_wire_bytes_and_headers_stay_unchanged() {
+    let server = MockServer::start().await;
+    answer_messages(&server, text_response()).await;
+    let provider = AnthropicProvider::new("api-key-secret").with_base_url(server.uri());
+    drain(&provider).await;
+    let requests = server.received_requests().await.unwrap();
+    let sent = &requests[0];
+    let golden = br#"{"max_tokens":64,"messages":[{"content":[{"text":"Hello","type":"text"}],"role":"user"}],"model":"claude-opus-5-5","stream":true,"system":"original","tools":[{"description":"Read a file","input_schema":{"type":"object"},"name":"read"}]}"#;
+    assert_eq!(sent.body, golden);
+    assert_eq!(sent.headers["x-api-key"], "api-key-secret");
+    assert_eq!(sent.headers["anthropic-version"], "2026-10-21");
+    assert_eq!(sent.headers["accept"], "text/event-stream");
+    assert_eq!(sent.headers["content-type"], "application/json");
+    for key in ["authorization", "anthropic-beta", "x-app", "user-agent"] {
+        assert!(!sent.headers.contains_key(key), "{key}");
+    }
+}
+
+#[tokio::test]
+async fn concurrent_sessions_refresh_once_and_save_the_rotated_pair() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = write_credentials(dir.path(), 0);
+    answer_token(
+        &server,
+        "refresh_token",
+        ResponseTemplate::new(200)
+            .set_delay(Duration::from_millis(50))
+            .set_body_json(tokens(NEW_ACCESS, NEW_REFRESH, 3600)),
+    )
+    .await;
+    answer_messages(&server, text_response()).await;
+    let first = provider(&server, &store);
+    let second = provider(&server, &store);
+    let providers: Vec<_> = (0..12)
+        .map(|i| {
+            if i % 2 == 0 {
+                first.clone()
+            } else {
+                second.clone()
+            }
+        })
+        .collect();
+    join_all(providers.iter().map(drain)).await;
+    let requests = server.received_requests().await.unwrap();
+    let refreshes: Vec<_> = requests
+        .iter()
+        .filter(|r| r.url.path() == "/token")
+        .collect();
+    assert_eq!(refreshes.len(), 1);
+    assert_eq!(
+        refreshes[0].body_json::<Value>().unwrap(),
+        json!({"grant_type":"refresh_token","client_id":"9d1c250a-e61b-44d9-88ed-5944d1962f5e","refresh_token":REFRESH})
+    );
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r.url.path() == "/v1/messages")
+            .count(),
+        12
+    );
+    for request in requests.iter().filter(|r| r.url.path() == "/v1/messages") {
+        assert_eq!(
+            request.headers["authorization"],
+            format!("Bearer {NEW_ACCESS}")
+        );
+    }
+    let saved = read_credentials(&store);
+    assert_eq!(saved["tokens"]["access_token"], NEW_ACCESS);
+    assert_eq!(saved["tokens"]["refresh_token"], NEW_REFRESH);
+    assert!(saved["tokens"]["saved_at"].as_u64().unwrap() >= now() - 5);
+}
+
+#[tokio::test]
+async fn refresh_keeps_the_previous_refresh_token_if_not_rotated() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = write_credentials(dir.path(), 0);
+    answer_token(
+        &server,
+        "refresh_token",
+        ResponseTemplate::new(200)
+            .set_body_json(json!({"access_token":NEW_ACCESS,"expires_in":3600})),
+    )
+    .await;
+    answer_messages(&server, text_response()).await;
+    drain(&provider(&server, &store)).await;
+    assert_eq!(read_credentials(&store)["tokens"]["refresh_token"], REFRESH);
+}
+
+#[tokio::test]
+async fn failed_refresh_is_single_flight_safe_and_asks_for_an_explicit_login() {
+    for response in [
+        ResponseTemplate::new(400)
+            .set_body_json(json!({"error":"invalid_grant","description":REFRESH})),
+        ResponseTemplate::new(503).set_body_string(ACCESS),
+        ResponseTemplate::new(200)
+            .set_body_json(json!({"access_token":ACCESS,"expires_in":REFRESH})),
+    ] {
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = write_credentials(dir.path(), 0);
+        let before = std::fs::read(store.credentials_path()).unwrap();
+        answer_token(&server, "refresh_token", response).await;
+        let provider = provider(&server, &store);
+        let errors =
+            join_all((0..8).map(|_| async { provider.stream(request()).await.err().unwrap() }))
+                .await;
+        for error in errors {
+            assert!(matches!(error, ProviderError::Auth(_)));
+            let text = error.to_string();
+            assert!(text.contains("yular login anthropic"));
+            assert!(!text.contains(ACCESS));
+            assert!(!text.contains(REFRESH));
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        assert_eq!(std::fs::read(store.credentials_path()).unwrap(), before);
+    }
+}
+
+#[tokio::test]
+async fn a_removed_or_replaced_login_cannot_be_restored_by_an_old_session() {
+    for replace in [false, true] {
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = write_credentials(dir.path(), 0);
+        let provider = provider(&server, &store);
+        sign_out(&store).await.unwrap();
+        if replace {
+            let mut replacement = credentials(now());
+            replacement["login_id"] = json!("different-login");
+            std::fs::write(store.credentials_path(), replacement.to_string()).unwrap();
+        }
+        let error = provider.stream(request()).await.err().unwrap().to_string();
+        assert!(error.contains("removed or replaced"), "{error}");
+        assert!(server.received_requests().await.unwrap().is_empty());
+        assert_eq!(store.credentials_path().exists(), replace);
+    }
+}
+
+#[tokio::test]
+async fn logout_waits_for_refresh_then_removes_the_rotated_tokens() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = write_credentials(dir.path(), 0);
+    answer_token(
+        &server,
+        "refresh_token",
+        ResponseTemplate::new(200)
+            .set_delay(Duration::from_millis(150))
+            .set_body_json(tokens(NEW_ACCESS, NEW_REFRESH, 3600)),
+    )
+    .await;
+    answer_messages(&server, text_response()).await;
+    let provider = provider(&server, &store);
+    let task = tokio::spawn(async move { drain(&provider).await });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .any(|r| r.url.path() == "/token")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(sign_out(&store).await.unwrap());
+    task.await.unwrap();
+    assert_eq!(store.summary().unwrap(), None);
+}
+
+#[tokio::test]
+async fn subscription_http_and_stream_failures_never_echo_the_bearer() {
+    for status in [400, 401, 402, 403, 429] {
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = write_credentials(dir.path(), now());
+        answer_messages(&server,ResponseTemplate::new(status).set_body_json(json!({"type":"error","error":{"type":"invalid_request_error","message":format!("extra usage {ACCESS}")}}))).await;
+        let error = provider(&server, &store)
+            .stream(request())
+            .await
+            .err()
+            .unwrap();
+        assert!(!error.to_string().contains(ACCESS));
+        if status == 403 {
+            assert!(error.to_string().contains("subscription_access_denied"));
+        }
+    }
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = write_credentials(dir.path(), now());
+    answer_messages(
+        &server,
+        sse(vec![
+            message_start(),
+            json!({"type":"error","error":{"type":"authentication_error","message":ACCESS}}),
+        ]),
+    )
+    .await;
+    let events: Vec<_> = provider(&server, &store)
+        .stream(request())
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert!(events.last().unwrap().is_err());
+    assert!(!format!("{events:?}").contains(ACCESS));
+}
