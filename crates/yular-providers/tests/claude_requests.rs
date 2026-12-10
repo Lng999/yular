@@ -214,53 +214,173 @@ async fn refresh_keeps_the_previous_refresh_token_if_not_rotated() {
 }
 
 #[tokio::test]
-async fn failed_refresh_is_single_flight_safe_and_asks_for_an_explicit_login() {
-    for response in [
-        ResponseTemplate::new(400)
-            .set_body_json(json!({"error":"invalid_grant","description":REFRESH})),
-        ResponseTemplate::new(503).set_body_string(ACCESS),
-        ResponseTemplate::new(200)
-            .set_body_json(json!({"access_token":ACCESS,"expires_in":REFRESH})),
-    ] {
+async fn rejected_refresh_tokens_are_removed_and_not_replayed() {
+    for code in ["invalid_grant", "invalid_token", "refresh_token_reused"] {
         let server = MockServer::start().await;
         let dir = tempfile::tempdir().unwrap();
         let store = write_credentials(dir.path(), 0);
-        let before = std::fs::read(store.credentials_path()).unwrap();
-        answer_token(&server, "refresh_token", response).await;
+        answer_token(
+            &server,
+            "refresh_token",
+            ResponseTemplate::new(400).set_body_json(json!({"error":code,"description":REFRESH})),
+        )
+        .await;
         let provider = provider(&server, &store);
         let errors =
             join_all((0..8).map(|_| async { provider.stream(request()).await.err().unwrap() }))
                 .await;
         for error in errors {
             assert!(matches!(error, ProviderError::Auth(_)));
-            let text = error.to_string();
-            assert!(text.contains("yular login anthropic"));
-            assert!(!text.contains(ACCESS));
-            assert!(!text.contains(REFRESH));
+            assert!(error.to_string().contains("yular login anthropic"));
+            assert!(!error.to_string().contains(REFRESH));
         }
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
-        assert_eq!(std::fs::read(store.credentials_path()).unwrap(), before);
+        assert!(!store.credentials_path().exists());
     }
 }
 
 #[tokio::test]
-async fn a_removed_or_replaced_login_cannot_be_restored_by_an_old_session() {
-    for replace in [false, true] {
-        let server = MockServer::start().await;
-        let dir = tempfile::tempdir().unwrap();
-        let store = write_credentials(dir.path(), 0);
-        let provider = provider(&server, &store);
-        sign_out(&store).await.unwrap();
-        if replace {
-            let mut replacement = credentials(now());
-            replacement["login_id"] = json!("different-login");
-            std::fs::write(store.credentials_path(), replacement.to_string()).unwrap();
-        }
-        let error = provider.stream(request()).await.err().unwrap().to_string();
-        assert!(error.contains("removed or replaced"), "{error}");
-        assert!(server.received_requests().await.unwrap().is_empty());
-        assert_eq!(store.credentials_path().exists(), replace);
-    }
+async fn temporary_server_errors_preserve_tokens_and_retry_the_next_call() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = write_credentials(dir.path(), 0);
+    let before = std::fs::read(store.credentials_path()).unwrap();
+    answer_token(
+        &server,
+        "refresh_token",
+        ResponseTemplate::new(503).set_body_string(ACCESS),
+    )
+    .await;
+    let provider = provider(&server, &store);
+    let error = provider.stream(request()).await.err().unwrap();
+    assert!(matches!(error, ProviderError::Overloaded(_)));
+    assert!(error.to_string().contains("retried on the next request"));
+    assert!(!error.to_string().contains("yular login"));
+    assert!(!error.to_string().contains(ACCESS));
+    assert_eq!(std::fs::read(store.credentials_path()).unwrap(), before);
+    server.reset().await;
+    answer_token(
+        &server,
+        "refresh_token",
+        ResponseTemplate::new(200).set_body_json(tokens(NEW_ACCESS, NEW_REFRESH, 3600)),
+    )
+    .await;
+    answer_messages(&server, text_response()).await;
+    drain(&provider).await;
+    assert_eq!(
+        read_credentials(&store)["tokens"]["refresh_token"],
+        NEW_REFRESH
+    );
+}
+
+#[tokio::test]
+async fn a_network_failure_does_not_latch_the_session() {
+    // A loopback listener with no HTTP handler accepts then closes the first
+    // request. After it is dropped, a mock takes the same address for retry.
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    let listener = tokio::net::TcpListener::from_std({
+        listener.set_nonblocking(true).unwrap();
+        listener
+    })
+    .unwrap();
+    let closer = tokio::spawn(async move {
+        let (connection, _) = listener.accept().await.unwrap();
+        drop(connection);
+        listener.into_std().unwrap()
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let store = write_credentials(dir.path(), 0);
+    let endpoints = yular_providers::anthropic::subscription::Endpoints::custom(
+        format!("http://{address}/authorize"),
+        format!("http://{address}/token"),
+        format!("http://{address}"),
+    );
+    let provider = AnthropicProvider::with_subscription(
+        SubscriptionSession::load(store.clone(), endpoints)
+            .unwrap()
+            .unwrap(),
+    );
+    let error = provider.stream(request()).await.err().unwrap();
+    let listener = closer.await.unwrap();
+    assert!(matches!(error, ProviderError::Network(_)));
+    assert!(error.to_string().contains("could not reach the service"));
+    assert!(error.to_string().contains("retried on the next request"));
+    assert!(!error.to_string().contains("yular login"));
+    let server = MockServer::builder().listener(listener).start().await;
+    answer_token(
+        &server,
+        "refresh_token",
+        ResponseTemplate::new(200).set_body_json(tokens(NEW_ACCESS, NEW_REFRESH, 3600)),
+    )
+    .await;
+    answer_messages(&server, text_response()).await;
+    drain(&provider).await;
+    assert_eq!(
+        read_credentials(&store)["tokens"]["access_token"],
+        NEW_ACCESS
+    );
+}
+
+#[tokio::test]
+async fn a_fresh_login_from_another_process_recovers_a_running_session() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = write_credentials(dir.path(), 0);
+    let provider = provider(&server, &store);
+    answer_token(
+        &server,
+        "refresh_token",
+        ResponseTemplate::new(401).set_body_json(json!({"error":"invalid_grant"})),
+    )
+    .await;
+    assert!(matches!(
+        provider.stream(request()).await,
+        Err(ProviderError::Auth(_))
+    ));
+    answer_token(
+        &server,
+        "authorization_code",
+        ResponseTemplate::new(200).set_body_json(tokens(NEW_ACCESS, NEW_REFRESH, 3600)),
+    )
+    .await;
+    login(&server, &store).await.0.unwrap();
+    answer_messages(&server, text_response()).await;
+    drain(&provider).await;
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r
+                .body_json::<Value>()
+                .is_ok_and(|b| b["grant_type"] == "refresh_token"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        requests.last().unwrap().headers["authorization"],
+        format!("Bearer {NEW_ACCESS}")
+    );
+}
+
+#[tokio::test]
+async fn a_removed_login_cannot_be_restored_by_an_old_session() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = write_credentials(dir.path(), 0);
+    let provider = provider(&server, &store);
+    sign_out(&store).await.unwrap();
+    assert!(
+        provider
+            .stream(request())
+            .await
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("removed")
+    );
+    assert!(server.received_requests().await.unwrap().is_empty());
+    assert!(!store.credentials_path().exists());
 }
 
 #[tokio::test]

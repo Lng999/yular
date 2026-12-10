@@ -47,13 +47,36 @@ pub(crate) fn authorization_url(
 }
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum OAuthError {
-    #[error("the token request was refused (HTTP {0})")]
-    Rejected(u16),
+    #[error("the token request was refused (HTTP {status})")]
+    Rejected {
+        status: u16,
+        unusable_refresh_token: bool,
+    },
     #[error("could not reach the sign-in server")]
     Network,
     #[error("{0}")]
     Protocol(String),
 }
+impl OAuthError {
+    /// Hermes anthropic_credentials.py:412-428 identifies dead grants by
+    /// both HTTP status and OAuth code. A status alone is not enough.
+    pub(crate) fn is_unusable_refresh_token(&self) -> bool {
+        matches!(
+            self,
+            Self::Rejected {
+                unusable_refresh_token: true,
+                ..
+            }
+        )
+    }
+}
+
+#[derive(Deserialize)]
+struct Rejection {
+    #[serde(default)]
+    error: String,
+}
+
 #[derive(Deserialize)]
 struct TokenResponse {
     access_token: Secret,
@@ -114,8 +137,21 @@ async fn post(
         .await
         .map_err(|_| OAuthError::Network)?;
     if !response.status().is_success() {
-        // Never surface untrusted server bodies: they can echo credentials.
-        return Err(OAuthError::Rejected(response.status().as_u16()));
+        let status = response.status().as_u16();
+        // Retain only a classification, never an untrusted code/description:
+        // the server can echo credentials in either field.
+        let bytes = response.bytes().await.map_err(|_| OAuthError::Network)?;
+        let unusable_refresh_token = matches!(status, 400 | 401)
+            && serde_json::from_slice::<Rejection>(&bytes).is_ok_and(|error| {
+                matches!(
+                    error.error.as_str(),
+                    "invalid_grant" | "invalid_token" | "refresh_token_reused"
+                )
+            });
+        return Err(OAuthError::Rejected {
+            status,
+            unusable_refresh_token,
+        });
     }
     let bytes = response.bytes().await.map_err(|_| OAuthError::Network)?;
     let response: TokenResponse = serde_json::from_slice(&bytes)
