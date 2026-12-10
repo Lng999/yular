@@ -22,6 +22,8 @@ tools, memory and limits, and keeps it pointed at the task.
   (Responses API), both streaming.
 - **OpenAI with a ChatGPT plan:** instead of an API key, you can sign in with
   a ChatGPT Plus or Pro account ([see below](#using-a-chatgpt-plan-instead-of-an-api-key)).
+- **Claude Pro / Max sign-in (unsanctioned):** `yular login anthropic` adds an
+  optional subscription route ([risks and limits below](#using-a-claude-subscription-unsanctioned)).
 - **Four tools:** `read` a file, `write` a file, `edit` part of a file, and run
   a `shell` command (bash or sh on macOS and Linux, PowerShell on Windows).
 - **Permission decisions:** project reads normally run without asking; secret-looking
@@ -75,8 +77,9 @@ to your `PATH`. Run the same command again to update it after a `git pull`.
 | `OPENAI_BASE_URL` | Another server to use instead of `https://api.openai.com`; a trailing `/v1` is accepted |
 
 Without `--provider`, yular uses Anthropic if `ANTHROPIC_API_KEY` is set,
-OpenAI if `OPENAI_API_KEY` is set, and otherwise OpenAI with a stored ChatGPT
-sign-in. yular never prints a key, and removes it from error messages that a
+OpenAI if `OPENAI_API_KEY` is set, then a stored ChatGPT sign-in, then a stored
+Claude subscription sign-in. With an explicit provider, its API key wins over
+its sign-in. yular never prints a key, and removes it from error messages that a
 server echoes it in.
 
 ### Options
@@ -104,6 +107,8 @@ prompt was answered, and not 0 when it failed or yular could not start.
 | `yular login openai` | Sign in with ChatGPT to use your ChatGPT plan |
 | `yular logout openai` | Sign out: revoke and remove the stored tokens |
 | `yular logout openai --forget` | Also forget yular's registration with your account |
+| `yular login anthropic` | Sign in with Claude Pro / Max through an unsanctioned route |
+| `yular logout anthropic` | Remove yular's stored Claude tokens; server revocation is not available |
 | `yular auth` | Show which credentials are set up, without showing any secret |
 | `yular sessions [--all]` | List saved sessions in this directory, or all directories |
 
@@ -274,8 +279,55 @@ signed in with a real ChatGPT account on macOS and completed a real task with
 it. On Linux and Windows the sign-in has been tested only against local mock
 servers that imitate OpenAI's.
 
-Signing in with a Claude subscription is not offered; Anthropic is used with
-an API key.
+### Using a Claude subscription (unsanctioned)
+
+`yular login anthropic` opens your browser for a separate Claude Pro / Max
+sign-in. This route is **not sanctioned by Anthropic**. Anthropic's terms
+restrict subscription sign-in to its own apps, so using it from yular may
+break those terms and can get your account limited or suspended. Anthropic
+can block the route at any time. Requests **may be billed as paid extra
+usage instead of counting against your plan**; the reference implementations
+report billing-shaped rejections even with valid subscriptions. A successful
+sign-in does not establish how requests will be billed. **An Anthropic API
+key is the supported route.**
+
+```sh
+yular login anthropic
+yular auth
+yular --provider anthropic "fix the bug"
+yular logout anthropic
+```
+
+The browser returns to a random port on `127.0.0.1`. Use a browser on the same
+computer; a remote browser needs that callback address forwarded. There is no
+pasted-code fallback. `login` and `logout` require a provider argument.
+
+- **Precedence and models.** `ANTHROPIC_API_KEY`, when set, wins over this
+  sign-in; yular says so after login. The subscription default is
+  `claude-opus-5-5`, following omp's default; your account must have access to
+  the model. `ANTHROPIC_BASE_URL` applies only to the API-key route.
+- **Storage and refresh.** Tokens are in `anthropic-subscription.json` in
+  yular's own configuration directory, beside the ChatGPT credentials file.
+  Writes are atomic, with owner-only file permissions on macOS/Linux and
+  inherited directory permissions on Windows, just like ChatGPT sign-in.
+  yular never reads, copies or modifies Claude Code's files or Keychain
+  credentials. Expiring tokens refresh under a lock shared by processes;
+  refresh failure asks you to run `yular login anthropic` again.
+- **Signing out.** Logout deletes yular's entire Claude credentials file;
+  `--forget` has the same effect for this provider. Neither reference flow
+  supplies a revocation endpoint, so yular does not claim server revocation.
+- **Request compatibility.** The route adds the reference clients' headers
+  and leading identity block and maps tool names only on the wire. yular's
+  complete system prompt and `AGENTS.md` / `CLAUDE.md` instructions follow
+  that block unchanged. The API-key route keeps its existing request shape.
+
+**Not tried against the live service.** No Claude sign-in, refresh, model
+request, usage query or billing check was attempted. Local mock tests cover
+the browser round trip, storage, concurrent refresh, logout, request shape,
+API-key precedence and error messages. These checks were run on macOS;
+Linux and Windows execution remains unverified. Actual acceptance, model
+eligibility and whether charges use plan limits or paid extra usage remain
+unverified.
 
 ### Example session
 
