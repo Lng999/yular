@@ -16,6 +16,7 @@
 //! - `store`: the files the sign-in is kept in.
 //! - `session`: a stored sign-in in use, refreshed when it expires.
 //! - `request`: how model requests differ on this route.
+//!
 //! Random values, private file operations and the loopback reader are shared
 //! with the other provider sign-ins in `sign_in`.
 

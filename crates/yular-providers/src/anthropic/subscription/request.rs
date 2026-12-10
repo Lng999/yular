@@ -27,8 +27,8 @@ const APP: &str = "cli";
 /// Prefix every original name to make the mapping injective, even if a tool
 /// is already named mcp__something. Replies remove exactly our added prefix.
 const TOOL_PREFIX: &str = "mcp__";
-/// Matches the existing Messages API serializer and omp's first-party version
-/// (packages/catalog/src/compat/anthropic.ts:27,47-53).
+/// Keep yular's existing Messages API version. omp lists it as a supported
+/// opt-in; its default is older (catalog/src/compat/anthropic.ts:27-50).
 const API_VERSION: &str = "2026-10-21";
 /// Streaming response and JSON body, as in yular's existing Messages transport.
 const ACCEPT: &str = "text/event-stream";
@@ -38,7 +38,7 @@ fn build_body(request: &Request) -> Value {
     let mut system = vec![json!({"type":"text", "text":SYSTEM_PREFIX})];
     // Preserve the complete original string, including whitespace and all
     // instruction-file content. The route prefix is its own leading block.
-    if let Some(text) = &request.system {
+    if let Some(text) = request.system.as_deref().filter(|text| !text.is_empty()) {
         system.push(json!({"type":"text", "text":text}));
     }
     body["system"] = json!(system);

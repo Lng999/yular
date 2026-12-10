@@ -337,3 +337,39 @@ async fn subscription_http_and_stream_failures_never_echo_the_bearer() {
     assert!(events.last().unwrap().is_err());
     assert!(!format!("{events:?}").contains(ACCESS));
 }
+
+#[tokio::test]
+async fn absent_or_empty_system_prompts_still_have_exactly_the_required_prefix() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = write_credentials(dir.path(), now());
+    answer_messages(&server, text_response()).await;
+    let provider = provider(&server, &store);
+    for system in [None, Some(String::new())] {
+        let mut request = request();
+        request.system = system;
+        let _: Vec<_> = provider.stream(request).await.unwrap().collect().await;
+    }
+    for sent in server.received_requests().await.unwrap() {
+        let body: Value = sent.body_json().unwrap();
+        assert_eq!(body["system"], json!([{"type":"text","text":PREFIX}]));
+    }
+}
+
+#[tokio::test]
+async fn a_missing_refresh_token_asks_for_login_without_contacting_the_service() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = write_credentials(dir.path(), 0);
+    let mut saved = read_credentials(&store);
+    saved["tokens"]["refresh_token"] = Value::Null;
+    std::fs::write(store.credentials_path(), saved.to_string()).unwrap();
+    let error = provider(&server, &store)
+        .stream(request())
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(error.contains("yular login anthropic"));
+    assert!(server.received_requests().await.unwrap().is_empty());
+}

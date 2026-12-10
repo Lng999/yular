@@ -344,8 +344,7 @@ impl ProviderChoice {
 pub enum SetupError {
     /// No provider was requested and there are no credentials at all.
     NoApiKey,
-    /// The requested provider has no API key set (and, for OpenAI, no
-    /// ChatGPT sign-in is stored).
+    /// The requested provider has neither an API key nor a usable sign-in.
     MissingApiKey(ProviderKind),
     /// The stored ChatGPT sign-in does not allow using the ChatGPT plan.
     SignInNotUsable,
