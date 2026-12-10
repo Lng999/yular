@@ -282,6 +282,7 @@ async fn subscription_errors_have_specific_guidance_without_printing_secrets() {
             "does not prove your plan is exhausted",
         ),
         (402, "billing restriction", "paid extra usage"),
+        (418, "request refused", "HTTP 418"),
     ] {
         let server = MockServer::start().await;
         let config = tempfile::tempdir().unwrap();
@@ -293,6 +294,14 @@ async fn subscription_errors_have_specific_guidance_without_printing_secrets() {
         let run = finish(cmd).await;
         assert_eq!(run.status.code(), Some(1), "{run:?}");
         assert!(run.stderr.contains(expected), "{status}: {run:?}");
+        assert!(!run.stderr.contains("HTTP 0"), "{run:?}");
+        if matches!(status, 402 | 418) {
+            assert_eq!(
+                run.stderr.matches(&format!("HTTP {status}")).count(),
+                1,
+                "{run:?}"
+            );
+        }
     }
 }
 

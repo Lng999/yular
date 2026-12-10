@@ -563,16 +563,27 @@ pub fn setup_error(error: &SetupError) -> String {
 /// Explains why a turn failed, and what the user can do about it.
 pub fn agent_error(error: &ErrorInfo, credentials: impl Into<CredentialKind>) -> String {
     let credentials = credentials.into();
-    // The core uses Provider for HTTP failures without a more specific kind,
-    // including billing responses. Keep subscription guidance on that path too.
+    // Provider also covers local history validation. Only reconstruct an
+    // HTTP error when the core preserved its complete HTTP display format.
     if credentials == CredentialKind::ClaudeSignIn && error.kind == ErrorKind::Provider {
-        return format!(
-            "error: {}",
-            subscription_provider_error(&ProviderError::Api {
-                status: 0,
-                message: error.message.clone()
-            })
-        );
+        let http = error
+            .message
+            .strip_prefix("provider returned HTTP ")
+            .and_then(|text| text.split_once(": "))
+            .and_then(|(status, message)| {
+                status
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|status| (100..=599).contains(status))
+                    .map(|status| ProviderError::Api {
+                        status,
+                        message: message.into(),
+                    })
+            });
+        return match http {
+            Some(error) => format!("error: {}", subscription_provider_error(&error)),
+            None => format!("error: {}", error.message),
+        };
     }
     let message = match error.kind {
         ErrorKind::StepLimit => format!(
@@ -648,7 +659,9 @@ fn subscription_provider_error(error: &ProviderError) -> String {
         || lower.contains("credit")
         || lower.contains("http 402")
     {
-        return "Claude reported an extra-usage or billing restriction. This can mean paid extra usage is unavailable, a usage limit, or rejection of this unsanctioned route; it does not prove your plan is exhausted. Check your Claude account's usage and billing. ANTHROPIC_API_KEY is the supported route.".into();
+        return format!(
+            "Claude reported an extra-usage or billing restriction ({message}). This can mean paid extra usage is unavailable, a usage limit, or rejection of this unsanctioned route; it does not prove your plan is exhausted. Check your Claude account's usage and billing. ANTHROPIC_API_KEY is the supported route."
+        );
     }
     if lower.contains("subscription_access_denied")
         || lower.contains("permission_error")
@@ -1055,5 +1068,45 @@ mod session_tests {
             session_row(&record, record.updated_at_ms, true).contains(&display_path(&record.cwd))
         );
         assert!(session_row(&record, 0, false).contains("less than a minute"));
+    }
+}
+
+#[cfg(test)]
+mod subscription_error_tests {
+    use super::*;
+
+    #[test]
+    fn provider_http_errors_preserve_the_real_status_exactly_once() {
+        for status in [402, 418, 500] {
+            let error = ErrorInfo {
+                kind: ErrorKind::Provider,
+                message: format!("provider returned HTTP {status}: service refused the request"),
+                retry_after_ms: None,
+            };
+            let text = agent_error(&error, CredentialKind::ClaudeSignIn);
+            assert_eq!(text.matches(&format!("HTTP {status}")).count(), 1, "{text}");
+            assert!(!text.contains("HTTP 0"), "{text}");
+        }
+    }
+
+    #[test]
+    fn local_history_errors_are_not_labelled_as_claude_failures() {
+        let local = yular_protocol::validate_history(&[])
+            .unwrap_err()
+            .to_string();
+        for message in [
+            local,
+            "local history contains an invalid credit tool result".into(),
+        ] {
+            let error = ErrorInfo {
+                kind: ErrorKind::Provider,
+                message: message.clone(),
+                retry_after_ms: None,
+            };
+            assert_eq!(
+                agent_error(&error, CredentialKind::ClaudeSignIn),
+                format!("error: {message}")
+            );
+        }
     }
 }
