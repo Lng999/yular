@@ -99,10 +99,11 @@ pub enum Command {
     Auth,
 }
 
-/// The providers yular can sign in to. Only OpenAI offers a sign-in flow
-/// for open-source apps.
+/// The providers with a browser sign-in route.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum SignInProvider {
+    // Unsanctioned Claude subscription sign-in.
+    Anthropic,
     // Sign in with ChatGPT.
     #[value(name = "openai")]
     OpenAi,
@@ -251,10 +252,12 @@ mod tests {
     }
 
     #[test]
-    fn only_openai_can_be_signed_in_to() {
+    fn both_sign_ins_require_a_provider() {
         assert_eq!(
-            parse(&["login", "anthropic"]).unwrap_err().kind(),
-            ErrorKind::InvalidValue
+            parse(&["login", "anthropic"]).unwrap().command,
+            Some(Command::Login {
+                provider: SignInProvider::Anthropic
+            })
         );
         assert_eq!(
             parse(&["login"]).unwrap_err().kind(),

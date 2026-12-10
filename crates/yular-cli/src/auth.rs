@@ -17,6 +17,7 @@ use crate::setup::{
     opens_browser, sign_in_endpoints,
 };
 use crate::text;
+use yular_providers::anthropic::subscription;
 
 /// How long `yular login` waits for the user to finish in the browser.
 const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
@@ -93,16 +94,35 @@ pub async fn logout(env: &Environment, forget: bool, printer: &Printer) -> ExitC
 pub fn status(env: &Environment, printer: &Printer) -> ExitCode {
     let store = credential_store(env);
     let mut lines = Vec::new();
+    let mut failed = false;
 
     lines.push(text::status_provider(ProviderKind::Anthropic));
     let anthropic_key = env.get(ProviderKind::Anthropic.api_key_var()).is_some();
     lines.push(text::status_api_key(ProviderKind::Anthropic, anthropic_key));
-    lines.push(text::STATUS_ANTHROPIC_SIGN_IN.to_owned());
+    match crate::setup::subscription_store(env) {
+        None => {
+            lines.push(text::setup_error(&SetupError::NoConfigDirectory));
+            failed = true;
+        }
+        Some(store) => match store.summary() {
+            Ok(summary) => lines.push(text::status_subscription(
+                summary.as_ref(),
+                &store.credentials_path(),
+                SystemTime::now(),
+            )),
+            Err(error) => {
+                lines.push(format!(
+                    "  error: {}",
+                    text::subscription_store_error(&error)
+                ));
+                failed = true;
+            }
+        },
+    }
 
     lines.push(text::status_provider(ProviderKind::OpenAi));
     let openai_key = env.get(ProviderKind::OpenAi.api_key_var()).is_some();
     lines.push(text::status_api_key(ProviderKind::OpenAi, openai_key));
-    let mut failed = false;
     match &store {
         None => {
             lines.push(text::setup_error(&SetupError::NoConfigDirectory));
@@ -122,7 +142,8 @@ pub fn status(env: &Environment, printer: &Printer) -> ExitCode {
     }
 
     let sign_in = StoredSignIn::load(store.as_ref(), sign_in_endpoints(env));
-    let default = choose_provider(None, env, &sign_in)
+    let subscription = crate::setup::StoredSubscription::load(env);
+    let default = choose_provider(None, env, &sign_in, &subscription)
         .ok()
         .map(|choice| choice.credential_kind());
     lines.push(String::new());
@@ -133,6 +154,63 @@ pub fn status(env: &Environment, printer: &Printer) -> ExitCode {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
+    }
+}
+
+/// `yular login anthropic`: its own browser round trip, never adopted tokens.
+pub async fn login_anthropic(env: &Environment, printer: &Printer) -> ExitCode {
+    let Some(store) = crate::setup::subscription_store(env) else {
+        return fail(printer, &text::setup_error(&SetupError::NoConfigDirectory));
+    };
+    let attempt = match subscription::SignInAttempt::start(
+        store.clone(),
+        crate::setup::subscription_endpoints(env),
+    )
+    .await
+    {
+        Ok(attempt) => attempt,
+        Err(error) => return fail(printer, &text::subscription_sign_in_error(&error)),
+    };
+    let url = attempt.authorization_url().to_owned();
+    printer.line(&text::subscription_sign_in_url(&url));
+    if opens_browser(env) && webbrowser::open(&url).is_err() {
+        printer.line(text::BROWSER_NOT_OPENED);
+    }
+    printer.line(text::WAITING_FOR_BROWSER);
+    let pages = subscription::BrowserPages {
+        success: text::BROWSER_PAGE_CLAUDE_SUCCESS.to_owned(),
+        failure: text::BROWSER_PAGE_FAILURE.to_owned(),
+        wrong_attempt: text::BROWSER_PAGE_WRONG_ATTEMPT.to_owned(),
+    };
+    match attempt.finish(SIGN_IN_TIMEOUT, &pages).await {
+        Ok(outcome) => {
+            printer.line(&text::subscription_signed_in(&store.credentials_path()));
+            if outcome.first_time {
+                printer.line(text::CLAUDE_FIRST_SIGN_IN_NOTICE);
+            }
+            if env.get(ProviderKind::Anthropic.api_key_var()).is_some() {
+                printer.line(text::ANTHROPIC_API_KEY_TAKES_PRECEDENCE);
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => fail(printer, &text::subscription_sign_in_error(&error)),
+    }
+}
+
+/// Both logout spellings remove the subscription's entire credentials file.
+pub async fn logout_anthropic(env: &Environment, printer: &Printer) -> ExitCode {
+    let Some(store) = crate::setup::subscription_store(env) else {
+        return fail(printer, &text::setup_error(&SetupError::NoConfigDirectory));
+    };
+    match subscription::sign_out(&store).await {
+        Ok(removed) => {
+            printer.line(text::subscription_signed_out(removed));
+            ExitCode::SUCCESS
+        }
+        Err(error) => fail(
+            printer,
+            &format!("error: {}", text::subscription_store_error(&error)),
+        ),
     }
 }
 

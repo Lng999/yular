@@ -24,7 +24,7 @@ pub const HELP_PROMPT: &str =
     "Run this one prompt and exit. Without it, yular reads prompts line by line until /exit";
 /// Help for `--provider`.
 pub const HELP_PROVIDER: &str = "The model provider to use [default: Anthropic if \
-ANTHROPIC_API_KEY is set, otherwise OpenAI with OPENAI_API_KEY or a ChatGPT sign-in]";
+ANTHROPIC_API_KEY, then OPENAI_API_KEY, then a ChatGPT sign-in, then a Claude subscription sign-in]";
 /// Help for `--model`.
 pub const HELP_MODEL: &str =
     "The model to use [default: provider default for new sessions, stored model on resume]";
@@ -35,16 +35,18 @@ pub const HELP_MAX_STEPS: &str = "The most model calls one turn may make";
 /// Help for `--cwd`.
 pub const HELP_CWD: &str = "The directory to work in [default: the current directory]";
 /// Help for `yular login`.
-pub const HELP_LOGIN: &str = "Sign in with ChatGPT to use your ChatGPT plan instead of an API key";
+pub const HELP_LOGIN: &str = "Sign in with a plan: openai for ChatGPT, anthropic for unsanctioned Claude subscription access";
 /// Help for `yular logout`.
 pub const HELP_LOGOUT: &str = "Sign out and remove the stored tokens";
 /// Help for `yular auth`.
 pub const HELP_AUTH: &str = "Show which credentials are set up, without showing any secret";
 /// Help for the provider argument of `login` and `logout`.
-pub const HELP_SIGN_IN_PROVIDER: &str = "The provider to sign in to (only OpenAI offers this)";
+pub const HELP_SIGN_IN_PROVIDER: &str =
+    "Required provider: openai (ChatGPT) or anthropic (unsanctioned Claude subscription)";
 /// Help for `yular logout --forget`.
 pub const HELP_FORGET: &str = "Also forget yular's registration with this account, so the next \
-sign-in registers yular again (needed to switch to another ChatGPT account)";
+sign-in registers yular again (needed to switch to another ChatGPT account). \
+Anthropic logout always removes its entire credentials file";
 
 // --- Privacy in printed lines -------------------------------------------------
 
@@ -330,8 +332,84 @@ pub fn status_sign_in(
     )
 }
 
-/// Shown for Anthropic in `yular auth`.
-pub const STATUS_ANTHROPIC_SIGN_IN: &str = "  Sign-in: not offered (API key only)";
+/// Plain warning shown after the first stored Claude subscription sign-in.
+pub const CLAUDE_FIRST_SIGN_IN_NOTICE: &str = "This route is not sanctioned by Anthropic. \
+Anthropic's terms restrict subscription sign-in to its own apps; using it from yular may break \
+those terms and can get your account limited or suspended. Anthropic can block this route at \
+any time. Requests may be billed as paid extra usage instead of counting against your plan. \
+An API key is the supported route. This integration has not been tried against the live service.";
+/// Shown on each run so subscription billing is never promised.
+pub const USING_CLAUDE_SUBSCRIPTION: &str = "Using Claude subscription sign-in (unsanctioned; \
+requests may incur paid extra usage). Check usage in your Claude account.";
+/// Key precedence is identical to the OpenAI route.
+pub const ANTHROPIC_API_KEY_TAKES_PRECEDENCE: &str = "Note: ANTHROPIC_API_KEY is set, so yular \
+uses that key for Anthropic instead of this sign-in until you unset it.";
+/// Courtesy browser page; account identities are not inferred from opaque tokens.
+pub const BROWSER_PAGE_CLAUDE_SUCCESS: &str = "You are signed in to yular with Claude. You can \
+close this tab and return to the terminal.";
+
+/// The subscription's authorization URL carries only state and a PKCE challenge.
+pub fn subscription_sign_in_url(url: &str) -> String {
+    format!("Sign in with a Claude subscription (unsanctioned):\n{url}")
+}
+/// Confirms where yular's own tokens were written.
+pub fn subscription_signed_in(path: &Path) -> String {
+    format!(
+        "Signed in with Claude. The tokens are stored in {}.",
+        display_path(path)
+    )
+}
+/// Logout cannot claim revocation without an evidenced revocation endpoint.
+pub fn subscription_signed_out(removed: bool) -> &'static str {
+    if removed {
+        "Signed out of Claude: yular's stored tokens were removed. Server-side revocation is not available through this integration."
+    } else {
+        "You were not signed in with Claude."
+    }
+}
+/// Shared store diagnostics with the correct provider's recovery command.
+pub fn subscription_store_error(error: &StoreError) -> String {
+    store_error(error).replace("yular login openai", "yular login anthropic")
+}
+/// Safe sign-in failure details; no response body or token is displayed.
+pub fn subscription_sign_in_error(
+    error: &yular_providers::anthropic::subscription::SignInError,
+) -> String {
+    use yular_providers::anthropic::subscription::SignInError;
+    match error {
+        SignInError::Store(error) => format!("error: {}", subscription_store_error(error)),
+        _ => format!(
+            "error: Claude sign-in failed ({error}). Run `yular login anthropic` to try again, or set ANTHROPIC_API_KEY for the supported route."
+        ),
+    }
+}
+/// Same status detail as ChatGPT, without inventing a refresh-token lifetime.
+pub fn status_subscription(
+    summary: Option<&yular_providers::anthropic::subscription::SignInSummary>,
+    path: &Path,
+    now: SystemTime,
+) -> String {
+    let Some(summary) = summary else {
+        return "  Claude subscription sign-in: none (run `yular login anthropic` to sign in)"
+            .into();
+    };
+    let access = match summary.access_token_expires_at.duration_since(now) {
+        Ok(left) => format!("access token valid for {}", duration(left)),
+        Err(_) if summary.renewable => {
+            "access token expired; it is renewed on the next request".into()
+        }
+        Err(_) => "access token expired; run `yular login anthropic` again".into(),
+    };
+    let renewal = if summary.renewable {
+        "can be renewed"
+    } else {
+        "cannot be renewed"
+    };
+    format!(
+        "  Claude subscription sign-in: signed in ({access}; {renewal}; unsanctioned)\n  Credentials file: {}",
+        display_path(path)
+    )
+}
 
 /// The line of `yular auth` that says what a plain `yular` would use.
 pub fn status_default(choice: Option<CredentialKind>) -> String {
@@ -339,6 +417,9 @@ pub fn status_default(choice: Option<CredentialKind>) -> String {
         Some(CredentialKind::ApiKey(ProviderKind::Anthropic)) => "Anthropic with ANTHROPIC_API_KEY",
         Some(CredentialKind::ApiKey(ProviderKind::OpenAi)) => "OpenAI with OPENAI_API_KEY",
         Some(CredentialKind::ChatGptSignIn) => "OpenAI with your ChatGPT sign-in",
+        Some(CredentialKind::ClaudeSignIn) => {
+            "Anthropic with your Claude subscription sign-in (unsanctioned)"
+        }
         None => "nothing yet: no credentials are set up",
     };
     format!("Without --provider, yular uses: {what}")
@@ -421,7 +502,7 @@ pub fn setup_error(error: &SetupError) -> String {
     match error {
         SetupError::NoApiKey => format!(
             "error: no credentials found. Set {} to use Anthropic, set {} to use OpenAI, or run \
-             `yular login openai` to use your ChatGPT plan.",
+             `yular login openai` for ChatGPT or `yular login anthropic` for unsanctioned Claude subscription access.",
             ProviderKind::Anthropic.api_key_var(),
             ProviderKind::OpenAi.api_key_var(),
         ),
@@ -431,14 +512,17 @@ pub fn setup_error(error: &SetupError) -> String {
             ProviderKind::OpenAi.api_key_var(),
         ),
         SetupError::MissingApiKey(kind) => format!(
-            "error: --provider {} needs an API key. Set the {} environment variable.",
+            "error: --provider {} needs credentials. Set {} for the supported route, or run `yular login anthropic` for unsanctioned Claude subscription access.",
             kind.name(),
-            kind.api_key_var(),
+            kind.api_key_var()
         ),
         SetupError::SignInNotUsable => plan_usage_not_granted(None),
         SetupError::SignInUnreadable(reason) => format!(
             "error: the stored ChatGPT sign-in could not be read ({reason}). Run `yular login \
              openai` to sign in again, or set OPENAI_API_KEY."
+        ),
+        SetupError::SubscriptionUnreadable(reason) => format!(
+            "error: the stored Claude subscription sign-in could not be read ({reason}). Run `yular login anthropic` again, or set ANTHROPIC_API_KEY."
         ),
         SetupError::NoConfigDirectory => "error: this system has no per-user configuration \
             directory, so yular has nowhere to keep a sign-in."
@@ -454,6 +538,18 @@ pub fn setup_error(error: &SetupError) -> String {
 
 /// Explains why a turn failed, and what the user can do about it.
 pub fn agent_error(error: &ErrorInfo, credentials: impl Into<CredentialKind>) -> String {
+    let credentials = credentials.into();
+    // The core uses Provider for HTTP failures without a more specific kind,
+    // including billing responses. Keep subscription guidance on that path too.
+    if credentials == CredentialKind::ClaudeSignIn && error.kind == ErrorKind::Provider {
+        return format!(
+            "error: {}",
+            subscription_provider_error(&ProviderError::Api {
+                status: 0,
+                message: error.message.clone()
+            })
+        );
+    }
     let message = match error.kind {
         ErrorKind::StepLimit => format!(
             "{}. Send another message to continue, or allow more with --max-steps.",
@@ -472,11 +568,12 @@ pub fn agent_error(error: &ErrorInfo, credentials: impl Into<CredentialKind>) ->
                 ErrorKind::Network => ProviderError::Network(error.message.clone()),
                 _ => ProviderError::Protocol(error.message.clone()),
             };
-            match credentials.into() {
+            match credentials {
                 CredentialKind::ApiKey(provider) => {
                     provider_error_message(&provider_error, provider)
                 }
                 CredentialKind::ChatGptSignIn => sign_in_provider_error(&provider_error),
+                CredentialKind::ClaudeSignIn => subscription_provider_error(&provider_error),
             }
         }
     };
@@ -514,6 +611,35 @@ fn sign_in_provider_error(error: &ProviderError) -> String {
              --model: with a ChatGPT sign-in, only the models of your ChatGPT plan are available."
         ),
         other => provider_error_message(other, ProviderKind::OpenAi),
+    }
+}
+
+/// Subscription usage errors can be billing-shaped server rejections, not
+/// proof that a plan is exhausted (Hermes agent/error_classifier.py:149-152).
+fn subscription_provider_error(error: &ProviderError) -> String {
+    let message = error.to_string();
+    let lower = message.to_lowercase();
+    if lower.contains("extra usage")
+        || lower.contains("billing")
+        || lower.contains("credit")
+        || lower.contains("http 402")
+    {
+        return "Claude reported an extra-usage or billing restriction. This can mean paid extra usage is unavailable, a usage limit, or rejection of this unsanctioned route; it does not prove your plan is exhausted. Check your Claude account's usage and billing. ANTHROPIC_API_KEY is the supported route.".into();
+    }
+    if lower.contains("subscription_access_denied")
+        || lower.contains("permission_error")
+        || lower.contains("not eligible")
+        || lower.contains("not entitled")
+    {
+        return "This Claude subscription does not have access to the requested model or this unsanctioned route was blocked. Check your plan and --model, or set ANTHROPIC_API_KEY for the supported route.".into();
+    }
+    match error {
+        ProviderError::Auth(_) => format!("your Claude subscription sign-in was rejected or could not be renewed ({message}). Run `yular login anthropic` again, or set ANTHROPIC_API_KEY."),
+        ProviderError::RateLimited { .. } if lower.contains("usage_limit") || lower.contains("usage limit") || lower.contains("quota") => "Claude subscription usage limit reached. Check your Claude account's usage and wait for the limit to reset. Requests on this unsanctioned route may incur paid extra usage.".into(),
+        ProviderError::RateLimited { .. } => format!("Claude subscription requests are temporarily rate limited ({message}). Wait before retrying; check your Claude account's usage if this persists."),
+        ProviderError::InvalidRequest(_) => format!("Claude rejected this subscription request ({message}). Check --model; Anthropic may also have changed or blocked this unsanctioned route. ANTHROPIC_API_KEY is the supported route."),
+        ProviderError::Network(_) => format!("could not reach Anthropic for the Claude subscription request ({message}). Check your connection."),
+        _ => format!("Claude subscription request failed ({message}). This route is unsanctioned; ANTHROPIC_API_KEY is the supported route."),
     }
 }
 

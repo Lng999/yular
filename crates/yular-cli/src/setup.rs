@@ -11,6 +11,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use yular_providers::anthropic::subscription;
 use yular_providers::openai::OpenAiCredentials;
 use yular_providers::openai::chatgpt::{
     ChatGptSession, CredentialStore, Endpoints, SignInState, StoreError,
@@ -37,13 +38,16 @@ pub mod test_overrides {
     pub const OPENAI_ISSUER: &str = "YULAR_TEST_OPENAI_ISSUER";
     /// Replaces `https://api.openai.com/v1` for requests made with a sign-in.
     pub const OPENAI_API_BASE: &str = "YULAR_TEST_OPENAI_API_BASE";
+    /// Replaces all Claude subscription endpoints with one local mock base.
+    pub const ANTHROPIC_OAUTH_BASE: &str = "YULAR_TEST_ANTHROPIC_OAUTH_BASE";
     /// When set, `yular login` does not open a browser.
     pub const NO_BROWSER: &str = "YULAR_TEST_NO_BROWSER";
 
     /// All of them.
-    pub const ALL: [&str; 5] = [
+    pub const ALL: [&str; 6] = [
         CONFIG_DIR,
         DATA_DIR,
+        ANTHROPIC_OAUTH_BASE,
         OPENAI_ISSUER,
         OPENAI_API_BASE,
         NO_BROWSER,
@@ -160,6 +164,51 @@ pub fn sign_in_endpoints(env: &Environment) -> Endpoints {
     Endpoints::production()
 }
 
+/// The subscription uses its own file alongside ChatGPT's credentials.
+pub fn subscription_store(env: &Environment) -> Option<subscription::CredentialStore> {
+    Some(subscription::CredentialStore::new(
+        credential_store(env)?.credentials_path().parent()?,
+    ))
+}
+
+/// Production endpoints except for debug-only loopback test overrides.
+pub fn subscription_endpoints(env: &Environment) -> subscription::Endpoints {
+    #[cfg(debug_assertions)]
+    if let Some(base) = env.get(test_overrides::ANTHROPIC_OAUTH_BASE) {
+        return subscription::Endpoints::custom(
+            format!("{base}/authorize"),
+            format!("{base}/token"),
+            base,
+        );
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = env;
+    subscription::Endpoints::production()
+}
+
+/// Subscription state, read without contacting the service or refreshing.
+#[derive(Debug, Clone)]
+pub enum StoredSubscription {
+    /// No yular-owned login is stored.
+    Missing,
+    /// A login which can supply refreshed tokens.
+    Usable(subscription::SubscriptionSession),
+    /// Only reported if these credentials would be used.
+    Unreadable(String),
+}
+impl StoredSubscription {
+    pub fn load(env: &Environment) -> Self {
+        let Some(store) = subscription_store(env) else {
+            return Self::Missing;
+        };
+        match subscription::SubscriptionSession::load(store, subscription_endpoints(env)) {
+            Ok(Some(session)) => Self::Usable(session),
+            Ok(None) => Self::Missing,
+            Err(error) => Self::Unreadable(text::subscription_store_error(&error)),
+        }
+    }
+}
+
 /// Whether `yular login` should open the browser. Always, except in the
 /// end-to-end tests of a debug build, which play the browser themselves.
 #[cfg(debug_assertions)]
@@ -220,6 +269,8 @@ pub enum Credentials {
     ApiKey(String),
     /// The stored ChatGPT sign-in (OpenAI only).
     ChatGptSignIn(ChatGptSession),
+    /// A yular-owned Claude subscription sign-in.
+    ClaudeSignIn(subscription::SubscriptionSession),
 }
 
 // Written by hand instead of derived, so that a debug print or a failing test
@@ -227,6 +278,9 @@ pub enum Credentials {
 impl fmt::Debug for Credentials {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Credentials::ClaudeSignIn(session) => {
+                f.debug_tuple("ClaudeSignIn").field(session).finish()
+            }
             Credentials::ApiKey(_) => f.write_str("ApiKey(<hidden>)"),
             Credentials::ChatGptSignIn(session) => {
                 f.debug_tuple("ChatGptSignIn").field(session).finish()
@@ -242,6 +296,8 @@ pub enum CredentialKind {
     ApiKey(ProviderKind),
     /// A ChatGPT sign-in.
     ChatGptSignIn,
+    /// An unsanctioned Claude subscription sign-in.
+    ClaudeSignIn,
 }
 
 impl From<ProviderKind> for CredentialKind {
@@ -269,7 +325,7 @@ impl ProviderChoice {
     pub fn api_key(&self) -> Option<&str> {
         match &self.credentials {
             Credentials::ApiKey(key) => Some(key),
-            Credentials::ChatGptSignIn(_) => None,
+            Credentials::ChatGptSignIn(_) | Credentials::ClaudeSignIn(_) => None,
         }
     }
 
@@ -278,6 +334,7 @@ impl ProviderChoice {
         match self.credentials {
             Credentials::ApiKey(_) => CredentialKind::ApiKey(self.kind),
             Credentials::ChatGptSignIn(_) => CredentialKind::ChatGptSignIn,
+            Credentials::ClaudeSignIn(_) => CredentialKind::ClaudeSignIn,
         }
     }
 }
@@ -294,6 +351,8 @@ pub enum SetupError {
     SignInNotUsable,
     /// The stored ChatGPT sign-in could not be read.
     SignInUnreadable(String),
+    /// The stored Claude subscription sign-in could not be read.
+    SubscriptionUnreadable(String),
     /// There is no per-user configuration directory to keep a sign-in in.
     NoConfigDirectory,
     /// The current directory could not be read (for example, it was deleted).
@@ -304,14 +363,14 @@ pub enum SetupError {
 
 /// Picks the provider and its credentials.
 ///
-/// With `--provider`, that provider is used: Anthropic with its API key,
-/// OpenAI with its API key if set and otherwise with the stored ChatGPT
-/// sign-in. Without it, the first of these that exists is used: the
-/// Anthropic key, the OpenAI key, the ChatGPT sign-in.
+/// With `--provider`, its API key wins over its stored sign-in. Without it,
+/// the order is Anthropic key, OpenAI key, ChatGPT sign-in, Claude sign-in;
+/// adding the Claude route preserves the previous defaults.
 pub fn choose_provider(
     requested: Option<ProviderKind>,
     env: &Environment,
     sign_in: &StoredSignIn,
+    subscription: &StoredSubscription,
 ) -> Result<ProviderChoice, SetupError> {
     let kind = match requested {
         Some(kind) => kind,
@@ -320,7 +379,10 @@ pub fn choose_provider(
             .find(|kind| env.get(kind.api_key_var()).is_some())
             .map(Ok)
             .unwrap_or_else(|| match sign_in {
-                StoredSignIn::Missing => Err(SetupError::NoApiKey),
+                StoredSignIn::Missing => match subscription {
+                    StoredSubscription::Missing => Err(SetupError::NoApiKey),
+                    _ => Ok(ProviderKind::Anthropic),
+                },
                 // A sign-in exists, so the user meant to use it: say what is
                 // wrong with it rather than "no API key".
                 _ => Ok(ProviderKind::OpenAi),
@@ -328,7 +390,13 @@ pub fn choose_provider(
     };
     let credentials = match (env.get(kind.api_key_var()), kind) {
         (Some(key), _) => Credentials::ApiKey(key.to_owned()),
-        (None, ProviderKind::Anthropic) => return Err(SetupError::MissingApiKey(kind)),
+        (None, ProviderKind::Anthropic) => match subscription {
+            StoredSubscription::Usable(session) => Credentials::ClaudeSignIn(session.clone()),
+            StoredSubscription::Missing => return Err(SetupError::MissingApiKey(kind)),
+            StoredSubscription::Unreadable(reason) => {
+                return Err(SetupError::SubscriptionUnreadable(reason.clone()));
+            }
+        },
         (None, ProviderKind::OpenAi) => match sign_in {
             StoredSignIn::Usable(session) => Credentials::ChatGptSignIn(session.clone()),
             StoredSignIn::Missing => return Err(SetupError::MissingApiKey(kind)),
@@ -376,7 +444,10 @@ pub fn build_provider(choice: &ProviderChoice) -> Arc<dyn Provider> {
             }
             Arc::new(provider)
         }
-        // `choose_provider` only picks a sign-in for OpenAI. The sign-in
+        (_, Credentials::ClaudeSignIn(session)) => {
+            Arc::new(AnthropicProvider::with_subscription(session.clone()))
+        }
+        // `choose_provider` only picks a ChatGPT sign-in for OpenAI. The sign-in
         // always talks to the endpoint its docs prescribe, so
         // `OPENAI_BASE_URL` does not apply.
         (_, Credentials::ChatGptSignIn(session)) => Arc::new(OpenAiProvider::with_credentials(
@@ -428,7 +499,13 @@ mod tests {
     fn anthropic_is_preferred_when_both_keys_are_set() {
         let env =
             Environment::from_pairs(&[("ANTHROPIC_API_KEY", "a-key"), ("OPENAI_API_KEY", "o-key")]);
-        let choice = choose_provider(None, &env, &StoredSignIn::Missing).unwrap();
+        let choice = choose_provider(
+            None,
+            &env,
+            &StoredSignIn::Missing,
+            &StoredSubscription::Missing,
+        )
+        .unwrap();
         assert_eq!(choice.kind, ProviderKind::Anthropic);
         assert_eq!(choice.api_key(), Some("a-key"));
         assert_eq!(choice.base_url, None);
@@ -438,9 +515,14 @@ mod tests {
     fn openai_is_used_when_only_its_key_is_set() {
         let env = Environment::from_pairs(&[("OPENAI_API_KEY", "o-key")]);
         assert_eq!(
-            choose_provider(None, &env, &StoredSignIn::Missing)
-                .unwrap()
-                .kind,
+            choose_provider(
+                None,
+                &env,
+                &StoredSignIn::Missing,
+                &StoredSubscription::Missing
+            )
+            .unwrap()
+            .kind,
             ProviderKind::OpenAi
         );
     }
@@ -449,9 +531,14 @@ mod tests {
     fn an_empty_key_counts_as_not_set() {
         let env = Environment::from_pairs(&[("ANTHROPIC_API_KEY", ""), ("OPENAI_API_KEY", "o")]);
         assert_eq!(
-            choose_provider(None, &env, &StoredSignIn::Missing)
-                .unwrap()
-                .kind,
+            choose_provider(
+                None,
+                &env,
+                &StoredSignIn::Missing,
+                &StoredSubscription::Missing
+            )
+            .unwrap()
+            .kind,
             ProviderKind::OpenAi
         );
     }
@@ -460,7 +547,13 @@ mod tests {
     fn no_keys_at_all_is_an_error() {
         let env = Environment::from_pairs(&[]);
         assert_eq!(
-            choose_provider(None, &env, &StoredSignIn::Missing).unwrap_err(),
+            choose_provider(
+                None,
+                &env,
+                &StoredSignIn::Missing,
+                &StoredSubscription::Missing
+            )
+            .unwrap_err(),
             SetupError::NoApiKey
         );
     }
@@ -469,8 +562,13 @@ mod tests {
     fn the_requested_provider_wins_over_the_default_order() {
         let env =
             Environment::from_pairs(&[("ANTHROPIC_API_KEY", "a-key"), ("OPENAI_API_KEY", "o-key")]);
-        let choice =
-            choose_provider(Some(ProviderKind::OpenAi), &env, &StoredSignIn::Missing).unwrap();
+        let choice = choose_provider(
+            Some(ProviderKind::OpenAi),
+            &env,
+            &StoredSignIn::Missing,
+            &StoredSubscription::Missing,
+        )
+        .unwrap();
         assert_eq!(choice.kind, ProviderKind::OpenAi);
         assert_eq!(choice.api_key(), Some("o-key"));
     }
@@ -479,7 +577,13 @@ mod tests {
     fn a_requested_provider_without_a_key_is_an_error() {
         let env = Environment::from_pairs(&[("ANTHROPIC_API_KEY", "a-key")]);
         assert_eq!(
-            choose_provider(Some(ProviderKind::OpenAi), &env, &StoredSignIn::Missing).unwrap_err(),
+            choose_provider(
+                Some(ProviderKind::OpenAi),
+                &env,
+                &StoredSignIn::Missing,
+                &StoredSubscription::Missing
+            )
+            .unwrap_err(),
             SetupError::MissingApiKey(ProviderKind::OpenAi)
         );
     }
@@ -491,7 +595,13 @@ mod tests {
             ("OPENAI_BASE_URL", "http://localhost:8080"),
             ("ANTHROPIC_BASE_URL", "http://elsewhere"),
         ]);
-        let choice = choose_provider(None, &env, &StoredSignIn::Missing).unwrap();
+        let choice = choose_provider(
+            None,
+            &env,
+            &StoredSignIn::Missing,
+            &StoredSubscription::Missing,
+        )
+        .unwrap();
         assert_eq!(choice.base_url.as_deref(), Some("http://localhost:8080"));
     }
 
@@ -504,7 +614,13 @@ mod tests {
             "http://localhost:8080/v1/",
         ] {
             let env = Environment::from_pairs(&[("OPENAI_API_KEY", "k"), ("OPENAI_BASE_URL", url)]);
-            let choice = choose_provider(None, &env, &StoredSignIn::Missing).unwrap();
+            let choice = choose_provider(
+                None,
+                &env,
+                &StoredSignIn::Missing,
+                &StoredSubscription::Missing,
+            )
+            .unwrap();
             assert_eq!(
                 choice.base_url.as_deref(),
                 Some("http://localhost:8080"),
@@ -521,7 +637,13 @@ mod tests {
     #[test]
     fn the_api_key_never_appears_in_debug_output() {
         let env = Environment::from_pairs(&[("ANTHROPIC_API_KEY", "super-secret")]);
-        let choice = choose_provider(None, &env, &StoredSignIn::Missing).unwrap();
+        let choice = choose_provider(
+            None,
+            &env,
+            &StoredSignIn::Missing,
+            &StoredSubscription::Missing,
+        )
+        .unwrap();
         assert!(!format!("{choice:?}").contains("super-secret"));
     }
 
@@ -564,7 +686,13 @@ mod tests {
     fn without_keys_a_stored_sign_in_selects_openai() {
         let dir = tempfile::tempdir().unwrap();
         let sign_in = stored_sign_in(dir.path(), true);
-        let choice = choose_provider(None, &Environment::from_pairs(&[]), &sign_in).unwrap();
+        let choice = choose_provider(
+            None,
+            &Environment::from_pairs(&[]),
+            &sign_in,
+            &StoredSubscription::Missing,
+        )
+        .unwrap();
         assert_eq!(choice.kind, ProviderKind::OpenAi);
         assert_eq!(choice.credential_kind(), CredentialKind::ChatGptSignIn);
         assert_eq!(choice.api_key(), None);
@@ -577,14 +705,14 @@ mod tests {
         let sign_in = stored_sign_in(dir.path(), true);
 
         let env = Environment::from_pairs(&[("ANTHROPIC_API_KEY", "a-key")]);
-        let choice = choose_provider(None, &env, &sign_in).unwrap();
+        let choice = choose_provider(None, &env, &sign_in, &StoredSubscription::Missing).unwrap();
         assert_eq!(
             choice.credential_kind(),
             CredentialKind::ApiKey(ProviderKind::Anthropic)
         );
 
         let env = Environment::from_pairs(&[("OPENAI_API_KEY", "o-key")]);
-        let choice = choose_provider(None, &env, &sign_in).unwrap();
+        let choice = choose_provider(None, &env, &sign_in, &StoredSubscription::Missing).unwrap();
         assert_eq!(
             choice.credential_kind(),
             CredentialKind::ApiKey(ProviderKind::OpenAi)
@@ -592,7 +720,13 @@ mod tests {
         assert_eq!(choice.api_key(), Some("o-key"));
 
         // Also when OpenAI is requested explicitly.
-        let choice = choose_provider(Some(ProviderKind::OpenAi), &env, &sign_in).unwrap();
+        let choice = choose_provider(
+            Some(ProviderKind::OpenAi),
+            &env,
+            &sign_in,
+            &StoredSubscription::Missing,
+        )
+        .unwrap();
         assert_eq!(choice.api_key(), Some("o-key"));
     }
 
@@ -601,12 +735,24 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let sign_in = stored_sign_in(dir.path(), true);
         let env = Environment::from_pairs(&[("ANTHROPIC_API_KEY", "a-key")]);
-        let choice = choose_provider(Some(ProviderKind::OpenAi), &env, &sign_in).unwrap();
+        let choice = choose_provider(
+            Some(ProviderKind::OpenAi),
+            &env,
+            &sign_in,
+            &StoredSubscription::Missing,
+        )
+        .unwrap();
         assert_eq!(choice.credential_kind(), CredentialKind::ChatGptSignIn);
         // The sign-in never makes Anthropic usable.
         let env = Environment::from_pairs(&[]);
         assert_eq!(
-            choose_provider(Some(ProviderKind::Anthropic), &env, &sign_in).unwrap_err(),
+            choose_provider(
+                Some(ProviderKind::Anthropic),
+                &env,
+                &sign_in,
+                &StoredSubscription::Missing
+            )
+            .unwrap_err(),
             SetupError::MissingApiKey(ProviderKind::Anthropic)
         );
     }
@@ -618,16 +764,22 @@ mod tests {
         assert!(matches!(sign_in, StoredSignIn::PlanUsageNotGranted));
         let env = Environment::from_pairs(&[]);
         assert_eq!(
-            choose_provider(None, &env, &sign_in).unwrap_err(),
+            choose_provider(None, &env, &sign_in, &StoredSubscription::Missing).unwrap_err(),
             SetupError::SignInNotUsable
         );
         assert_eq!(
-            choose_provider(Some(ProviderKind::OpenAi), &env, &sign_in).unwrap_err(),
+            choose_provider(
+                Some(ProviderKind::OpenAi),
+                &env,
+                &sign_in,
+                &StoredSubscription::Missing
+            )
+            .unwrap_err(),
             SetupError::SignInNotUsable
         );
         // An API key still works.
         let env = Environment::from_pairs(&[("OPENAI_API_KEY", "o")]);
-        assert!(choose_provider(None, &env, &sign_in).is_ok());
+        assert!(choose_provider(None, &env, &sign_in, &StoredSubscription::Missing).is_ok());
     }
 
     #[test]
@@ -637,10 +789,10 @@ mod tests {
         std::fs::write(store.credentials_path(), "not json").unwrap();
         let sign_in = StoredSignIn::load(Some(&store), Endpoints::production());
         let env = Environment::from_pairs(&[("ANTHROPIC_API_KEY", "a")]);
-        assert!(choose_provider(None, &env, &sign_in).is_ok());
+        assert!(choose_provider(None, &env, &sign_in, &StoredSubscription::Missing).is_ok());
         let env = Environment::from_pairs(&[]);
         assert!(matches!(
-            choose_provider(None, &env, &sign_in).unwrap_err(),
+            choose_provider(None, &env, &sign_in, &StoredSubscription::Missing).unwrap_err(),
             SetupError::SignInUnreadable(_)
         ));
     }
@@ -650,7 +802,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let sign_in = stored_sign_in(dir.path(), true);
         let env = Environment::from_pairs(&[("OPENAI_BASE_URL", "http://proxy.example")]);
-        let choice = choose_provider(None, &env, &sign_in).unwrap();
+        let choice = choose_provider(None, &env, &sign_in, &StoredSubscription::Missing).unwrap();
         // Recorded, but `build_provider` does not use it for a sign-in.
         assert_eq!(choice.base_url.as_deref(), Some("http://proxy.example"));
         assert_eq!(build_provider(&choice).id(), "openai");
