@@ -149,7 +149,9 @@ impl SignInAttempt {
             random::url_safe_token().map_err(|e| SignInError::Listener(e.to_string()))?;
         // All writers take the same lock, including login and logout.
         let _lock = self.store.lock().await?;
-        let first_time = self.store.load()?.is_none();
+        // A successful fresh authorization may replace damaged or unreadable
+        // credentials. The atomic write still reports actual write failures.
+        let first_time = self.store.load().ok().flatten().is_none();
         self.store.save(&SignInRecord {
             version: 1,
             login_id,

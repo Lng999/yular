@@ -112,3 +112,29 @@ impl CredentialStore {
         }))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_redacts_types_that_actually_hold_tokens() {
+        let tokens = Tokens {
+            access_token: Secret::new("access-debug-secret"),
+            refresh_token: Some(Secret::new("refresh-debug-secret")),
+            saved_at: 0,
+            expires_in: 3600,
+            scopes: vec!["user:inference".into()],
+        };
+        let record = SignInRecord {
+            version: 1,
+            login_id: "login".into(),
+            tokens: tokens.clone(),
+        };
+        for debug in [format!("{tokens:?}"), format!("{record:?}")] {
+            assert!(debug.contains("[redacted]"));
+            assert!(!debug.contains("access-debug-secret"));
+            assert!(!debug.contains("refresh-debug-secret"));
+        }
+    }
+}

@@ -66,9 +66,6 @@ async fn sign_in_uses_pkce_and_stores_only_its_own_tokens() {
     assert_eq!(saved["tokens"]["expires_in"], 3600);
     assert!(saved.get("code_verifier").is_none());
     assert!(store.summary().unwrap().unwrap().renewable);
-    let debug = format!("{:?} {:?}", store, store.summary().unwrap());
-    assert!(!debug.contains(ACCESS));
-    assert!(!debug.contains(REFRESH));
     assert!(!login(&server, &store).await.0.unwrap().first_time);
     let names: Vec<_> = std::fs::read_dir(store.credentials_path().parent().unwrap())
         .unwrap()
@@ -260,4 +257,25 @@ fn corrupt_stores_are_safe_to_inspect_on_every_platform() {
         assert!(!error.contains(ACCESS));
         assert!(!error.contains(REFRESH));
     }
+}
+
+#[tokio::test]
+async fn a_fresh_sign_in_replaces_an_unreadable_credentials_file() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = CredentialStore::new(dir.path());
+    std::fs::write(store.credentials_path(), format!("{{{ACCESS}")).unwrap();
+    answer_token(
+        &server,
+        "authorization_code",
+        ResponseTemplate::new(200).set_body_json(tokens(NEW_ACCESS, NEW_REFRESH, 3600)),
+    )
+    .await;
+    let result = login(&server, &store).await.0.unwrap();
+    assert!(result.first_time);
+    assert_eq!(
+        read_credentials(&store)["tokens"]["access_token"],
+        NEW_ACCESS
+    );
+    assert!(store.summary().unwrap().is_some());
 }
