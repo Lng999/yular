@@ -168,10 +168,9 @@ async fn refused_codes_and_hostile_token_responses_preserve_the_previous_login()
     for response in [
         ResponseTemplate::new(400)
             .set_body_json(json!({"error":"invalid_grant", "error_description":ACCESS})),
+        ResponseTemplate::new(200).set_body_json(json!({"access_token":123, "expires_in":REFRESH})),
         ResponseTemplate::new(200)
-            .set_body_json(json!({"access_token":ACCESS, "expires_in":REFRESH})),
-        ResponseTemplate::new(200)
-            .set_body_json(json!({"access_token":ACCESS, "expires_in":u64::MAX})),
+            .set_body_json(json!({"access_token":{"secret":ACCESS}, "expires_in":u64::MAX})),
         ResponseTemplate::new(200)
             .set_body_json(json!({"access_token":ACCESS, "scope":"user:profile"})),
         ResponseTemplate::new(200).set_body_json(json!({"access_token":""})),

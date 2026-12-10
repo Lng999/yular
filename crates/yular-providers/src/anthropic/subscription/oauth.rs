@@ -83,7 +83,7 @@ struct TokenResponse {
     #[serde(default)]
     refresh_token: Option<Secret>,
     #[serde(default)]
-    expires_in: Option<u64>,
+    expires_in: serde_json::Value,
     #[serde(default)]
     scope: Option<String>,
 }
@@ -163,7 +163,7 @@ async fn post(
             .or_else(|| previous.and_then(|t| t.refresh_token.clone())),
         saved_at: now_unix(),
         // Hermes anthropic_credentials.py:493-497 supplies the 1-hour fallback.
-        expires_in: response.expires_in.unwrap_or(3600),
+        expires_in: access_token_lifetime(&response.expires_in),
         scopes: response
             .scope
             .map(|s| s.split_whitespace().map(str::to_owned).collect())
@@ -179,4 +179,15 @@ async fn post(
         ));
     }
     Ok(tokens)
+}
+
+/// Hermes anthropic_credentials.py:492-497 defaults missing/corrupt expiry
+/// to one hour, so a rotated refresh token is not lost over a bad lifetime.
+/// Store whole seconds conservatively: fractional lifetimes expire earlier.
+fn access_token_lifetime(value: &serde_json::Value) -> u64 {
+    value
+        .as_f64()
+        .filter(|seconds| seconds.is_finite() && (0.0..=10.0 * 365.0 * 86400.0).contains(seconds))
+        .map(|seconds| seconds as u64)
+        .unwrap_or(3600)
 }

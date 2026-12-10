@@ -493,3 +493,47 @@ async fn a_missing_refresh_token_asks_for_login_without_contacting_the_service()
     assert!(error.contains("yular login anthropic"));
     assert!(server.received_requests().await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn rotated_tokens_survive_missing_or_malformed_expiry() {
+    for expiry in [
+        None,
+        Some(Value::Null),
+        Some(json!(REFRESH)),
+        Some(json!(-1)),
+        Some(json!(u64::MAX)),
+        Some(json!(false)),
+    ] {
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = write_credentials(dir.path(), 0);
+        let mut response = json!({"access_token":NEW_ACCESS, "refresh_token":NEW_REFRESH});
+        if let Some(expiry) = expiry {
+            response["expires_in"] = expiry;
+        }
+        answer_token(
+            &server,
+            "refresh_token",
+            ResponseTemplate::new(200).set_body_json(response),
+        )
+        .await;
+        answer_messages(&server, text_response()).await;
+        let provider = provider(&server, &store);
+        drain(&provider).await;
+        drain(&provider).await;
+        let saved = read_credentials(&store);
+        assert_eq!(saved["tokens"]["access_token"], NEW_ACCESS);
+        assert_eq!(saved["tokens"]["refresh_token"], NEW_REFRESH);
+        assert_eq!(saved["tokens"]["expires_in"], 3600);
+        assert_eq!(
+            server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|r| r.url.path() == "/token")
+                .count(),
+            1
+        );
+    }
+}
