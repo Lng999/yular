@@ -90,6 +90,6 @@ Konumlar, örnekler ve kesme ayrıntıları [README'de](../README.tr.md) yer al�
 - **Desteklenen kimlik doğrulama varsayılan olarak kalır.** Anthropic için
   desteklenen yol API anahtarıdır; ChatGPT girişi OpenAI'ın üçüncü taraf
   uygulamalar için belgelediği akışı izler. İsteğe bağlı Claude abonelik yolu,
-  hesap, erişim ve ücretlendirme riskleri CLI'da ve iki README sürümünde
+  hesap, kullanılabilirlik ve ücretlendirme riskleri CLI'da ve iki README sürümünde
   açıklanan, Anthropic tarafından onaylanmayan açık bir istisnadır.
 - **Telemetri yok.**
