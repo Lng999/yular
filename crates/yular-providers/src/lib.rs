@@ -122,3 +122,5 @@ pub enum ProviderError {
     #[error("malformed response from provider: {0}")]
     Protocol(String),
 }
+
+mod sign_in;

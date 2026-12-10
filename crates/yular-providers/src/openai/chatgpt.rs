@@ -16,12 +16,13 @@
 //! - `store`: the files the sign-in is kept in.
 //! - `session`: a stored sign-in in use, refreshed when it expires.
 //! - `request`: how model requests differ on this route.
-//! - `random`: random values for the OAuth exchange and the host ID.
+//! Random values, private file operations and the loopback reader are shared
+//! with the other provider sign-ins in `sign_in`.
 
 mod id_token;
 mod login;
 mod oauth;
-mod random;
+use crate::sign_in::random;
 pub(crate) mod request;
 mod session;
 mod store;
@@ -72,28 +73,7 @@ pub(crate) const DYNAMIC_CLIENT_ID: &str = "dynamic_agent_client";
 /// response ever leaves out `expires_in`.
 pub(crate) const DEFAULT_ACCESS_TOKEN_LIFETIME: u64 = 3600;
 
-/// Describes why a JSON document could not be decoded, without quoting any
-/// of it.
-///
-/// serde_json's own messages quote the values they reject (`invalid type:
-/// string "...", expected u64`), so a token in a field of the wrong type
-/// would end up in the error message. This keeps only the kind of problem
-/// and its position. `what` names the document, such as "the token
-/// response".
-pub(crate) fn json_error(what: &str, err: &serde_json::Error) -> String {
-    use serde_json::error::Category;
-    let problem = match err.classify() {
-        Category::Io => "could not be read",
-        Category::Syntax => "is not valid JSON",
-        Category::Data => "has a field that is missing or has the wrong type",
-        Category::Eof => "ends too early",
-    };
-    format!(
-        "{what} {problem} (line {}, column {})",
-        err.line(),
-        err.column()
-    )
-}
+pub(crate) use crate::sign_in::json_error;
 
 /// The production issuer, which hosts the sign-in endpoints.
 const PRODUCTION_ISSUER: &str = "https://auth.openai.com";
