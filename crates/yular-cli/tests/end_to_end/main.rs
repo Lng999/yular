@@ -7,6 +7,9 @@
 #![cfg(debug_assertions)]
 
 mod anthropic;
+#[path = "../../../yular-providers/tests/support/claude_sign_in.rs"]
+mod claude_sign_in;
+mod claude_subscription;
 // The sign-in tests point the binary at a mock through test variables that
 // only a debug build reads.
 #[cfg(debug_assertions)]
