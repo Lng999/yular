@@ -25,6 +25,16 @@ aşama başlamaz.
   hâlâ doğrulanmayanlar: Anthropic API'si, OpenAI'ın API anahtarıyla
   kullanımı ve Linux ya da Windows'ta herhangi bir canlı çalıştırma. Bunlar
   yalnızca sahte sunuculara karşı yapılan testlerle sınanıyor.
+- **Claude abonelik girişi, Anthropic'in onaylamadığı bir seçenek olarak uygulandı.**
+  `yular login anthropic`, yular'ın kendi OAuth girişini ve kimlik bilgilerini
+  kullanır; yenileme, çıkış, API anahtarı önceliği ve yerel sahte sunucu testleri
+  vardır. Anthropic'in koşulları abonelikle girişi kendi uygulamalarıyla sınırlar;
+  bu yol koşulları ihlal edebilir, hesabın sınırlandırılmasına veya askıya
+  alınmasına yol açabilir. Anthropic istediği anda engelleyebilir; istekler
+  ücretli ek kullanım olarak faturalandırılabilir. Desteklenen yol API
+  anahtarıdır. Canlı Claude girişi veya isteği denenmedi; gerçek kabul ve
+  ücretlendirme doğrulanmadı. Testler macOS'te çalıştı; Linux/Windows'ta
+  çalıştırma doğrulanmadı. Ayrıntılar [README'de](../README.tr.md#claude-aboneliğiyle-kullanım-anthropic-tarafından-onaylanmıyor).
 - **2. aşama uygulandı.** CLI, serileştirilebilir komut/olay protokolüyle
   oturum aktörüne bağlanıyor. Geçmiş ve tur özetleri SQLite'a kaydediliyor;
   kapatılan oturum aynı sistem istemiyle devam ediyor. İzin kuralları,
@@ -77,7 +87,9 @@ Konumlar, örnekler ve kesme ayrıntıları [README'de](../README.tr.md) yer al�
   aynı protokolün istemcisidir.
 - **Alt ajanlar modelini her zaman açıkça belirtir.** Hiçbir şey sessizce en
   pahalı modeli devralmaz.
-- **Kimlik doğrulama yalnızca sağlayıcının resmi olarak desteklediği akışları
-  kullanır.** API anahtarı her zaman çalışır; hesapla giriş, yalnızca sağlayıcı
-  üçüncü taraf araçlara izin veriyorsa eklenir.
+- **Desteklenen kimlik doğrulama varsayılan olarak kalır.** Anthropic için
+  desteklenen yol API anahtarıdır; ChatGPT girişi OpenAI'ın üçüncü taraf
+  uygulamalar için belgelediği akışı izler. İsteğe bağlı Claude abonelik yolu,
+  hesap, kullanılabilirlik ve ücretlendirme riskleri CLI'da ve iki README sürümünde
+  açıklanan, Anthropic tarafından onaylanmayan açık bir istisnadır.
 - **Telemetri yok.**

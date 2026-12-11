@@ -22,6 +22,9 @@ odaklı tutar.
   (Responses API); ikisi de yanıtı akış hâlinde alır.
 - **ChatGPT aboneliğiyle OpenAI:** API anahtarı yerine ChatGPT Plus ya da Pro
   hesabınızla giriş yapabilirsiniz ([aşağıya bakın](#api-anahtarı-yerine-chatgpt-aboneliği)).
+- **Claude Pro / Max ile giriş (Anthropic tarafından onaylanmıyor):**
+  `yular login anthropic` isteğe bağlı abonelik yolunu açar
+  ([riskler ve sınırlar aşağıda](#claude-aboneliğiyle-kullanım-anthropic-tarafından-onaylanmıyor)).
 - **Dört araç:** dosya okuma (`read`), dosya yazma (`write`), dosyanın bir
   kısmını değiştirme (`edit`) ve komut çalıştırma (`shell`; macOS ve Linux'ta
   bash ya da sh, Windows'ta PowerShell).
@@ -78,10 +81,11 @@ yeniden çalıştırın.
 | `ANTHROPIC_BASE_URL` | `https://api.anthropic.com` yerine kullanılacak başka bir sunucu, örneğin bir proxy |
 | `OPENAI_BASE_URL` | `https://api.openai.com` yerine kullanılacak başka bir sunucu; sonda `/v1` olması sorun değil |
 
-`--provider` verilmezse yular, `ANTHROPIC_API_KEY` tanımlıysa Anthropic'i,
-`OPENAI_API_KEY` tanımlıysa OpenAI'ı, hiçbiri yoksa kayıtlı ChatGPT girişiyle
-OpenAI'ı kullanır. yular hiçbir anahtarı yazdırmaz; bir sunucu anahtarı hata
-mesajında geri gönderse bile onu mesajdan çıkarır.
+`--provider` verilmezse yular sırasıyla `ANTHROPIC_API_KEY`,
+`OPENAI_API_KEY`, kayıtlı ChatGPT girişi, sonra kayıtlı Claude abonelik girişini
+kullanır. Sağlayıcı açıkça seçildiğinde o sağlayıcının API anahtarı girişe göre
+önceliklidir. yular anahtarı yazdırmaz; sunucunun hata mesajında geri
+vermesi halinde de mesajdan çıkarır.
 
 ### Seçenekler
 
@@ -108,6 +112,9 @@ istem başarısız olduysa ya da yular başlayamadıysa 0'dan farklıdır.
 | `yular login openai` | ChatGPT aboneliğinizi kullanmak için ChatGPT ile giriş yapar |
 | `yular logout openai` | Çıkış yapar: kayıtlı token'ları iptal edip siler |
 | `yular logout openai --forget` | yular'ın hesabınızdaki kaydını da unutur |
+| `yular login anthropic` | Anthropic'in onaylamadığı yoldan Claude Pro / Max ile giriş yapar |
+| `yular login anthropic --paste-code` | Konsol yönlendirmesini kullanır; yetkilendirme kodu ekrana yansıtılmadan yapıştırılır |
+| `yular logout anthropic` | yular'ın Claude token'larını siler; sunucu tarafında iptal sunulmaz |
 | `yular auth` | Hangi kimlik bilgilerinin hazır olduğunu, hiçbir gizli bilgiyi göstermeden listeler |
 | `yular sessions [--all]` | Bu dizinin ya da bütün dizinlerin kayıtlı oturumlarını listeler |
 
@@ -288,7 +295,67 @@ gerçek bir ChatGPT hesabıyla giriş yaptı ve bu girişle gerçek bir görevi
 tamamladı. Linux ve Windows'ta giriş şimdiye kadar yalnızca OpenAI'ın
 sunucularını taklit eden yerel sahte sunuculara karşı test edildi.
 
-Claude aboneliğiyle giriş sunulmuyor; Anthropic API anahtarıyla kullanılır.
+### Claude aboneliğiyle kullanım (Anthropic tarafından onaylanmıyor)
+
+`yular login anthropic`, ayrı bir Claude Pro / Max girişi için tarayıcınızı
+açar. Bu yol **Anthropic tarafından onaylanmıyor**. Anthropic'in koşulları
+abonelikle girişi kendi uygulamalarıyla sınırlar; yular üzerinden kullanmak
+bu koşulları ihlal edebilir ve hesabınızın sınırlandırılmasına veya askıya
+alınmasına yol açabilir. Anthropic bu yolu istediği anda engelleyebilir.
+İstekler **abonelik limitinden düşmek yerine ücretli ek kullanım olarak
+faturalandırılabilir**; incelenen uygulamalar geçerli aboneliklerde bile
+faturalandırma biçiminde ret yanıtları bildiriyor. Girişin başarılı olması,
+isteklerin nasıl ücretlendirileceğini kanıtlamaz. **Desteklenen yol Anthropic
+API anahtarıdır.**
+
+```sh
+yular login anthropic
+yular auth
+yular --provider anthropic "hatayı düzelt"
+yular logout anthropic
+```
+
+Tarayıcı `http://localhost:54545/callback` adresine döner; yalnızca port
+meşgulse başka bir port seçilir. yular kullanılabilen iki geri dönüş adres
+ailesini de ayırır. Aynı bilgisayardaki tarayıcıyı kullanın; uzaktaki tarayıcı
+için geri dönüş adresinin yönlendirilmesi gerekir. Yerel tarayıcı yoksa veya
+geri dönüş kabul edilmiyorsa `yular login anthropic --paste-code` çalıştırın.
+Yazdırılan adresi bir tarayıcıda açıp dönen `code#state` değerini yular'a
+yapıştırın. Terminal girdisi gizlenir; yapıştırılan değer yazdırılmaz. Bu kip,
+yerel dinleyici yerine konsol yönlendirmesini kullanır. `login` ve `logout`
+komutlarında sağlayıcı adı zorunludur.
+
+- **Öncelik ve modeller.** `ANTHROPIC_API_KEY` ayarlıysa bu girişten önce
+  kullanılır; yular girişten sonra bunu söyler. Abonelikte varsayılan model,
+  omp'nin varsayılanını izleyen `claude-opus-5-5`'tir; hesabınızın modele
+  erişimi olmalıdır. `ANTHROPIC_BASE_URL` yalnızca API anahtarı yoluna uygulanır.
+- **Saklama ve yenileme.** Token'lar yular'ın kendi yapılandırma dizininde,
+  ChatGPT kimlik bilgileri dosyasının yanında `anthropic-subscription.json`
+  içinde tutulur. Yazma atomiktir; ChatGPT girişinde olduğu gibi macOS/Linux'ta
+  dosyayı yalnız sahibi okuyabilir, Windows'ta dizinin izinleri devralınır.
+  yular Claude Code'un dosyalarını veya Keychain kimlik bilgilerini hiçbir
+  zaman okumaz, kopyalamaz ya da değiştirmez. Süresi dolmak üzere olan token'lar
+  süreçler arasında ortak kilitle yenilenir. Geçici yenileme hataları bir
+  sonraki istekte tekrar denenir. Yenileme token'ı reddedilirse yeniden
+  `yular login anthropic` çalıştırmanız istenir; başka terminaldeki yeni giriş
+  çalışan oturumun da devam etmesini sağlar.
+- **Çıkış.** Çıkış yular'ın Claude kimlik bilgileri dosyasını tamamen siler;
+  bu sağlayıcıda `--forget` aynı etkiye sahiptir. İki referans akış da bir
+  iptal uç noktası vermediğinden yular sunucu tarafında iptal yapıldığını
+  iddia etmez.
+- **İstek uyumluluğu.** Bu yol referans istemcilerin başlıklarını ve başa
+  bir kimlik bloğu ekler; araç adlarını yalnızca aktarım sırasında eşler.
+  yular'ın sistem isteminin tamamı ve `AGENTS.md` / `CLAUDE.md` talimatları
+  değiştirilmeden bu bloktan sonra gelir. API anahtarı yolunun mevcut istek
+  biçimi korunur.
+
+**Canlı hizmetle denenmedi.** Claude ile giriş, token yenileme, model isteği,
+kullanım sorgusu veya faturalandırma kontrolü yapılmadı. Yerel sahte sunucu
+testleri tarayıcı gidiş dönüşünü, saklamayı, eşzamanlı yenilemeyi, çıkışı,
+istek biçimini, API anahtarı önceliğini ve hata mesajlarını kapsar. Kontroller
+macOS'te çalıştırıldı; Linux ve Windows'ta çalıştırma henüz doğrulanmadı.
+Gerçek hizmetin kabulü, model erişimi ve kullanımın abonelik limitine mi yoksa
+ücretli ek kullanıma mı yansıyacağı doğrulanmadı.
 
 ### Örnek oturum
 

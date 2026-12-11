@@ -21,7 +21,7 @@ use yular_protocol::{ApprovalDecision, Command as SessionCommand, Event, EventEn
 use yular_tools::builtin_tools;
 
 use crate::approval::{LineSource, StdinLines, TerminalApprover};
-use crate::args::{Args, Command};
+use crate::args::{Args, Command, SignInProvider};
 use crate::output::Printer;
 use crate::setup::{
     CredentialKind, Credentials, Environment, ProviderKind, StoredSignIn, build_provider,
@@ -38,8 +38,26 @@ async fn main() -> ExitCode {
 async fn run(args: Args, printer: Arc<Printer>) -> ExitCode {
     let env = Environment::from_process();
     match &args.command {
-        Some(Command::Login { .. }) => return auth::login(&env, &printer).await,
-        Some(Command::Logout { forget, .. }) => return auth::logout(&env, *forget, &printer).await,
+        Some(Command::Login {
+            provider,
+            paste_code,
+        }) => {
+            return match provider {
+                SignInProvider::OpenAi if *paste_code => {
+                    fail(&printer, text::PASTE_CODE_ANTHROPIC_ONLY)
+                }
+                SignInProvider::OpenAi => auth::login(&env, &printer).await,
+                SignInProvider::Anthropic => {
+                    auth::login_anthropic(&env, &printer, *paste_code).await
+                }
+            };
+        }
+        Some(Command::Logout { provider, forget }) => {
+            return match provider {
+                SignInProvider::OpenAi => auth::logout(&env, *forget, &printer).await,
+                SignInProvider::Anthropic => auth::logout_anthropic(&env, &printer).await,
+            };
+        }
         Some(Command::Auth) => return auth::status(&env, &printer),
         _ => {}
     }
@@ -107,7 +125,8 @@ async fn run(args: Args, printer: Arc<Printer>) -> ExitCode {
     };
     let credential_store = credential_store(&env);
     let sign_in = StoredSignIn::load(credential_store.as_ref(), sign_in_endpoints(&env));
-    let choice = match choose_provider(requested_provider, &env, &sign_in) {
+    let subscription = setup::StoredSubscription::load(&env);
+    let choice = match choose_provider(requested_provider, &env, &sign_in, &subscription) {
         Ok(choice) => choice,
         Err(error) => return fail(&printer, &text::setup_error(&error)),
     };
@@ -142,6 +161,9 @@ async fn run(args: Args, printer: Arc<Printer>) -> ExitCode {
         printer.line(&text::using_chatgpt_plan(sign_in.email()));
     }
 
+    if let Credentials::ClaudeSignIn(_) = &choice.credentials {
+        printer.line(text::USING_CLAUDE_SUBSCRIPTION);
+    }
     let terminal = std::io::stdin().is_terminal();
     let input: Arc<dyn LineSource> = Arc::new(StdinLines::new());
     let client = Client {

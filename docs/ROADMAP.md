@@ -24,6 +24,15 @@ The first public release, v0.1, covers stages 0 to 5.
   Still not verified live: the Anthropic API, the OpenAI API-key path, and any
   live run on Linux or Windows; those are covered only by tests against mock
   servers.
+- **Claude subscription sign-in is implemented as an unsanctioned option.**
+  `yular login anthropic` uses yular's own OAuth login and credentials, with
+  refresh, logout, API-key precedence and local mock coverage. Anthropic's
+  terms restrict subscription sign-in to its own apps; using this route may
+  break those terms and can get the account limited or suspended. Anthropic
+  can block it at any time, and requests may incur paid extra usage. API keys
+  remain the supported route. No Claude sign-in or request was tried live;
+  actual acceptance and billing remain unverified. Tests ran on macOS;
+  Linux/Windows execution remains unverified. See the [README](../README.md#using-a-claude-subscription-unsanctioned).
 - **Stage 2 is implemented.** The CLI speaks the serializable command/event
   protocol to a session actor. History and turn summaries are saved to SQLite;
   a closed session resumes with the identical prompt. Permission rules,
@@ -75,7 +84,9 @@ Resumed sessions retain the original stored prompt. See the
   front end is a client of the same protocol.
 - **Sub-agents always name their model.** Nothing silently inherits the most
   expensive one.
-- **Authentication uses only flows a provider officially supports.** API keys
-  always work; account sign-in is added only where the provider permits it for
-  third-party tools.
+- **Supported authentication remains the default.** API keys are the supported
+  Anthropic route, and ChatGPT sign-in follows OpenAI's documented flow for
+  third-party apps. The optional Claude subscription route is an explicit,
+  unsanctioned exception with account, availability and billing risks explained
+  in the CLI and both README versions.
 - **No telemetry.**
