@@ -39,12 +39,16 @@
 //!   send fails, call [`App::session_closed`].
 //! - [`Effect::Open`] `{ request, close_current }`: if `close_current`, first
 //!   stop forwarding the current session's events, send `Command::Shutdown`,
-//!   await `handle.closed()` and drop the handle and its subscription. Then
-//!   run `host.open(request)`. On `Ok(opened)`, split it with
-//!   [`Opened::into_parts`], keep and subscribe to the new handle, and give
-//!   the view to [`App::open_finished`]`(Ok(view))`; on `Err(e)`, call
-//!   [`App::open_finished`]`(Err(e))`. The app asks for at most one open at
-//!   a time.
+//!   await `handle.closed()` and drop the handle and its subscription. The
+//!   wait is bounded (a tool call that ignores being stopped would otherwise
+//!   hold the interface forever); a session that has not closed by then is
+//!   left to finish on its own, and until it has, opening that same saved
+//!   session again fails with an error instead (two running sessions would
+//!   both write to it). Then run `host.open(request)`. On `Ok(opened)`,
+//!   split it with [`Opened::into_parts`], keep and subscribe to the new
+//!   handle, and give the view to [`App::open_finished`]`(Ok(view))`; on
+//!   `Err(e)`, call [`App::open_finished`]`(Err(e))`. The app asks for at
+//!   most one open at a time.
 //! - [`Effect::ListSessions`] `{ all }`: `host.sessions(all)`, then
 //!   [`App::sessions_listed`]`(result, now_ms)` with the wall-clock time in
 //!   milliseconds since the Unix epoch (for "5m ago").
@@ -65,8 +69,9 @@
 //! - [`Effect::ClearScreen`]: clear the screen and the scrollback if the
 //!   terminal allows it, then redraw the live area (Ctrl+L).
 //! - [`Effect::Exit`]: render one last frame (it holds the "resume with"
-//!   line), then shut the session down (`Command::Shutdown`, await
-//!   `closed()`), restore the terminal and return.
+//!   line, for a session that is saved), then shut the session down
+//!   (`Command::Shutdown`, await `closed()` for a bounded time, as above),
+//!   restore the terminal and return.
 //!
 //! At most one of open, list, login and logout runs at a time; the app does
 //! not ask for another until the first has been answered or cancelled. Auth
@@ -123,7 +128,8 @@ use yular_protocol::{
 use crate::editor::Editor;
 use crate::frame::Frame;
 use crate::host::{
-    AuthProvider, HostError, OpenRequest, OpenTarget, SessionSummary, SessionView, StartupView,
+    AuthProvider, HostError, HostErrorKind, OpenRequest, OpenTarget, SessionSummary, SessionView,
+    StartupView,
 };
 use crate::i18n::{Language, Text};
 use crate::input::{Input, Key, KeyCode};
@@ -193,6 +199,7 @@ struct Session {
     credential: String,
     cwd: String,
     message_count: u64,
+    resumable: bool,
 }
 
 impl Session {
@@ -489,7 +496,9 @@ impl App {
                         .fill(Text::ErrorLine, &[("message", &error.message)]),
                     Tone::Danger,
                 );
-                app.note(Text::StartHint, Tone::Muted);
+                if error.kind == HostErrorKind::SignInNeeded {
+                    app.note(Text::StartHint, Tone::Muted);
+                }
             }
         }
         app
@@ -782,7 +791,8 @@ impl App {
     }
 
     fn exit(&mut self) {
-        if let Some(session) = &self.session {
+        // A session kept only in memory is gone once yular exits.
+        if let Some(session) = self.session.as_ref().filter(|session| session.resumable) {
             let text = self
                 .language
                 .fill(Text::ResumeHint, &[("id", session.short_id())]);
@@ -921,7 +931,12 @@ impl App {
         let mut lines = vec![language.fill(Text::StatusVersion, &[("version", &self.version)])];
         match &self.session {
             Some(session) => {
-                lines.push(language.fill(Text::StatusSession, &[("id", session.id.as_str())]));
+                let key = if session.resumable {
+                    Text::StatusSession
+                } else {
+                    Text::StatusSessionUnsaved
+                };
+                lines.push(language.fill(key, &[("id", session.id.as_str())]));
                 lines.push(language.fill(Text::StatusModel, &[("model", &session.model)]));
                 lines.push(language.fill(Text::StatusProvider, &[("provider", &session.provider)]));
                 lines.push(language.fill(
@@ -1429,7 +1444,7 @@ impl App {
                         .language
                         .fill(Text::PreviousSession, &[("id", short_id(&previous))]);
                     self.note_text(text, Tone::Muted);
-                } else {
+                } else if error.kind == HostErrorKind::SignInNeeded {
                     self.note(Text::StartHint, Tone::Muted);
                 }
             }
@@ -1453,6 +1468,7 @@ impl App {
             credential: view.credential,
             cwd: view.cwd,
             message_count: view.message_count,
+            resumable: view.resumable,
         };
         if announce {
             let id = session.short_id().to_owned();

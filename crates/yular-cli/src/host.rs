@@ -23,8 +23,8 @@ use crate::output::Printer;
 use crate::sessions::{self, Selection};
 use crate::settings::{LANGUAGES, Settings};
 use crate::setup::{
-    CredentialKind, Credentials, Environment, ProviderKind, StoredSignIn, StoredSubscription,
-    build_provider, choose_provider, credential_store, sign_in_endpoints,
+    CredentialKind, Credentials, Environment, ProviderKind, SetupError, StoredSignIn,
+    StoredSubscription, build_provider, choose_provider, credential_store, sign_in_endpoints,
 };
 use crate::{auth, text};
 
@@ -99,6 +99,43 @@ pub struct Opened {
     pub history: Vec<Message>,
 }
 
+/// Why a session could not be opened. Either way the message is ready to
+/// show, worded exactly as the line mode prints it; the kind lets the
+/// terminal interface suggest signing in only where that is the way out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenError {
+    /// There are no credentials, or none for the provider asked for.
+    NoCredentials(String),
+    /// Anything else.
+    Other(String),
+}
+
+impl OpenError {
+    /// The message, as the line mode prints it.
+    pub fn into_message(self) -> String {
+        match self {
+            OpenError::NoCredentials(message) | OpenError::Other(message) => message,
+        }
+    }
+
+    /// The error for a provider that could not be chosen.
+    fn setup(error: &SetupError) -> Self {
+        let message = text::setup_error(error);
+        match error {
+            SetupError::NoApiKey | SetupError::MissingApiKey(_) => {
+                OpenError::NoCredentials(message)
+            }
+            _ => OpenError::Other(message),
+        }
+    }
+}
+
+impl From<String> for OpenError {
+    fn from(message: String) -> Self {
+        OpenError::Other(message)
+    }
+}
+
 /// Who is opening the session; the two differ in what they need.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Front {
@@ -155,6 +192,7 @@ impl CliHost {
             Front::Lines,
         )
         .await
+        .map_err(OpenError::into_message)
     }
 
     /// Opens the session the command line asks for, for the terminal
@@ -163,7 +201,7 @@ impl CliHost {
     /// as in the line mode, except that switching a saved session to another
     /// provider without `--model` picks that provider's default model, as
     /// `/provider` does.
-    pub async fn open_startup(&self, args: &Args) -> Result<Opened, String> {
+    pub async fn open_startup(&self, args: &Args) -> Result<Opened, OpenError> {
         let (open, record) =
             sessions::select(self.setup.store.clone(), args, &self.setup.cwd).await?;
         self.open_found(
@@ -185,13 +223,13 @@ impl CliHost {
         provider: Option<ProviderKind>,
         model: Option<String>,
         front: Front,
-    ) -> Result<Opened, String> {
+    ) -> Result<Opened, OpenError> {
         let requested = match (provider, record.as_ref()) {
             (Some(kind), _) => Some(kind),
             (None, Some(record)) => Some(match record.provider.as_str() {
                 "anthropic" => ProviderKind::Anthropic,
                 "openai" => ProviderKind::OpenAi,
-                _ => return Err(text::UNKNOWN_PROVIDER.to_owned()),
+                _ => return Err(OpenError::Other(text::UNKNOWN_PROVIDER.to_owned())),
             }),
             (None, None) => None,
         };
@@ -202,7 +240,7 @@ impl CliHost {
         let sign_in = StoredSignIn::load(credential_store.as_ref(), sign_in_endpoints(env));
         let subscription = StoredSubscription::load(env);
         let choice = choose_provider(requested, env, &sign_in, &subscription)
-            .map_err(|error| text::setup_error(&error))?;
+            .map_err(|error| OpenError::setup(&error))?;
         let provider = build_provider(&choice);
         // The core keeps a saved session's model only for its own provider,
         // and refuses a provider change without a model.
@@ -255,7 +293,7 @@ impl CliHost {
 impl CliHost {
     /// Opens a session for the terminal interface. The error is ready to
     /// show, worded exactly as the line mode words it.
-    pub async fn open(&self, request: OpenRequest) -> Result<Opened, String> {
+    pub async fn open(&self, request: OpenRequest) -> Result<Opened, OpenError> {
         let new = request.target == OpenTarget::New;
         let selection = match request.target {
             OpenTarget::New => Selection::New,
@@ -617,7 +655,7 @@ mod tests {
             .err()
             .unwrap();
         let expected = fixture.store.resolve_id("zz").unwrap_err();
-        assert_eq!(error, text::start_error(expected));
+        assert_eq!(error, OpenError::Other(text::start_error(expected)));
     }
 
     #[cfg(debug_assertions)]
@@ -632,7 +670,35 @@ mod tests {
             .unwrap();
         assert_eq!(
             error,
-            text::setup_error(&crate::setup::SetupError::NoApiKey)
+            OpenError::NoCredentials(text::setup_error(&SetupError::NoApiKey))
+        );
+        // The line mode prints the same words.
+        let args = Args::parse_from(["yular"]);
+        assert_eq!(
+            fixture.host.open_line_mode(&args).await.err().unwrap(),
+            text::setup_error(&SetupError::NoApiKey)
+        );
+    }
+
+    #[test]
+    fn only_missing_credentials_are_told_apart_from_other_failures() {
+        assert_eq!(
+            OpenError::setup(&SetupError::NoApiKey),
+            OpenError::NoCredentials(text::setup_error(&SetupError::NoApiKey))
+        );
+        let missing = SetupError::MissingApiKey(ProviderKind::OpenAi);
+        assert_eq!(
+            OpenError::setup(&missing),
+            OpenError::NoCredentials(text::setup_error(&missing))
+        );
+        let other = SetupError::SignInNotUsable;
+        assert_eq!(
+            OpenError::setup(&other),
+            OpenError::Other(text::setup_error(&other))
+        );
+        assert_eq!(
+            OpenError::from("error: x".to_owned()).into_message(),
+            "error: x"
         );
     }
 

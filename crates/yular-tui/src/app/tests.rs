@@ -30,6 +30,7 @@ fn view(n: u32) -> SessionView {
         warnings: Vec::new(),
         history: Vec::new(),
         notice: None,
+        resumable: true,
     }
 }
 
@@ -1243,7 +1244,7 @@ fn logout_reopens_a_session_that_used_the_provider() {
 
 #[test]
 fn starting_without_a_session_then_signing_in_opens_one() {
-    let mut harness = Harness::new(Err(HostError::new("no credentials found")));
+    let mut harness = Harness::new(Err(HostError::sign_in_needed("no credentials found")));
     let text = harness.committed_text();
     assert!(text.contains("no session — sign in with /login"), "{text}");
     assert!(text.contains("Error: no credentials found"));
@@ -1331,6 +1332,78 @@ fn exit_prints_how_to_resume() {
     let mut harness = Harness::session();
     assert_eq!(harness.submit("/quit"), [Effect::Exit]);
     assert!(harness.committed_text().contains("yular --resume 00000001"));
+}
+
+#[test]
+fn exiting_a_session_that_is_not_saved_prints_no_way_to_resume_it() {
+    let mut harness = Harness::new(Ok(SessionView {
+        resumable: false,
+        ..view(1)
+    }));
+    assert_eq!(harness.submit("/exit"), [Effect::Exit]);
+    let text = harness.committed_text();
+    assert!(!text.contains("--resume"), "{text}");
+}
+
+#[test]
+fn status_says_when_the_session_is_not_saved() {
+    let mut harness = Harness::new(Ok(SessionView {
+        resumable: false,
+        ..view(1)
+    }));
+    harness.submit("/status");
+    let text = harness.committed_text();
+    assert!(
+        text.contains("Session: 0192f0c4-6b1e-7c3a-9d2f-000000000001 (not saved"),
+        "{text}"
+    );
+
+    let mut harness = Harness::session();
+    harness.submit("/status");
+    let text = harness.committed_text();
+    assert!(!text.contains("not saved"), "{text}");
+}
+
+#[test]
+fn a_startup_failure_signing_in_would_not_fix_shows_no_sign_in_hint() {
+    let harness = Harness::new(Err(HostError::new("no session matches yokboyle")));
+    let text = harness.committed_text();
+    assert!(
+        text.contains("Error: no session matches yokboyle"),
+        "{text}"
+    );
+    assert!(!text.contains(Language::En.text(Text::StartHint)), "{text}");
+
+    let harness = Harness::new(Err(HostError::sign_in_needed("no credentials found")));
+    assert!(
+        harness
+            .committed_text()
+            .contains(Language::En.text(Text::StartHint))
+    );
+}
+
+#[test]
+fn a_failed_open_without_a_session_hints_at_signing_in_only_when_that_fixes_it() {
+    let mut harness = Harness::new(Err(HostError::new("no session matches x")));
+    harness.submit("/resume ab12");
+    harness
+        .app
+        .open_finished(Err(HostError::new("no session matches ab12")));
+    harness.render();
+    let text = harness.committed_text();
+    assert!(text.contains("Could not open the session: no session matches ab12"));
+    assert!(!text.contains(Language::En.text(Text::StartHint)), "{text}");
+
+    harness.submit("/new");
+    harness
+        .app
+        .open_finished(Err(HostError::sign_in_needed("no credentials")));
+    harness.render();
+    assert!(
+        harness
+            .committed_text()
+            .contains(Language::En.text(Text::StartHint))
+    );
 }
 
 // --- Resumed history ------------------------------------------------------------------

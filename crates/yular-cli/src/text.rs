@@ -645,7 +645,7 @@ pub fn agent_error(error: &ErrorInfo, credentials: impl Into<CredentialKind>) ->
     format!("error: {message}")
 }
 
-/// The same as [`provider_error`], for requests made with a ChatGPT
+/// The same as [`provider_error_message`], for requests made with a ChatGPT
 /// sign-in. The differences: authentication means the sign-in, usage limits
 /// point to ChatGPT's usage settings, and there is no base URL to check.
 fn sign_in_provider_error(error: &ProviderError) -> String {

@@ -14,7 +14,8 @@ use async_trait::async_trait;
 use tokio::sync::mpsc;
 use yular_tui::Language;
 use yular_tui::host::{
-    AuthProvider, HostError, OpenRequest, OpenTarget, Opened, SessionSummary, Startup,
+    AuthProvider, HostError, HostErrorKind, OpenRequest, OpenTarget, Opened, SessionSummary,
+    Startup,
 };
 
 use crate::args::{Args, SignInProvider};
@@ -35,11 +36,13 @@ pub fn wanted(args: &Args, interactive: bool) -> bool {
 /// may fail (typically: no credentials yet); the interface starts anyway and
 /// says why, so the user can sign in with `/login`.
 pub async fn run(host: CliHost, args: &Args, printer: &Printer) -> ExitCode {
+    // An `--ephemeral` session lives in memory and is gone once yular exits.
+    let resumable = !args.ephemeral;
     let initial = host
         .open_startup(args)
         .await
-        .map(for_display)
-        .map_err(host_error);
+        .map(|opened| for_display(opened, resumable))
+        .map_err(open_error);
     let language = host
         .language()
         .and_then(|code| Language::from_code(&code))
@@ -57,7 +60,7 @@ pub async fn run(host: CliHost, args: &Args, printer: &Printer) -> ExitCode {
         initial,
         notices,
     };
-    let host: Arc<dyn yular_tui::Host> = Arc::new(Interface { host });
+    let host: Arc<dyn yular_tui::Host> = Arc::new(Interface { host, resumable });
     match yular_tui::run(host, startup).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -71,6 +74,8 @@ pub async fn run(host: CliHost, args: &Args, printer: &Printer) -> ExitCode {
 /// [`CliHost`] as the interface sees it.
 struct Interface {
     host: CliHost,
+    /// Whether the sessions it opens are saved (not `--ephemeral`).
+    resumable: bool,
 }
 
 #[async_trait]
@@ -88,8 +93,8 @@ impl yular_tui::Host for Interface {
         self.host
             .open(request)
             .await
-            .map(for_display)
-            .map_err(host_error)
+            .map(|opened| for_display(opened, self.resumable))
+            .map_err(open_error)
     }
 
     async fn sessions(&self, all: bool) -> Result<Vec<SessionSummary>, HostError> {
@@ -145,7 +150,7 @@ impl yular_tui::Host for Interface {
 /// The opened session with what the interface shows about it: the
 /// credentials as a label, and the session's directory (a resumed session
 /// keeps its own) with the home directory as `~`.
-fn for_display(opened: host::Opened) -> Opened {
+fn for_display(opened: host::Opened, resumable: bool) -> Opened {
     let credential = text::credential_label(opened.credentials, opened.account.as_deref());
     let cwd = text::display_path(&opened.session.info().cwd);
     Opened {
@@ -154,6 +159,7 @@ fn for_display(opened: host::Opened) -> Opened {
         cwd,
         history: opened.history,
         notice: opened.notice,
+        resumable,
     }
 }
 
@@ -164,6 +170,19 @@ fn host_error(message: String) -> HostError {
     match message.strip_prefix("error: ") {
         Some(rest) => HostError::new(rest),
         None => HostError::new(message),
+    }
+}
+
+/// An opening error as the interface shows it: as [`host_error`], and marked
+/// as one that signing in fixes when it is.
+fn open_error(error: host::OpenError) -> HostError {
+    let kind = match error {
+        host::OpenError::NoCredentials(_) => HostErrorKind::SignInNeeded,
+        host::OpenError::Other(_) => HostErrorKind::Other,
+    };
+    HostError {
+        kind,
+        ..host_error(error.into_message())
     }
 }
 
@@ -358,6 +377,10 @@ mod tests {
     }
 
     fn fixture(pairs: &[(&str, &str)]) -> Fixture {
+        fixture_with(pairs, true)
+    }
+
+    fn fixture_with(pairs: &[(&str, &str)], resumable: bool) -> Fixture {
         let temp = tempfile::tempdir().unwrap();
         let project = temp.path().join("project");
         std::fs::create_dir(&project).unwrap();
@@ -387,7 +410,7 @@ mod tests {
             _temp: temp,
             cwd,
             store,
-            interface: Interface { host },
+            interface: Interface { host, resumable },
         }
     }
 
@@ -416,8 +439,18 @@ mod tests {
         assert_eq!(opened.notice, None);
         let (handle, view) = opened.into_parts();
         assert_eq!(view.provider, "openai");
+        assert!(view.resumable);
         handle.send(Command::Shutdown).unwrap();
         handle.closed().await;
+    }
+
+    #[tokio::test]
+    async fn an_ephemeral_session_is_opened_as_one_that_cannot_be_resumed() {
+        let fixture = fixture_with(&[("OPENAI_API_KEY", "o-key")], false);
+        let opened = fixture.interface.open(new_session()).await.unwrap();
+        assert!(!opened.resumable);
+        opened.session.send(Command::Shutdown).unwrap();
+        opened.session.closed().await;
     }
 
     #[tokio::test]
@@ -452,6 +485,31 @@ mod tests {
         let error = fixture.interface.open(new_session()).await.err().unwrap();
         let line_mode = text::setup_error(&crate::setup::SetupError::NoApiKey);
         assert_eq!(format!("error: {}", error.message), line_mode);
+        assert_eq!(error.kind, HostErrorKind::SignInNeeded);
+    }
+
+    #[tokio::test]
+    async fn a_session_that_matches_nothing_is_not_an_error_signing_in_fixes() {
+        let fixture = fixture(&[("OPENAI_API_KEY", "o-key")]);
+        let error = fixture
+            .interface
+            .open(OpenRequest {
+                target: OpenTarget::Resume("zzzz".into()),
+                ..new_session()
+            })
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.kind, HostErrorKind::Other);
+        assert!(!error.message.starts_with("error: "), "{}", error.message);
+    }
+
+    #[test]
+    fn opening_errors_keep_their_words_and_say_whether_signing_in_fixes_them() {
+        let error = open_error(host::OpenError::NoCredentials("error: no key".into()));
+        assert_eq!(error, HostError::sign_in_needed("no key"));
+        let error = open_error(host::OpenError::Other("error: no session matches".into()));
+        assert_eq!(error, HostError::new("no session matches"));
     }
 
     #[cfg(debug_assertions)]

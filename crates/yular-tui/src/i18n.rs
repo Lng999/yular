@@ -354,6 +354,10 @@ catalog! {
     // --- /status -----------------------------------------------------------------
     StatusVersion { en: "Version: {version}", tr: "Sürüm: {version}" }
     StatusSession { en: "Session: {id}", tr: "Oturum: {id}" }
+    StatusSessionUnsaved {
+        en: "Session: {id} (not saved; it ends when yular exits)",
+        tr: "Oturum: {id} (kaydedilmiyor; yular kapanınca sona erer)"
+    }
     StatusNoSession { en: "Session: none", tr: "Oturum: yok" }
     StatusModel { en: "Model: {model}", tr: "Model: {model}" }
     StatusProvider { en: "Provider: {provider}", tr: "Sağlayıcı: {provider}" }
@@ -387,6 +391,10 @@ catalog! {
         tr: "Oturum {id} yeniden açıldı · {model} · {credential}"
     }
     SessionAlreadyOpen { en: "That session is already open.", tr: "Bu oturum zaten açık." }
+    SessionStillClosing {
+        en: "it has not finished closing (a tool call may still be running). Try again in a moment.",
+        tr: "henüz kapanmadı (bir araç çağrısı hâlâ çalışıyor olabilir). Biraz sonra tekrar deneyin."
+    }
     OpenFailed { en: "Could not open the session: {message}", tr: "Oturum açılamadı: {message}" }
     PreviousSession {
         en: "The previous session is saved; return to it with /resume {id}.",
