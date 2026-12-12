@@ -22,6 +22,16 @@ async-trait = "0.1"
 # Encodes PKCE values and OAuth state as base64url (ChatGPT sign-in).
 base64 = "0.22"
 clap = { version = "4", features = ["derive", "env"] }
+# Drives the terminal for the interactive interface: raw mode, bracketed
+# paste, the key and resize events as an async stream, and the escape
+# sequences on Windows consoles. The `derive-more` default feature is left
+# out: the interface does not need its helper methods.
+crossterm = { version = "0.29", default-features = false, features = [
+    "bracketed-paste",
+    "event-stream",
+    "events",
+    "windows",
+] }
 # The per-user configuration directory, where the ChatGPT sign-in is stored.
 dirs = "6"
 eventsource-stream = "0.2"

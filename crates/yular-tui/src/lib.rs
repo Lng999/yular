@@ -28,6 +28,11 @@
 //! - [`i18n`]: the interface languages and every text it shows.
 //!
 //! The view, which turns the state into lines, is internal to the crate.
+//!
+//! Under all of that sits:
+//!
+//! - [`term`]: the one layer that does touch the terminal: it paints frames,
+//!   switches raw mode on and off, and reads the keyboard as [`input`]s.
 
 pub mod app;
 pub mod editor;
@@ -39,6 +44,7 @@ pub mod markdown;
 pub mod mascot;
 pub mod slash;
 pub mod style;
+pub mod term;
 mod view;
 
 pub use app::{App, Effect};

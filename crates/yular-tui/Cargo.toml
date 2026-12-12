@@ -10,6 +10,8 @@ publish.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+crossterm.workspace = true
+futures.workspace = true
 pulldown-cmark.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
