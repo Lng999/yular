@@ -18,7 +18,7 @@
 //! - the one host call that blocks others (open, list, login, logout) and the
 //!   progress lines it sends;
 //! - host calls that may overlap with it (the sign-in report, saving the
-//!   language);
+//!   language, the MCP report);
 //! - the app's next tick.
 //!
 //! Host calls are futures owned by the loop, never awaited on their own, so
@@ -42,7 +42,9 @@ use yular_core::SessionHandle;
 use yular_protocol::{Command, EventEnvelope, SessionId};
 
 use crate::app::{App, Effect};
-use crate::host::{Host, HostError, OpenRequest, OpenTarget, Opened, SessionSummary, Startup};
+use crate::host::{
+    Host, HostError, McpStatus, OpenRequest, OpenTarget, Opened, SessionSummary, Startup,
+};
 use crate::i18n::Text;
 use crate::input::{Input, KeyCode};
 use crate::term::{self, InputStream, Painter, TerminalGuard};
@@ -203,6 +205,7 @@ enum Done {
     LoggedOut(Result<(), HostError>),
     AuthStatus(Vec<String>),
     LanguageSaved(Result<(), HostError>),
+    McpStatus(McpStatus),
 }
 
 type HostFuture = Pin<Box<dyn Future<Output = Done> + Send>>;
@@ -385,6 +388,7 @@ impl<W: Write> Driver<W> {
             Done::LoggedOut(result) => self.app.logout_finished(result),
             Done::AuthStatus(lines) => self.app.auth_status_received(lines),
             Done::LanguageSaved(result) => self.app.language_saved(result),
+            Done::McpStatus(status) => self.app.mcp_status_received(status),
         };
         self.apply(effects);
     }
@@ -490,6 +494,11 @@ impl<W: Write> Driver<W> {
                 self.side.push(Box::pin(async move {
                     Done::LanguageSaved(host.save_language(language).await)
                 }));
+            }
+            Effect::McpStatus => {
+                self.side.push(Box::pin(
+                    async move { Done::McpStatus(host.mcp_status().await) },
+                ));
             }
             Effect::ClearScreen => self.refresh = true,
             Effect::Exit => self.exiting = true,

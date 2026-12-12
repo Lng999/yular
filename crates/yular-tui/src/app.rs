@@ -66,6 +66,8 @@
 //!   [`App::auth_status_received`].
 //! - [`Effect::SaveLanguage`]`(language)`: `host.save_language(language)`,
 //!   then [`App::language_saved`]. The app has already switched language.
+//! - [`Effect::McpStatus`]: `host.mcp_status()`, then
+//!   [`App::mcp_status_received`].
 //! - [`Effect::ClearScreen`]: clear the screen and the scrollback if the
 //!   terminal allows it, then redraw the live area (Ctrl+L).
 //! - [`Effect::Exit`]: render one last frame (it holds the "resume with"
@@ -75,7 +77,7 @@
 //!
 //! At most one of open, list, login and logout runs at a time; the app does
 //! not ask for another until the first has been answered or cancelled. Auth
-//! status and language saves may overlap with them. Host calls must run
+//! status, language saves and the MCP report may overlap with them. Host calls must run
 //! concurrently with input handling (as tasks or in a `select!`), so Esc can
 //! cancel a sign-in that waits for the browser.
 //!
@@ -128,8 +130,8 @@ use yular_protocol::{
 use crate::editor::Editor;
 use crate::frame::Frame;
 use crate::host::{
-    AuthProvider, HostError, HostErrorKind, OpenRequest, OpenTarget, SessionSummary, SessionView,
-    StartupView,
+    AuthProvider, HostError, HostErrorKind, McpServerState, McpStatus, OpenRequest, OpenTarget,
+    SessionSummary, SessionView, StartupView,
 };
 use crate::i18n::{Language, Text};
 use crate::input::{Input, Key, KeyCode};
@@ -182,6 +184,8 @@ pub enum Effect {
     AuthStatus,
     /// Save the interface language.
     SaveLanguage(Language),
+    /// Fetch the report on the MCP servers.
+    McpStatus,
     /// Drop the running login, logout or session listing.
     CancelHost,
     /// Clear the screen and redraw.
@@ -414,6 +418,11 @@ pub struct App {
     /// When the app was made; the spinner counts from here.
     epoch: Instant,
     session: Option<Session>,
+    /// Without a session: whether signing in is the way to get one, because
+    /// the last attempt to open one found no credentials. Otherwise (no
+    /// session matched, the session closed by itself) the hints do not send
+    /// the user to `/login`.
+    sign_in_needed: bool,
     editor: Editor,
     /// The width the editor was last laid out at, for moving up and down.
     editor_width: usize,
@@ -457,6 +466,7 @@ impl App {
             now,
             epoch: now,
             session: None,
+            sign_in_needed: false,
             editor: Editor::new(),
             editor_width: 0,
             overlay: Overlay::None,
@@ -486,10 +496,15 @@ impl App {
             Ok(view) => view.cwd.clone(),
             Err(_) => app.cwd.clone(),
         };
+        app.sign_in_needed = startup
+            .initial
+            .as_ref()
+            .is_err_and(|error| error.kind == HostErrorKind::SignInNeeded);
         app.entries.push(Entry::Banner(Banner {
             version: app.version.clone(),
             session,
             cwd,
+            sign_in_needed: app.sign_in_needed,
         }));
         for notice in startup.notices {
             app.note_text(notice, Tone::Warning);
@@ -746,8 +761,10 @@ impl App {
         if self.session.is_none() {
             let key = if self.blocking.is_some() {
                 Text::BusyHost
-            } else {
+            } else if self.sign_in_needed {
                 Text::NoSessionPrompt
+            } else {
+                Text::NoSessionPromptOther
             };
             self.note(key, Tone::Warning);
             return;
@@ -846,6 +863,7 @@ impl App {
             SlashCommand::Help => self.entries.push(Entry::Help),
             SlashCommand::Exit => self.exit(),
             SlashCommand::Status => self.status(),
+            SlashCommand::Mcp => self.effects.push(Effect::McpStatus),
             SlashCommand::Language(None) => {
                 let selected = Language::ALL
                     .iter()
@@ -1448,6 +1466,7 @@ impl App {
     /// The session's event stream ended without the driver closing it.
     pub fn session_closed(&mut self) -> Vec<Effect> {
         if self.session.take().is_some() && !self.exiting {
+            self.sign_in_needed = false;
             self.end_turn();
             self.note(Text::SessionLost, Tone::Danger);
             self.restore_queue();
@@ -1469,6 +1488,7 @@ impl App {
         match result {
             Ok(view) => self.adopt(view, previous, true),
             Err(error) => {
+                self.sign_in_needed = error.kind == HostErrorKind::SignInNeeded;
                 let text = self
                     .language
                     .fill(Text::OpenFailed, &[("message", &error.message)]);
@@ -1641,6 +1661,77 @@ impl App {
         self.note(Text::StatusSignIn, Tone::Muted);
         for line in lines {
             self.note_text(format!("  {line}"), Tone::Muted);
+        }
+        self.take_effects()
+    }
+
+    /// The result of [`Effect::McpStatus`], shown under `/mcp`: each server
+    /// with its tools or why it did not start, or, with none configured,
+    /// where they would be configured and how.
+    pub fn mcp_status_received(&mut self, status: McpStatus) -> Vec<Effect> {
+        let language = self.language;
+        let path = status.config_path.as_str();
+        if status.servers.is_empty() {
+            let key = if status.config_found {
+                Text::McpNoServers
+            } else {
+                Text::McpNotConfigured
+            };
+            self.note_text(language.fill(key, &[("path", path)]), Tone::Muted);
+        } else {
+            self.note_text(
+                language.fill(Text::McpHeading, &[("path", path)]),
+                Tone::Muted,
+            );
+        }
+        for server in &status.servers {
+            let name = server.name.as_str();
+            match &server.state {
+                McpServerState::Connected {
+                    server: own,
+                    version,
+                } => {
+                    let line = language.fill(
+                        Text::McpConnected,
+                        &[("name", name), ("server", own), ("version", version)],
+                    );
+                    self.note_text(format!("  {line}"), Tone::Success);
+                    let tools = if server.tools.is_empty() {
+                        language.text(Text::McpNoTools).to_owned()
+                    } else {
+                        language.fill(
+                            Text::McpTools,
+                            &[
+                                ("count", &server.tools.len().to_string()),
+                                ("tools", &server.tools.join(", ")),
+                            ],
+                        )
+                    };
+                    self.note_text(format!("    {tools}"), Tone::Muted);
+                }
+                McpServerState::Failed { reason } => {
+                    let line =
+                        language.fill(Text::McpFailed, &[("name", name), ("reason", reason)]);
+                    self.note_text(format!("  {line}"), Tone::Danger);
+                }
+                McpServerState::Disabled => {
+                    let line = language.fill(Text::McpDisabled, &[("name", name)]);
+                    self.note_text(format!("  {line}"), Tone::Muted);
+                }
+            }
+        }
+        for problem in &status.problems {
+            let text = language.fill(Text::WarningLine, &[("message", problem)]);
+            self.note_text(text, Tone::Warning);
+        }
+        let connected = status
+            .servers
+            .iter()
+            .any(|server| matches!(server.state, McpServerState::Connected { .. }));
+        if status.servers.is_empty() {
+            self.note(Text::McpAddHint, Tone::Muted);
+        } else if connected {
+            self.note(Text::McpApproval, Tone::Muted);
         }
         self.take_effects()
     }

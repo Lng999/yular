@@ -9,7 +9,7 @@ use yular_protocol::{
 };
 
 use super::*;
-use crate::host::SessionSummary;
+use crate::host::{McpServerStatus, SessionSummary};
 
 const WIDTH: usize = 80;
 const HEIGHT: usize = 30;
@@ -1729,4 +1729,292 @@ fn every_size_renders_without_panicking_or_overflowing() {
     harness.type_text(&"z".repeat(2_000));
     harness.app.input(Input::Paste("p".repeat(5_000)));
     sweep(&mut harness);
+}
+
+// --- /mcp ----------------------------------------------------------------------------
+
+fn mcp_status() -> McpStatus {
+    McpStatus {
+        config_path: "~/.config/yular/mcp.toml".into(),
+        config_found: true,
+        problems: vec!["MCP configuration: unknown key `colour` (ignored).".into()],
+        servers: vec![
+            McpServerStatus {
+                name: "docs".into(),
+                state: McpServerState::Connected {
+                    server: "docs-server".into(),
+                    version: "1.2.3".into(),
+                },
+                tools: vec!["docs__search".into(), "docs__fetch".into()],
+            },
+            McpServerStatus {
+                name: "empty".into(),
+                state: McpServerState::Connected {
+                    server: "empty-server".into(),
+                    version: "0.1".into(),
+                },
+                tools: Vec::new(),
+            },
+            McpServerStatus {
+                name: "broken".into(),
+                state: McpServerState::Failed {
+                    reason: "`nope` could not be run: program not found.".into(),
+                },
+                tools: Vec::new(),
+            },
+            McpServerStatus {
+                name: "off".into(),
+                state: McpServerState::Disabled,
+                tools: Vec::new(),
+            },
+        ],
+    }
+}
+
+#[test]
+fn mcp_asks_the_host_and_lists_each_server_with_its_tools_or_why_it_failed() {
+    let mut harness = Harness::session();
+    assert_eq!(harness.submit("/mcp"), [Effect::McpStatus]);
+    assert!(harness.app.mcp_status_received(mcp_status()).is_empty());
+    harness.render();
+    let text = harness.committed_text();
+    for expected in [
+        "> /mcp",
+        "MCP servers (from ~/.config/yular/mcp.toml):",
+        "  docs: connected · docs-server 1.2.3",
+        "    tools (2): docs__search, docs__fetch",
+        "  empty: connected · empty-server 0.1",
+        "    it offers no tools",
+        "  broken: did not start: `nope` could not be run: program not found.",
+        "  off: disabled (enabled = false)",
+        "Warning: MCP configuration: unknown key `colour` (ignored).",
+        "MCP tools ask before every call",
+    ] {
+        assert!(text.contains(expected), "{expected} in {text}");
+    }
+    assert!(!text.contains("To add one"), "{text}");
+}
+
+#[test]
+fn mcp_works_during_a_turn_and_without_a_session() {
+    let mut harness = Harness::session();
+    harness.start_turn("x");
+    assert_eq!(harness.submit("/mcp"), [Effect::McpStatus]);
+
+    let mut harness = Harness::new(Err(HostError::sign_in_needed("no credentials")));
+    assert_eq!(harness.submit("/mcp"), [Effect::McpStatus]);
+}
+
+#[test]
+fn mcp_without_a_configuration_says_where_it_goes_and_how_to_add_a_server() {
+    let mut harness = Harness::session();
+    harness.submit("/mcp");
+    harness.app.mcp_status_received(McpStatus {
+        config_path: "~/.config/yular/mcp.toml".into(),
+        ..McpStatus::default()
+    });
+    harness.render();
+    let text = harness.committed_text();
+    assert!(
+        text.contains(
+            "No MCP servers are configured. yular reads them from ~/.config/yular/mcp.toml."
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("To add one, write a [servers.<name>] table"),
+        "{text}"
+    );
+    assert!(!text.contains("MCP tools ask before every call"), "{text}");
+
+    // A file that exists but configures nothing says so instead.
+    harness.submit("/mcp");
+    harness.app.mcp_status_received(McpStatus {
+        config_path: "~/mcp.toml".into(),
+        config_found: true,
+        problems: vec!["~/mcp.toml could not be used: not valid TOML".into()],
+        servers: Vec::new(),
+    });
+    harness.render();
+    let text = harness.committed_text();
+    assert!(
+        text.contains("~/mcp.toml configures no MCP servers."),
+        "{text}"
+    );
+    assert!(
+        text.contains("Warning: ~/mcp.toml could not be used"),
+        "{text}"
+    );
+}
+
+#[test]
+fn mcp_is_shown_in_turkish_too() {
+    let mut harness = Harness::session();
+    harness.submit("/language tr");
+    harness.submit("/mcp");
+    harness.app.mcp_status_received(mcp_status());
+    harness.render();
+    let text = harness.committed_text();
+    for expected in [
+        "MCP sunucuları (~/.config/yular/mcp.toml dosyasından):",
+        "  docs: bağlı · docs-server 1.2.3",
+        "    araçlar (2): docs__search, docs__fetch",
+        "    hiç araç sunmuyor",
+        "  broken: başlatılamadı: `nope` could not be run",
+        "  off: devre dışı (enabled = false)",
+        "Uyarı: MCP configuration",
+        "MCP araçları her çağrıdan önce sorar",
+    ] {
+        assert!(text.contains(expected), "{expected} in {text}");
+    }
+
+    harness.submit("/mcp");
+    harness.app.mcp_status_received(McpStatus {
+        config_path: "~/mcp.toml".into(),
+        ..McpStatus::default()
+    });
+    harness.render();
+    let text = harness.committed_text();
+    assert!(
+        text.contains(
+            "Yapılandırılmış MCP sunucusu yok. yular onları ~/mcp.toml dosyasından okur."
+        ),
+        "{text}"
+    );
+    assert!(text.contains("Eklemek için oraya"), "{text}");
+}
+
+#[test]
+fn mcp_is_in_the_slash_menu_and_in_help() {
+    let mut harness = Harness::session();
+    harness.type_text("/mc");
+    let live = harness.live_text();
+    assert!(live.contains("❯ /mcp"), "{live}");
+    assert!(
+        live.contains("Show the MCP servers and their tools"),
+        "{live}"
+    );
+    harness.key(Key::ctrl('c'));
+    harness.submit("/help");
+    let text = harness.committed_text();
+    assert!(text.contains("/mcp"), "{text}");
+    assert!(
+        text.contains("Show the MCP servers and their tools"),
+        "{text}"
+    );
+}
+
+#[test]
+fn an_mcp_tool_call_asks_with_the_server_the_tool_and_its_arguments() {
+    let mut harness = Harness::session();
+    harness.start_turn("search the docs");
+    harness.event(Event::ApprovalRequested {
+        request: ApprovalRequest {
+            request_id: "q1".into(),
+            tool_use_id: "t1".into(),
+            tool_name: "docs__search".into(),
+            summary: "docs: search {\"q\":\"retry\"}".into(),
+            input: json!({ "q": "retry" }),
+            access: AccessInfo::Unknown,
+            options: Vec::new(),
+        },
+    });
+    let live = harness.live_text();
+    assert!(live.contains("Use the docs__search tool"), "{live}");
+    assert!(live.contains("docs: search {\"q\":\"retry\"}"), "{live}");
+    assert!(!live.contains("remember"), "{live}");
+    assert_eq!(
+        harness.key(Key::char('y')),
+        resolve(ApprovalDecision::Allow)
+    );
+    assert!(
+        harness
+            .committed_text()
+            .contains("docs: search {\"q\":\"retry\"} — Allowed")
+    );
+}
+
+// --- Without a session, hints that fit the reason ------------------------------------
+
+#[test]
+fn without_a_session_for_a_reason_other_than_sign_in_nothing_points_only_to_login() {
+    let mut harness = Harness::new(Err(HostError::new("no session matches zzzz")));
+    let text = harness.committed_text();
+    assert!(
+        text.contains("no session — /resume, /new or /login"),
+        "{text}"
+    );
+    assert!(!text.contains("no session — sign in with /login"), "{text}");
+
+    assert!(harness.submit("hello").is_empty());
+    assert_eq!(harness.editor(), "hello");
+    let text = harness.committed_text();
+    assert!(
+        text.contains("No session is open. Open one with /resume or /new, or sign in with /login"),
+        "{text}"
+    );
+    assert!(!text.contains("Sign in with /login first"), "{text}");
+
+    // Once opening fails for want of credentials, the hint is about signing in.
+    harness.key(Key::ctrl('c'));
+    harness.submit("/new");
+    harness
+        .app
+        .open_finished(Err(HostError::sign_in_needed("no credentials")));
+    harness.render();
+    harness.submit("hello");
+    assert!(
+        harness
+            .committed_text()
+            .contains("No session is open. Sign in with /login first")
+    );
+}
+
+#[test]
+fn without_a_session_the_hints_are_in_turkish_too() {
+    let harness = Harness::with(StartupView {
+        language: Language::Tr,
+        ..startup(Err(HostError::new("eşleşen oturum yok")))
+    });
+    assert!(
+        harness
+            .committed_text()
+            .contains("oturum yok — /resume, /new ya da /login")
+    );
+    let mut harness = Harness::with(StartupView {
+        language: Language::Tr,
+        ..startup(Err(HostError::sign_in_needed("anahtar yok")))
+    });
+    assert!(
+        harness
+            .committed_text()
+            .contains("oturum yok — /login ile giriş yapın")
+    );
+    harness.submit("merhaba");
+    assert!(
+        harness
+            .committed_text()
+            .contains("Açık oturum yok. Önce /login ile giriş yapın")
+    );
+
+    let mut harness = Harness::with(StartupView {
+        language: Language::Tr,
+        ..startup(Err(HostError::new("eşleşen oturum yok")))
+    });
+    harness.submit("merhaba");
+    assert!(
+        harness
+            .committed_text()
+            .contains("Açık oturum yok. /resume ya da /new ile bir oturum açın")
+    );
+}
+
+#[test]
+fn a_session_that_closed_by_itself_does_not_send_the_user_to_sign_in() {
+    let mut harness = Harness::session();
+    harness.app.session_closed();
+    harness.render();
+    harness.submit("hello");
+    let text = harness.committed_text();
+    assert!(text.contains("Open one with /resume or /new"), "{text}");
 }

@@ -64,6 +64,12 @@ pub const COMMANDS: &[CommandSpec] = &[
         about: Text::AboutStatus,
     },
     CommandSpec {
+        name: "mcp",
+        aliases: &[],
+        args: "",
+        about: Text::AboutMcp,
+    },
+    CommandSpec {
         name: "model",
         aliases: &[],
         args: "[id]",
@@ -117,6 +123,8 @@ pub enum SlashCommand {
     },
     /// `/status`.
     Status,
+    /// `/mcp`.
+    Mcp,
     /// `/model [id]`; without an id, shows the current model.
     Model(Option<String>),
     /// `/provider <provider> [model]`.
@@ -191,6 +199,7 @@ fn parse_args(spec: &'static CommandSpec, args: &[&str]) -> Result<SlashCommand,
     match spec.name {
         "help" => none(SlashCommand::Help),
         "status" => none(SlashCommand::Status),
+        "mcp" => none(SlashCommand::Mcp),
         "new" => none(SlashCommand::New),
         "exit" => none(SlashCommand::Exit),
         "login" => match args {
@@ -364,6 +373,7 @@ mod tests {
         assert_eq!(names("lo"), ["login", "logout"]);
         assert_eq!(names("s"), ["status", "resume"]);
         assert_eq!(names("cl"), ["new"]);
+        assert_eq!(names("m"), ["mcp", "model"]);
         assert!(names("zzz").is_empty());
     }
 }

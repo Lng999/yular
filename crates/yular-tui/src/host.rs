@@ -53,6 +53,61 @@ pub trait Host: Send + Sync + 'static {
 
     /// Saves the interface language for the next start.
     async fn save_language(&self, language: Language) -> Result<(), HostError>;
+
+    /// The MCP servers of this run and their tools, for `/mcp`. They are
+    /// started once, before the interface opens, so this only reports.
+    async fn mcp_status(&self) -> McpStatus;
+}
+
+/// The MCP servers of this run, as `/mcp` shows them.
+///
+/// Plain data rather than finished sentences, so the interface can word it
+/// in its own language. Only what comes from elsewhere (the file's path,
+/// the problems found in it, why a server failed) arrives already worded.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct McpStatus {
+    /// The configuration file the servers are read from, ready to show.
+    pub config_path: String,
+    /// Whether that file exists. Without it no server is configured, and
+    /// `/mcp` says how to add one.
+    pub config_found: bool,
+    /// What was wrong with the file (it could not be read, a key is unknown,
+    /// a server entry was skipped), worded for the user.
+    pub problems: Vec<String>,
+    /// Every configured server, in the configuration's order.
+    pub servers: Vec<McpServerStatus>,
+}
+
+/// One configured MCP server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpServerStatus {
+    /// Its name in the configuration; its tools' names start with it.
+    pub name: String,
+    /// Whether it runs.
+    pub state: McpServerState,
+    /// The names the model sees for its tools (`docs__search`), in the
+    /// server's order. Empty unless it connected.
+    pub tools: Vec<String>,
+}
+
+/// Whether an MCP server runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpServerState {
+    /// It started and its tools are offered to the model.
+    Connected {
+        /// The server's own name for itself.
+        server: String,
+        /// Its version.
+        version: String,
+    },
+    /// It did not start.
+    Failed {
+        /// Why, worded for the user; may span several lines (the end of the
+        /// server's stderr).
+        reason: String,
+    },
+    /// Its configuration says `enabled = false`.
+    Disabled,
 }
 
 /// A request to open a session.
@@ -270,7 +325,8 @@ pub struct Startup {
     /// The session opened at startup. An error (typically: no credentials)
     /// still starts the interface, without a session, so the user can sign in.
     pub initial: Result<Opened, HostError>,
-    /// Lines to show once at startup, such as a settings warning.
+    /// Lines to show once at startup, such as a settings warning or an MCP
+    /// server that did not start.
     pub notices: Vec<String>,
 }
 

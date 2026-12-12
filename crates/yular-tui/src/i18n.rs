@@ -161,6 +161,10 @@ catalog! {
         tr: "komutlar ve tuşlar için /help"
     }
     NotSignedIn { en: "no session — sign in with /login", tr: "oturum yok — /login ile giriş yapın" }
+    NoSessionOpen {
+        en: "no session — /resume, /new or /login",
+        tr: "oturum yok — /resume, /new ya da /login"
+    }
 
     // --- Status line and live area -----------------------------------------
     Thinking { en: "Thinking…", tr: "Düşünüyor…" }
@@ -305,6 +309,7 @@ catalog! {
     AboutLogin { en: "Sign in to a provider", tr: "Bir sağlayıcıya giriş yap" }
     AboutLogout { en: "Sign out of a provider", tr: "Bir sağlayıcıdan çıkış yap" }
     AboutStatus { en: "Show the session and sign-in status", tr: "Oturum ve giriş durumunu göster" }
+    AboutMcp { en: "Show the MCP servers and their tools", tr: "MCP sunucularını ve araçlarını göster" }
     AboutModel { en: "Show or change the model", tr: "Modeli göster ya da değiştir" }
     AboutProvider { en: "Switch the session to another provider", tr: "Oturumu başka bir sağlayıcıya geçir" }
     AboutResume { en: "Resume a saved session", tr: "Kayıtlı bir oturuma devam et" }
@@ -329,6 +334,10 @@ catalog! {
     NoSessionPrompt {
         en: "No session is open. Sign in with /login first; your message is kept.",
         tr: "Açık oturum yok. Önce /login ile giriş yapın; mesajınız korunuyor."
+    }
+    NoSessionPromptOther {
+        en: "No session is open. Open one with /resume or /new, or sign in with /login; your message is kept.",
+        tr: "Açık oturum yok. /resume ya da /new ile bir oturum açın veya /login ile giriş yapın; mesajınız korunuyor."
     }
     StartHint { en: "Sign in with /login to start.", tr: "Başlamak için /login ile giriş yapın." }
 
@@ -381,6 +390,30 @@ catalog! {
     StatusAutoApproveOff { en: "Auto-approve: off", tr: "Otomatik onay: kapalı" }
     StatusLanguage { en: "Language: {language}", tr: "Dil: {language}" }
     StatusSignIn { en: "Sign-in:", tr: "Giriş durumu:" }
+
+    // --- /mcp --------------------------------------------------------------------
+    McpHeading { en: "MCP servers (from {path}):", tr: "MCP sunucuları ({path} dosyasından):" }
+    McpConnected { en: "{name}: connected · {server} {version}", tr: "{name}: bağlı · {server} {version}" }
+    McpTools { en: "tools ({count}): {tools}", tr: "araçlar ({count}): {tools}" }
+    McpNoTools { en: "it offers no tools", tr: "hiç araç sunmuyor" }
+    McpFailed { en: "{name}: did not start: {reason}", tr: "{name}: başlatılamadı: {reason}" }
+    McpDisabled { en: "{name}: disabled (enabled = false)", tr: "{name}: devre dışı (enabled = false)" }
+    McpNotConfigured {
+        en: "No MCP servers are configured. yular reads them from {path}.",
+        tr: "Yapılandırılmış MCP sunucusu yok. yular onları {path} dosyasından okur."
+    }
+    McpNoServers {
+        en: "{path} configures no MCP servers.",
+        tr: "{path} hiçbir MCP sunucusu tanımlamıyor."
+    }
+    McpAddHint {
+        en: "To add one, write a [servers.<name>] table with command = \"…\" (and args = […]) there, then restart yular.",
+        tr: "Eklemek için oraya command = \"…\" (ve args = […]) içeren bir [servers.<name>] tablosu yazın, sonra yular'ı yeniden başlatın."
+    }
+    McpApproval {
+        en: "MCP tools ask before every call; allow one for good with a rule in permissions.toml: tool = \"<server>__<tool>\".",
+        tr: "MCP araçları her çağrıdan önce sorar; birine kalıcı izin için permissions.toml'a tool = \"<sunucu>__<araç>\" içeren bir kural yazın."
+    }
 
     // --- Sessions, sign-in, settings ----------------------------------------------
     ModelCurrent {

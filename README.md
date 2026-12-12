@@ -36,6 +36,9 @@ tools, memory and limits, and keeps it pointed at the task.
 - **Project instructions:** user and project `AGENTS.md` files, with
   `CLAUDE.md` as the project fallback, are included in the system prompt.
 - **Interruption:** Ctrl-C stops a turn and leaves a valid saved history.
+- **MCP servers:** the tools of the MCP servers listed in your own `mcp.toml`
+  are offered next to the built-in ones, and every call asks first
+  ([details and limits below](#mcp-servers)).
 - **Interactive terminal interface:** typing plain `yular` in a terminal opens
   an inline interface with an input box, a status bar, slash commands, approval
   dialogs and a session picker, in English or Turkish
@@ -125,6 +128,7 @@ other operation is in progress.
 | `/login [anthropic\|openai]` | | Sign in to a provider; without a name, a picker asks |
 | `/logout [anthropic\|openai] [--forget]` | | Sign out of a provider |
 | `/status` | | Show the session and sign-in status |
+| `/mcp` | | Show the MCP servers: each with its tools, or why it did not start |
 | `/model [id]` | | Show or change the model |
 | `/provider <anthropic\|openai> [model]` | | Switch the session to another provider |
 | `/resume [id]` | `/sessions` | Resume a saved session; without an id, a picker (press `a` to switch between this directory and all directories) |
@@ -215,6 +219,7 @@ prompt was answered, and not 0 when it failed or yular could not start.
 | `yular logout anthropic` | Remove yular's stored Claude tokens; server revocation is not available |
 | `yular auth` | Show which credentials are set up, without showing any secret |
 | `yular sessions [--all]` | List saved sessions in this directory, or all directories |
+| `yular mcp` | Start the MCP servers in `mcp.toml`, list each with its tools or why it did not start, and stop them; exits with 1 if one did not start |
 
 ### Saved sessions
 
@@ -285,6 +290,110 @@ hard links and Unicode-normalisation differences are also outside the engine's
 guarantees. Read the [permission crate documentation](crates/yular-permissions/src/lib.rs)
 for the decision order, matching details and limits.
 
+### MCP servers
+
+yular can offer the model the tools of [MCP](https://modelcontextprotocol.io)
+(Model Context Protocol) servers next to its own. The servers are listed in
+`mcp.toml` in yular's configuration directory, the same directory as
+`credentials.json` and `permissions.toml` (`%APPDATA%\yular` on Windows,
+`~/.config/yular` on Linux, `~/Library/Application Support/yular` on macOS).
+Without that file nothing changes. For example:
+
+```toml
+[servers.everything]
+command = "npx"                     # the program; looked up on PATH (.cmd too on Windows)
+args = ["-y", "@modelcontextprotocol/server-everything"]
+env = { API_TOKEN = "..." }         # optional: added to the server's environment
+cwd = "tools"                       # optional: relative to the working directory
+enabled = true                      # optional: false keeps it configured but off
+startup_timeout_secs = 120          # optional, default 30
+tool_timeout_secs = 120             # optional, default 120
+```
+
+Only `command` is required. Server names may contain ASCII letters, digits,
+`_` and `-`. A file that is not valid TOML is one warning and no server starts;
+an unknown key is a warning; an entry with a mistake (no `command`, a value of
+the wrong type) is skipped with a warning. None of this stops yular.
+
+**When they run.** The enabled servers start together when yular starts,
+before the first session opens; yular prints `Starting MCP servers: ...` on
+standard error while it waits (not with `--json`). They run as long as yular
+does: `/model`, `/provider`, `/resume` and `/new` keep the same servers, and the
+servers are not reread or restarted while yular runs. On exit they are stopped
+with every process they started, within a few seconds. `yular login`,
+`logout`, `auth` and `sessions` start no server. A server that cannot be started
+or does not finish its handshake in time costs only a warning: a progress line
+in line mode, an entry in the `warnings` of the `--json` session header, and a
+notice in the interactive interface. The session runs without its tools.
+
+A server started through `npx` may first have to be downloaded, which can take
+more than a minute on the first run. Give such a server a longer
+`startup_timeout_secs` (say 120); the default 30 seconds covers the handshake
+and the tool list together.
+
+**Tool names.** The tool `echo` of the server `everything` is offered to the
+model as `everything__echo` (server name, two underscores, tool name).
+Characters other than ASCII letters, digits, `_` and `-` become `_`; a name
+longer than 59 characters, or one that would clash with another, is shortened
+and given a fixed 8-digit suffix, the same in every run. `/mcp` and `yular mcp`
+show the exact names.
+
+**Approval.** yular cannot tell what an MCP tool will do, so every call asks,
+showing the server, the tool and its arguments (`everything: echo
+{"message":"hi"}`). There is no "remember" choice for these calls. To allow a
+tool for good, add an allow rule naming it to the `permissions.toml` of yular's
+configuration directory:
+
+```toml
+[[rule]]
+effect = "allow"
+tool = "everything__echo"
+```
+
+A rule without `command`, `command_prefix` or `path` matches every call of its
+tool. `-y` allows MCP calls too. As with every tool, allow rules in a
+project's `.yular/permissions.toml` are ignored, while its deny and ask rules
+apply (`effect = "deny"` with `tool = "everything__echo"` refuses that tool in
+that project).
+
+**Only your own configuration.** MCP servers are read only from the
+`mcp.toml` in your configuration directory, never from the project. A
+repository that could name a server would make yular run a program of its
+choosing on the machine of everyone who opens it, before any question is
+asked. Starting a server runs its command with your permissions; configure
+only programs you trust. A server inherits yular's environment except
+`ANTHROPIC_API_KEY` and `OPENAI_API_KEY`, which are removed as for `shell`
+commands; give it what it needs with `env`.
+
+**Untrusted output.** A server's tool descriptions, annotations and results
+come from a program yular does not control, and reach the model as they are.
+Treat them like any other content the model reads: they can try to steer the
+model. Hints such as `readOnlyHint` never change a permission decision. Only
+text is passed on; images, audio and binary resources are replaced by a short
+note, and results longer than 30,000 characters are shortened in the middle.
+
+**Protocol revisions.** yular speaks the MCP revisions that begin with the
+`initialize` handshake: `2025-11-25`, `2025-06-18`, `2025-03-26` and
+`2024-11-05`, over stdio only. The `2026-07-28` revision, which drops the
+handshake, is not supported: such a server fails to start with its error in the
+warning. yular uses only the servers' tools (no resources, prompts, sampling or
+roots), reads the tool list once at startup and ignores later changes to it.
+
+**Checking.** `yular mcp` starts the configured servers, prints each with the
+server's own name and version and its tools (or why it did not start), stops
+them and exits with 1 if any server did not start. Without `mcp.toml` it says
+where the file is expected. In the interactive interface, `/mcp` shows the same
+for the running servers.
+
+**What is verified.** Tests cover the configuration file, a server that cannot
+start and a configuration that cannot be used (end to end, with the real
+binary), and an in-memory server whose tool is offered to the model, asked
+about, called and answered, also after the session is reopened with another
+model. By hand, on Windows, `yular mcp` started
+`@modelcontextprotocol/server-everything` through `npx`, listed its 16 tools and
+stopped it. No MCP tool has been called by a live model yet, and Linux and
+macOS were not tried by hand.
+
 ### Project instructions
 
 A new prompt contains the default instructions, then `AGENTS.md` in yular's
@@ -344,8 +453,8 @@ commands.
 
 The first line describes the session: `type` is `"session"`, then
 `protocol_version` (now `2`), `session_id`, `provider`, `model`, `cwd`,
-`resumed`, `message_count` and `warnings` (setup warnings, otherwise an empty
-list). It is written once per run. Every following line is one event of the
+`resumed`, `message_count` and `warnings` (setup warnings, including MCP
+servers that did not start; otherwise an empty list). It is written once per run. Every following line is one event of the
 session protocol, unchanged: `session_id`, `seq` (from 1, increasing by
 exactly 1) and `event`, whose `type` is one of `turn_started`, `text_delta`,
 `reasoning_delta`, `tool_call_requested`, `approval_requested`,
@@ -552,6 +661,9 @@ the model response. Line-mode output is in English.
 - The `shell` child environment removes `ANTHROPIC_API_KEY` and
   `OPENAI_API_KEY` so commands such as `env` do not hand those variables to
   the model. Other inherited secrets and files are not isolated.
+- MCP servers run as programs with your permissions, started from your own
+  `mcp.toml` only; their tool descriptions and results are untrusted content
+  for the model ([MCP servers](#mcp-servers)).
 - Operating-system keychain storage and sandboxing remain planned.
 
 ## What it is going to be
@@ -578,6 +690,7 @@ See the [roadmap](docs/ROADMAP.md) for the order things will be built in.
 | `yular-providers` | Model provider clients (HTTP + streaming) |
 | `yular-tools` | Built-in tools: read, write, edit, shell (search is planned) |
 | `yular-permissions` | Permission decisions and remembered grants (no sandbox) |
+| `yular-mcp` | The MCP client: runs MCP servers over stdio and offers their tools as yular tools |
 | `yular-store` | SQLite and in-memory session storage |
 | `yular-core` | The agent loop, session state, context management |
 | `yular-tui` | The inline interactive terminal interface (input box, slash commands, approval dialogs, session picker, English and Turkish); the CLI starts it |

@@ -61,10 +61,19 @@ aşama başlamaz.
   gösterilmeden geçici bir nedenle (istek sınırı, aşırı yük, ağ, geçici 5xx)
   başarısız olduğunda kesilebilir, üstel geri çekilmeli yeniden deneme; yeni
   `retrying` protokol olayıyla duyuruluyor (protokol sürümü 2; yalnız sahte
-  sunuculara karşı sınandı). Sürüyor: panik yalıtımı ve `read` aracına
-  toplam boyut sınırı. Yapılmayanlar: bağlam
+  sunuculara karşı sınandı); bir MCP istemcisi (`crates/yular-mcp`):
+  kullanıcının kendi `mcp.toml` dosyasında (asla bir proje dosyasında değil)
+  listelenen sunucular yular'la birlikte bir kez başlar, araçları yerleşik
+  araçların yanında sunulur, kullanıcının o aracı adıyla anan bir izin kuralı
+  yoksa her çağrı onay ister, `/mcp` ve `yular mcp` sunucuları raporlar.
+  Sınırları: yalnız stdio sunucuları, yalnız araçlar (kaynak, istem ya da
+  örnekleme yok), `2025-11-25`'e kadar `initialize` el sıkışmalı revizyonlar
+  (`2026-07-28` değil) ve açılışta bir kez okunan araç listesi. Bellek içi ve
+  başlayamayan sunuculara karşı sınandı, Windows'ta `yular mcp` ile elle
+  çalıştırıldı; henüz canlı bir model MCP aracı çağırmadı. Sürüyor: panik
+  yalıtımı ve `read` aracına toplam boyut sınırı. Yapılmayanlar: bağlam
   sıkıştırma (bugün bağlamı taşan oturum kilitleniyor), canlı maliyet göstergesi,
-  arka plan süreçleri, sandbox ve MCP istemcisi.
+  arka plan süreçleri ve sandbox.
 
 | Aşama | Ne yapılır | Bitti ölçütü | Durum |
 |---|---|---|---|

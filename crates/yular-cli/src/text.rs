@@ -861,6 +861,77 @@ pub fn session_row(record: &yular_store::SessionRecord, now_ms: i64, all: bool) 
     )
 }
 
+// --- MCP servers -----------------------------------------------------------------
+
+/// Help for `yular mcp`.
+pub const HELP_MCP: &str = "Start the MCP servers configured in mcp.toml, list each with its \
+tools or why it did not start, and stop them again";
+
+/// Said before waiting for the MCP servers, which can take a while (a
+/// server run through `npx` may first be downloaded).
+pub fn mcp_starting(names: &[&str]) -> String {
+    let noun = if names.len() == 1 {
+        "server"
+    } else {
+        "servers"
+    };
+    format!("Starting MCP {noun}: {}", names.join(", "))
+}
+
+/// The MCP configuration exists but cannot be used at all.
+pub fn mcp_config_unusable(path: &Path, reason: &str) -> String {
+    format!(
+        "{} could not be used, so no MCP server was started: {}",
+        display_path(path),
+        reason.trim()
+    )
+}
+
+/// `yular mcp` without a configuration file.
+pub fn mcp_not_configured(path: &Path) -> String {
+    format!(
+        "No MCP servers are configured: {} does not exist.",
+        display_path(path)
+    )
+}
+
+/// `yular mcp` with a configuration file that names no server.
+pub fn mcp_no_servers(path: &Path) -> String {
+    format!("{} configures no MCP servers.", display_path(path))
+}
+
+/// How to add a server, after [`mcp_not_configured`] or [`mcp_no_servers`].
+pub const MCP_ADD_HINT: &str = "To add one, write a [servers.<name>] table with command = \"...\" \
+(and args = [...]) to that file; see \"MCP servers\" in the README.";
+
+/// The first line of `yular mcp`'s list.
+pub fn mcp_heading(path: &Path) -> String {
+    format!("MCP servers in {}:", display_path(path))
+}
+
+/// A server that started, with what it says it is. Its tools follow, one
+/// per line.
+pub fn mcp_connected(name: &str, info: Option<&yular_mcp::ServerInfo>, tools: usize) -> String {
+    let noun = if tools == 1 { "tool" } else { "tools" };
+    match info {
+        Some(info) => format!(
+            "{name}: connected to {} {} (MCP {}), {tools} {noun}",
+            info.name, info.version, info.protocol_version
+        ),
+        None => format!("{name}: connected, {tools} {noun}"),
+    }
+}
+
+/// A server that did not start. The reason may run over several lines.
+pub fn mcp_failed(name: &str, reason: &str) -> String {
+    format!("{name}: failed to start: {reason}")
+}
+
+/// A server the configuration turns off.
+pub fn mcp_disabled(name: &str) -> String {
+    format!("{name}: disabled (enabled = false)")
+}
+
 // --- Settings ------------------------------------------------------------------
 
 /// The settings file exists but could not be read or parsed.

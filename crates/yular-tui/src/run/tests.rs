@@ -20,7 +20,7 @@ use yular_store::{MemoryStore, SessionStore};
 use yular_tools::{Access, Tool, ToolContext, ToolOutput};
 
 use super::*;
-use crate::host::{AuthProvider, OpenRequest, OpenTarget};
+use crate::host::{AuthProvider, McpServerState, McpServerStatus, OpenRequest, OpenTarget};
 use crate::i18n::{Language, Text};
 use crate::input::Key;
 use crate::term::vt::Vt;
@@ -307,6 +307,22 @@ impl Host for FakeHost {
     async fn save_language(&self, _language: Language) -> Result<(), HostError> {
         Ok(())
     }
+
+    async fn mcp_status(&self) -> McpStatus {
+        McpStatus {
+            config_path: "~/.config/yular/mcp.toml".into(),
+            config_found: true,
+            problems: Vec::new(),
+            servers: vec![McpServerStatus {
+                name: "docs".into(),
+                state: McpServerState::Connected {
+                    server: "docs-server".into(),
+                    version: "1.0.0".into(),
+                },
+                tools: vec!["docs__search".into()],
+            }],
+        }
+    }
 }
 
 // --- The terminal ---------------------------------------------------------------------
@@ -570,6 +586,29 @@ async fn an_approved_tool_call_runs_and_the_turn_finishes() {
     );
     let screen = rig.screen().join("\n");
     assert!(!screen.contains(en(Text::ApproveQuestion)), "{screen}");
+
+    rig.submit("/exit");
+    rig.finished().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_shows_the_hosts_report_on_the_mcp_servers() {
+    let host = FakeHost::new();
+    let mut rig = Rig::start(host, None).await;
+    rig.wait_for("the first frame", Rig::idle).await;
+
+    rig.submit("/mcp");
+    rig.wait_for("the MCP report", |rig| {
+        rig.all().contains("docs__search") && rig.idle()
+    })
+    .await;
+    let all = rig.all();
+    assert!(
+        all.contains("MCP servers (from ~/.config/yular/mcp.toml):"),
+        "{all}"
+    );
+    assert!(all.contains("docs: connected · docs-server 1.0.0"), "{all}");
+    assert!(all.contains("tools (1): docs__search"), "{all}");
 
     rig.submit("/exit");
     rig.finished().await.unwrap();

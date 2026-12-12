@@ -39,6 +39,9 @@ odaklı tutar.
 - **Proje talimatları:** kullanıcı ve proje `AGENTS.md` dosyaları sistem
   istemine eklenir; proje dizinlerinde bu dosya yoksa `CLAUDE.md` okunur.
 - **Kesme:** Ctrl-C turu durdurur ve geride geçerli bir kayıtlı geçmiş bırakır.
+- **MCP sunucuları:** kendi `mcp.toml` dosyanızda listelenen MCP sunucularının
+  araçları yerleşik araçların yanında sunulur ve her çağrı önce onay ister
+  ([ayrıntılar ve sınırlar aşağıda](#mcp-sunucuları)).
 - **Etkileşimli terminal arayüzü:** terminalde yalın `yular` yazmak; girdi
   kutusu, durum çubuğu, slash komutları, onay diyalogları ve oturum seçicisi
   olan, satır içi çalışan bir arayüz açar; arayüz İngilizce ya da Türkçedir
@@ -125,6 +128,7 @@ basın) ya da bir giriş veya başka bir işlem sürerken reddedilir.
 | `/login [anthropic\|openai]` | | Bir sağlayıcıya giriş yapar; ad verilmezse seçici sorar |
 | `/logout [anthropic\|openai] [--forget]` | | Bir sağlayıcıdan çıkış yapar |
 | `/status` | | Oturum ve giriş durumunu gösterir |
+| `/mcp` | | MCP sunucularını gösterir: her birini araçlarıyla ya da neden başlamadığıyla |
 | `/model [id]` | | Modeli gösterir ya da değiştirir |
 | `/provider <anthropic\|openai> [model]` | | Oturumu başka bir sağlayıcıya geçirir |
 | `/resume [id]` | `/sessions` | Kayıtlı bir oturuma devam eder; id yoksa seçici açılır (`a` tuşu bu dizin ile tüm dizinler arasında geçiş yapar) |
@@ -215,6 +219,7 @@ istem başarısız olduysa ya da yular başlayamadıysa 0'dan farklıdır.
 | `yular logout anthropic` | yular'ın Claude token'larını siler; sunucu tarafında iptal sunulmaz |
 | `yular auth` | Hangi kimlik bilgilerinin hazır olduğunu, hiçbir gizli bilgiyi göstermeden listeler |
 | `yular sessions [--all]` | Bu dizinin ya da bütün dizinlerin kayıtlı oturumlarını listeler |
+| `yular mcp` | `mcp.toml` dosyasındaki MCP sunucularını başlatır, her birini araçlarıyla ya da neden başlamadığıyla listeler ve kapatır; biri başlamadıysa 1 koduyla çıkar |
 
 ### Kayıtlı oturumlar
 
@@ -289,6 +294,111 @@ bağlantılar ve Unicode normalizasyon farkları da koruma kapsamında değildir
 Karar sırası, eşleştirme ayrıntıları ve sınırlar için
 [izin crate'inin belgelerine](crates/yular-permissions/src/lib.rs) bakın.
 
+### MCP sunucuları
+
+yular, modele kendi araçlarının yanında [MCP](https://modelcontextprotocol.io)
+(Model Context Protocol) sunucularının araçlarını da sunabilir. Sunucular,
+yular'ın yapılandırma dizinindeki (`credentials.json` ve `permissions.toml` ile
+aynı yer: Windows'ta `%APPDATA%\yular`, Linux'ta `~/.config/yular`, macOS'te
+`~/Library/Application Support/yular`) `mcp.toml` dosyasında listelenir. Bu
+dosya yoksa hiçbir şey değişmez. Örneğin:
+
+```toml
+[servers.everything]
+command = "npx"                     # program; PATH'te aranır (Windows'ta .cmd de)
+args = ["-y", "@modelcontextprotocol/server-everything"]
+env = { API_TOKEN = "..." }         # isteğe bağlı: sunucunun ortamına eklenir
+cwd = "tools"                       # isteğe bağlı: çalışma dizinine göre
+enabled = true                      # isteğe bağlı: false, tanımı tutar ama başlatmaz
+startup_timeout_secs = 120          # isteğe bağlı, varsayılan 30
+tool_timeout_secs = 120             # isteğe bağlı, varsayılan 120
+```
+
+Yalnız `command` zorunludur. Sunucu adlarında ASCII harfler, rakamlar, `_` ve
+`-` kullanılabilir. Geçerli TOML olmayan bir dosya tek bir uyarıdır ve hiçbir
+sunucu başlamaz; bilinmeyen bir anahtar uyarıdır; hatalı bir girdi (`command`
+yok, değerin türü yanlış) uyarıyla atlanır. Bunların hiçbiri yular'ı durdurmaz.
+
+**Ne zaman çalışırlar.** Etkin sunucular yular açılırken, ilk oturum
+açılmadan önce, hep birlikte başlar; yular beklerken standart hataya
+`Starting MCP servers: ...` yazar (`--json` ile yazmaz). Sunucular yular
+çalıştıkça çalışır: `/model`, `/provider`, `/resume` ve `/new` aynı sunucuları
+kullanır; yular çalışırken dosya yeniden okunmaz, sunucular yeniden başlatılmaz.
+Çıkışta sunucular başlattıkları bütün süreçlerle birlikte birkaç saniye içinde
+kapatılır. `yular login`, `logout`, `auth` ve `sessions` hiçbir sunucu
+başlatmaz. Başlatılamayan ya da el sıkışmasını zamanında bitirmeyen bir sunucu
+yalnızca bir uyarıya mal olur: satır kipinde bir ilerleme satırı, `--json`
+oturum başlığının `warnings` dizisinde bir girdi, etkileşimli arayüzde bir not.
+Oturum o sunucunun araçları olmadan çalışır.
+
+`npx` ile başlatılan bir sunucunun önce indirilmesi gerekebilir; ilk
+çalıştırmada bu bir dakikadan uzun sürebilir. Böyle bir sunucuya daha uzun bir
+`startup_timeout_secs` verin (örneğin 120); varsayılan 30 saniye el sıkışmayı ve
+araç listesini birlikte kapsar.
+
+**Araç adları.** `everything` sunucusunun `echo` aracı modele
+`everything__echo` adıyla sunulur (sunucu adı, iki alt çizgi, araç adı). ASCII
+harf, rakam, `_` ve `-` dışındaki karakterler `_` olur; 59 karakterden uzun ya
+da başka bir adla çakışacak bir ad kısaltılır ve her çalıştırmada aynı kalan 8
+haneli bir sonek alır. Kesin adları `/mcp` ve `yular mcp` gösterir.
+
+**Onay.** yular bir MCP aracının ne yapacağını bilemez; bu yüzden her çağrı
+sunucuyu, aracı ve argümanlarını göstererek onay ister (`everything: echo
+{"message":"hi"}`). Bu çağrılar için "hatırla" seçeneği yoktur. Bir araca
+kalıcı izin vermek için yular'ın yapılandırma dizinindeki `permissions.toml`
+dosyasına o aracı adıyla anan bir izin kuralı ekleyin:
+
+```toml
+[[rule]]
+effect = "allow"
+tool = "everything__echo"
+```
+
+`command`, `command_prefix` ya da `path` içermeyen bir kural, aracının her
+çağrısına uyar. `-y` MCP çağrılarına da izin verir. Her araçta olduğu gibi,
+projenin `.yular/permissions.toml` dosyasındaki izin kuralları yok sayılır;
+ret ve sorma kuralları ise geçerlidir (`effect = "deny"` ve
+`tool = "everything__echo"` o araca o projede izin vermez).
+
+**Yalnızca kendi yapılandırmanız.** MCP sunucuları yalnızca yapılandırma
+dizininizdeki `mcp.toml` dosyasından okunur, projeden asla. Sunucu
+tanımlayabilen bir depo, onu açan herkesin makinesinde, daha hiçbir soru
+sorulmadan, kendi seçtiği bir programı yular'a çalıştırtabilirdi. Bir sunucuyu
+başlatmak onun komutunu sizin yetkilerinizle çalıştırır; yalnızca güvendiğiniz
+programları yapılandırın. Sunucu, yular'ın ortamını `ANTHROPIC_API_KEY` ve
+`OPENAI_API_KEY` dışında devralır; bu ikisi `shell` komutlarında olduğu gibi
+çıkarılır. Sunucunun ihtiyaç duyduğunu `env` ile verin.
+
+**Güvenilmeyen çıktı.** Bir sunucunun araç açıklamaları, işaretleri ve
+sonuçları yular'ın denetlemediği bir programdan gelir ve modele olduğu gibi
+ulaşır. Bunlara modelin okuduğu her içerik gibi davranın: modeli
+yönlendirmeye çalışabilirler. `readOnlyHint` gibi işaretler hiçbir izin
+kararını değiştirmez. Yalnızca metin aktarılır; görüntü, ses ve ikili kaynaklar
+kısa bir notla değiştirilir, 30.000 karakterden uzun sonuçlar ortasından
+kısaltılır.
+
+**Protokol revizyonları.** yular, `initialize` el sıkışmasıyla başlayan MCP
+revizyonlarını konuşur: `2025-11-25`, `2025-06-18`, `2025-03-26` ve
+`2024-11-05`; yalnızca stdio üzerinden. El sıkışmayı kaldıran `2026-07-28`
+revizyonu desteklenmez: böyle bir sunucu başlayamaz ve hatası uyarıda görünür.
+yular sunucuların yalnızca araçlarını kullanır (kaynak, istem, örnekleme ya da
+kök yok), araç listesini açılışta bir kez okur ve sonraki değişikliklerini yok
+sayar.
+
+**Kontrol.** `yular mcp` yapılandırılmış sunucuları başlatır, her birini
+sunucunun kendi adı, sürümü ve araçlarıyla (ya da neden başlamadığıyla)
+yazar, kapatır ve bir sunucu başlamadıysa 1 koduyla çıkar. `mcp.toml` yoksa
+dosyanın nerede beklendiğini söyler. Etkileşimli arayüzde `/mcp` aynı bilgiyi
+çalışan sunucular için gösterir.
+
+**Neler doğrulandı.** Testler yapılandırma dosyasını, başlatılamayan bir
+sunucuyu ve kullanılamayan bir yapılandırmayı (gerçek binary ile uçtan uca) ve
+aracı modele sunulan, onay istenen, çağrılan ve yanıtlanan bellek içi bir
+sunucuyu (oturum başka bir modelle yeniden açıldıktan sonra da) kapsar. Elle,
+Windows'ta, `yular mcp` `@modelcontextprotocol/server-everything` sunucusunu
+`npx` ile başlattı, 16 aracını listeledi ve kapattı. Henüz canlı bir model
+hiçbir MCP aracını çağırmadı; Linux ve macOS'te elle denenmedi.
+
 ### Proje talimatları
 
 Yeni sistem istemine varsayılan talimatlardan sonra önce yular'ın
@@ -351,7 +461,8 @@ kullanılamaz.
 
 İlk satır oturumu tanıtır: `type` değeri `"session"`, ardından
 `protocol_version` (şu an `2`), `session_id`, `provider`, `model`, `cwd`,
-`resumed`, `message_count` ve `warnings` (kurulum uyarıları, yoksa boş liste).
+`resumed`, `message_count` ve `warnings` (başlamayan MCP sunucuları dahil
+kurulum uyarıları, yoksa boş liste).
 Bu satır her çalıştırmada bir kez yazılır. Sonraki her satır, oturum
 protokolünün bir olayıdır ve olduğu gibi aktarılır: `session_id`, `seq` (1'den
 başlar, her olayda tam 1 artar) ve `event`. `event` içindeki `type` şunlardan
@@ -569,6 +680,9 @@ yanıtına göre değişir. Satır kipi çıktısı İngilizcedir.
 - `shell` alt sürecinin ortamından `ANTHROPIC_API_KEY` ve `OPENAI_API_KEY`
   çıkarılır; `env` gibi komutlar bu değişkenleri modele aktaramaz. Miras
   alınan diğer gizli bilgiler ve dosyalar yalıtılmaz.
+- MCP sunucuları sizin yetkilerinizle çalışan programlardır ve yalnızca kendi
+  `mcp.toml` dosyanızdan başlatılır; araç açıklamaları ve sonuçları model için
+  güvenilmeyen içeriktir ([MCP sunucuları](#mcp-sunucuları)).
 - İşletim sisteminin anahtarlığında saklama ve sandbox sonraki aşamalardadır.
 
 ## Ne olacak
@@ -594,6 +708,7 @@ Yapım sırası için [yol haritasına](docs/ROADMAP.tr.md) bakın.
 | `yular-providers` | Model sağlayıcı istemcileri (HTTP + streaming) |
 | `yular-tools` | Yerleşik araçlar: oku, yaz, düzenle, kabuk (arama planlanıyor) |
 | `yular-permissions` | İzin kararları ve hatırlanan seçimler (sandbox yok) |
+| `yular-mcp` | MCP istemcisi: MCP sunucularını stdio üzerinden çalıştırır ve araçlarını yular araçları olarak sunar |
 | `yular-store` | SQLite ve bellek içi oturum deposu |
 | `yular-core` | Ajan döngüsü, oturum durumu, bağlam yönetimi |
 | `yular-tui` | Satır içi etkileşimli terminal arayüzü (girdi kutusu, slash komutları, onay diyalogları, oturum seçicisi, İngilizce ve Türkçe); CLI onu başlatır |

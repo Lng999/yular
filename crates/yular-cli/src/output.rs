@@ -48,7 +48,7 @@ struct SessionHeader<'a> {
     cwd: String,
     resumed: bool,
     message_count: u64,
-    warnings: &'a [String],
+    warnings: Vec<&'a str>,
 }
 
 struct PrinterState {
@@ -145,7 +145,12 @@ impl PrinterState {
 impl Printer {
     /// Announces an opened session: its setup notes as progress lines, or the
     /// JSON header line.
-    pub fn session(&self, info: &SessionInfo) {
+    ///
+    /// `earlier_warnings` came before the session opened (MCP servers that
+    /// did not start, say). Text output has already shown them as progress
+    /// lines when they happened; JSON output shows no progress lines, so its
+    /// header carries them, ahead of the session's own.
+    pub fn session(&self, info: &SessionInfo, earlier_warnings: &[String]) {
         match self.format {
             Format::Text => {
                 for warning in &info.warnings {
@@ -169,7 +174,11 @@ impl Printer {
                     .to_string(),
                 resumed: info.resumed,
                 message_count: info.message_count,
-                warnings: &info.warnings,
+                warnings: earlier_warnings
+                    .iter()
+                    .chain(&info.warnings)
+                    .map(String::as_str)
+                    .collect(),
             }),
         }
     }

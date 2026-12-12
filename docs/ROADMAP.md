@@ -58,11 +58,20 @@ The first public release, v0.1, covers stages 0 to 5.
   model client; retries with interruptible exponential backoff when a model
   call fails for a temporary reason (rate limit, overload, network, temporary
   5xx) before any of its output was shown, announced by a new `retrying`
-  protocol event (protocol version 2; tested against mock servers only). In
+  protocol event (protocol version 2; tested against mock servers only); an
+  MCP client (`crates/yular-mcp`): the servers listed in the user's own
+  `mcp.toml` (never a project file) start once with yular, their tools are
+  offered next to the built-in ones, every call asks for approval unless a
+  user allow rule names the tool, and `/mcp` and `yular mcp` report on them.
+  Its limits: stdio servers only, tools only (no resources, prompts or
+  sampling), the revisions with the `initialize` handshake up to `2025-11-25`
+  (not `2026-07-28`), and a tool list read once at startup. It is tested
+  against in-memory and failing servers and was run by hand with `yular mcp`
+  on Windows; no live model has called an MCP tool yet. In
   progress: panic isolation and a total size limit for the
   `read` tool. Not done: context compaction (a
   session whose context overflows gets stuck today), a live cost display,
-  background processes, sandboxing and the MCP client.
+  background processes and sandboxing.
 
 | Stage | What gets built | Done when | Status |
 |---|---|---|---|

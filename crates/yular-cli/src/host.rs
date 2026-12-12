@@ -19,6 +19,7 @@ use yular_store::{SessionRecord, SessionStore};
 use yular_tools::builtin_tools;
 
 use crate::args::{Args, SignInProvider};
+use crate::mcp::McpServers;
 use crate::output::Printer;
 use crate::sessions::{self, Selection};
 use crate::settings::{LANGUAGES, Settings};
@@ -49,6 +50,9 @@ pub struct HostSetup {
     pub provider: Option<ProviderKind>,
     /// `--model`, used for new sessions that do not ask for one.
     pub model: Option<String>,
+    /// The MCP servers, started once for the whole run. Every session gets
+    /// their tools, so reopening a session does not restart them.
+    pub mcp: McpServers,
 }
 
 /// Which session [`CliHost::open`] opens.
@@ -171,6 +175,17 @@ impl CliHost {
         &self.setup.cwd
     }
 
+    /// The MCP servers of this run.
+    pub fn mcp(&self) -> &McpServers {
+        &self.setup.mcp
+    }
+
+    /// Stops the MCP servers, for a bounded time. Call it on every way out
+    /// once the sessions are closed; their tools fail from then on.
+    pub async fn shutdown_mcp(&self) {
+        self.setup.mcp.shutdown().await;
+    }
+
     /// The saved sessions, newest first: those of the working directory, or
     /// all of them. The error is ready to show.
     pub async fn sessions(&self, all: bool) -> Result<Vec<SessionRecord>, String> {
@@ -258,9 +273,11 @@ impl CliHost {
             }
             _ => Vec::new(),
         };
+        let mut tools = builtin_tools();
+        tools.extend(self.setup.mcp.tools());
         let session = start_session(SessionSetup {
             provider,
-            tools: builtin_tools(),
+            tools,
             store: self.setup.store.clone(),
             dirs: self.setup.dirs.clone(),
             cwd: self.setup.cwd.clone(),
@@ -515,6 +532,7 @@ mod tests {
             allow_all: false,
             provider,
             model: model.map(str::to_owned),
+            mcp: McpServers::not_started(&config_dir),
         });
         Fixture {
             _temp: temp,
@@ -838,6 +856,7 @@ mod tests {
                 allow_all: false,
                 provider: None,
                 model: None,
+                mcp: McpServers::not_started(&fixture.config_dir),
             })
         };
         assert_eq!(next(&fixture).language().as_deref(), Some("tr"));
@@ -867,6 +886,317 @@ mod tests {
         drop(writer);
         assert_eq!(receiver.try_recv().unwrap(), "last");
         assert!(receiver.try_recv().is_err());
+    }
+
+    // --- MCP tools ------------------------------------------------------------
+
+    mod mcp {
+        use std::collections::VecDeque;
+        use std::time::Duration;
+
+        use serde_json::{Value, json};
+        use tokio::io::{
+            AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, ReadHalf, WriteHalf,
+        };
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, Respond, ResponseTemplate};
+        use yular_mcp::{Connected, McpServer, StreamOptions};
+        use yular_protocol::{ApprovalDecision, ApprovalRequest, Event, EventEnvelope};
+
+        use super::*;
+
+        /// How long a test waits for something before deciding it is not
+        /// coming.
+        const PATIENCE: Duration = Duration::from_secs(10);
+
+        /// The server's end of an in-memory MCP connection.
+        struct FakeServer {
+            reader: BufReader<ReadHalf<DuplexStream>>,
+            writer: WriteHalf<DuplexStream>,
+        }
+
+        impl FakeServer {
+            async fn recv(&mut self) -> Value {
+                let mut line = String::new();
+                tokio::time::timeout(PATIENCE, self.reader.read_line(&mut line))
+                    .await
+                    .expect("the client sent nothing")
+                    .unwrap();
+                serde_json::from_str(&line).expect("one JSON message per line")
+            }
+
+            async fn reply(&mut self, request: &Value, result: Value) {
+                let message = json!({ "jsonrpc": "2.0", "id": request["id"], "result": result });
+                let mut line = serde_json::to_vec(&message).unwrap();
+                line.push(b'\n');
+                self.writer.write_all(&line).await.unwrap();
+                self.writer.flush().await.unwrap();
+            }
+        }
+
+        /// A server named `docs` with one tool, `search`, connected over a
+        /// pipe: the handshake is played here, the rest by the test.
+        async fn docs_server() -> (McpServer, FakeServer) {
+            let (client, server) = tokio::io::duplex(1 << 16);
+            let (client_reader, client_writer) = tokio::io::split(client);
+            let (server_reader, server_writer) = tokio::io::split(server);
+            let mut fake = FakeServer {
+                reader: BufReader::new(server_reader),
+                writer: server_writer,
+            };
+            let handshake = async {
+                let initialize = fake.recv().await;
+                assert_eq!(initialize["method"], "initialize");
+                fake.reply(
+                    &initialize,
+                    json!({
+                        "protocolVersion": "2025-11-25",
+                        "capabilities": { "tools": {} },
+                        "serverInfo": { "name": "fake-docs", "version": "1.0.0" }
+                    }),
+                )
+                .await;
+                assert_eq!(fake.recv().await["method"], "notifications/initialized");
+                let list = fake.recv().await;
+                assert_eq!(list["method"], "tools/list");
+                fake.reply(
+                    &list,
+                    json!({ "tools": [{
+                        "name": "search",
+                        "description": "Searches the docs.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": { "q": { "type": "string" } }
+                        }
+                    }] }),
+                )
+                .await;
+            };
+            let (server, ()) = tokio::join!(
+                McpServer::connect_streams(
+                    "docs",
+                    client_reader,
+                    client_writer,
+                    StreamOptions::default()
+                ),
+                handshake
+            );
+            (server.expect("the fake server connects"), fake)
+        }
+
+        /// Answers the model endpoint with these responses, in order.
+        struct Script(std::sync::Mutex<VecDeque<ResponseTemplate>>);
+
+        impl Respond for Script {
+            fn respond(&self, _request: &wiremock::Request) -> ResponseTemplate {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_else(|| ResponseTemplate::new(418))
+            }
+        }
+
+        /// A streamed Anthropic response holding one content block.
+        fn response(block: Value, delta: Value, stop_reason: &str) -> ResponseTemplate {
+            let events = [
+                json!({ "type": "message_start", "message": {
+                    "id": "msg", "type": "message", "role": "assistant", "content": [],
+                    "model": "claude-test", "stop_reason": null, "stop_sequence": null,
+                    "usage": { "input_tokens": 1, "output_tokens": 1 } } }),
+                json!({ "type": "content_block_start", "index": 0, "content_block": block }),
+                json!({ "type": "content_block_delta", "index": 0, "delta": delta }),
+                json!({ "type": "content_block_stop", "index": 0 }),
+                json!({ "type": "message_delta",
+                        "delta": { "stop_reason": stop_reason, "stop_sequence": null },
+                        "usage": { "output_tokens": 2 } }),
+                json!({ "type": "message_stop" }),
+            ];
+            let body: String = events
+                .iter()
+                .map(|event| {
+                    format!(
+                        "event: {}\ndata: {event}\n\n",
+                        event["type"].as_str().unwrap()
+                    )
+                })
+                .collect();
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(body)
+        }
+
+        fn search_call(id: &str, query: &str) -> ResponseTemplate {
+            response(
+                json!({ "type": "tool_use", "id": id, "name": "docs__search", "input": {} }),
+                json!({ "type": "input_json_delta",
+                        "partial_json": json!({ "q": query }).to_string() }),
+                "tool_use",
+            )
+        }
+
+        fn answer(text: &str) -> ResponseTemplate {
+            response(
+                json!({ "type": "text", "text": "" }),
+                json!({ "type": "text_delta", "text": text }),
+                "end_turn",
+            )
+        }
+
+        async fn next_event(events: &mut mpsc::UnboundedReceiver<EventEnvelope>) -> Event {
+            tokio::time::timeout(PATIENCE, events.recv())
+                .await
+                .expect("the session went quiet")
+                .expect("the session ended")
+                .event
+        }
+
+        async fn approval(events: &mut mpsc::UnboundedReceiver<EventEnvelope>) -> ApprovalRequest {
+            loop {
+                match next_event(events).await {
+                    Event::ApprovalRequested { request } => return request,
+                    Event::TurnFailed { error, .. } => panic!("the turn failed: {error:?}"),
+                    _ => {}
+                }
+            }
+        }
+
+        async fn turn_finished(events: &mut mpsc::UnboundedReceiver<EventEnvelope>) {
+            loop {
+                match next_event(events).await {
+                    Event::TurnFinished { .. } => return,
+                    Event::TurnFailed { error, .. } => panic!("the turn failed: {error:?}"),
+                    _ => {}
+                }
+            }
+        }
+
+        /// Asks for a search, checks the question, approves it, plays the
+        /// server's answer and waits for the end of the turn. The server's
+        /// next message must be the call: no new handshake comes first.
+        async fn search_once(
+            session: &SessionHandle,
+            fake: &mut FakeServer,
+            query: &str,
+            found: &str,
+        ) {
+            let mut events = session.subscribe();
+            session
+                .send(Command::SendInput {
+                    text: format!("search for {query}"),
+                })
+                .unwrap();
+            let request = approval(&mut events).await;
+            assert_eq!(request.tool_name, "docs__search");
+            assert_eq!(
+                request.summary,
+                format!("docs: search {{\"q\":\"{query}\"}}")
+            );
+            // Nothing to remember: every call of an MCP tool is asked about.
+            assert!(request.options.is_empty(), "{:?}", request.options);
+            session
+                .send(Command::ResolveApproval {
+                    request_id: request.request_id,
+                    decision: ApprovalDecision::Allow,
+                })
+                .unwrap();
+            let call = fake.recv().await;
+            assert_eq!(call["method"], "tools/call", "{call}");
+            assert_eq!(call["params"]["name"], "search");
+            assert_eq!(call["params"]["arguments"], json!({ "q": query }));
+            fake.reply(
+                &call,
+                json!({ "content": [{ "type": "text", "text": found }] }),
+            )
+            .await;
+            turn_finished(&mut events).await;
+        }
+
+        #[tokio::test]
+        async fn mcp_tools_are_offered_asked_about_called_and_kept_when_the_session_reopens() {
+            let api = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/messages"))
+                .respond_with(Script(std::sync::Mutex::new(VecDeque::from([
+                    search_call("toolu_1", "retry"),
+                    answer("The docs explain the retry policy."),
+                    search_call("toolu_2", "cache"),
+                    answer("And the cache."),
+                ]))))
+                .mount(&api)
+                .await;
+            let uri = api.uri();
+            let temp = tempfile::tempdir().unwrap();
+            let project = temp.path().join("project");
+            std::fs::create_dir(&project).unwrap();
+            let config_dir = temp.path().join("config");
+            let (server, mut fake) = docs_server().await;
+            let host = CliHost::new(HostSetup {
+                env: environment(
+                    &config_dir,
+                    &[("ANTHROPIC_API_KEY", "a-key"), ("ANTHROPIC_BASE_URL", &uri)],
+                ),
+                dirs: YularDirs {
+                    config_dir: config_dir.clone(),
+                    data_dir: temp.path().join("data"),
+                },
+                store: Arc::new(MemoryStore::new()),
+                cwd: yular_core::normalise_canonical_path(&project.canonicalize().unwrap()),
+                max_steps: 5,
+                allow_all: false,
+                provider: None,
+                model: None,
+                mcp: McpServers::from_connected(&config_dir, Connected::from_servers(vec![server])),
+            });
+
+            let opened = host.open(request(OpenTarget::New)).await.unwrap();
+            let id = opened.session.info().id.clone();
+            search_once(
+                &opened.session,
+                &mut fake,
+                "retry",
+                "found: the retry policy",
+            )
+            .await;
+            close(&opened.session).await;
+
+            // Reopened with another model: the same connection serves it.
+            let opened = host
+                .open(OpenRequest {
+                    model: Some("claude-other".into()),
+                    ..request(OpenTarget::Current(id))
+                })
+                .await
+                .unwrap();
+            assert_eq!(opened.session.info().model, "claude-other");
+            search_once(&opened.session, &mut fake, "cache", "found: the cache").await;
+            close(&opened.session).await;
+
+            let bodies: Vec<Value> = api
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .map(|request| serde_json::from_slice(&request.body).unwrap())
+                .collect();
+            assert_eq!(bodies.len(), 4);
+            for body in &bodies {
+                let tools: Vec<&str> = body["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|tool| tool["name"].as_str())
+                    .collect();
+                assert!(tools.contains(&"docs__search"), "{tools:?}");
+                assert!(tools.contains(&"read"), "{tools:?}");
+            }
+            // The server's answer went back to the model.
+            assert!(bodies[1].to_string().contains("found: the retry policy"));
+            assert!(bodies[3].to_string().contains("found: the cache"));
+            assert_eq!(bodies[3]["model"], "claude-other");
+
+            host.shutdown_mcp().await;
+        }
     }
 
     #[test]
