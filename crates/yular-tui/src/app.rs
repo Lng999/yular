@@ -1480,6 +1480,9 @@ impl App {
             self.note_text(text, Tone::Muted);
         }
         self.session = Some(session);
+        if let Some(notice) = view.notice {
+            self.note_text(notice, Tone::Muted);
+        }
         for warning in view.warnings {
             let text = self
                 .language

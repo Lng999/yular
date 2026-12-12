@@ -20,5 +20,11 @@ unicode-width.workspace = true
 yular-core.workspace = true
 yular-protocol.workspace = true
 
+[dev-dependencies]
+tempfile.workspace = true
+yular-providers.workspace = true
+yular-store.workspace = true
+yular-tools.workspace = true
+
 [lints]
 workspace = true

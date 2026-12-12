@@ -91,6 +91,10 @@ pub struct Opened {
     pub cwd: String,
     /// The saved messages, oldest first. Empty for a new session.
     pub history: Vec<Message>,
+    /// A line to show whenever this session opens, if its credentials need
+    /// one: a plan sign-in says which plan pays for the requests, which the
+    /// provider's guidelines ask to be shown wherever the plan is used.
+    pub notice: Option<String>,
 }
 
 impl Opened {
@@ -108,6 +112,7 @@ impl Opened {
             message_count: info.message_count,
             warnings: info.warnings.clone(),
             history: self.history,
+            notice: self.notice,
         };
         (self.session, view)
     }
@@ -135,6 +140,8 @@ pub struct SessionView {
     pub warnings: Vec<String>,
     /// The saved messages, oldest first; empty for a new session.
     pub history: Vec<Message>,
+    /// A line to show each time it opens, such as which plan is in use.
+    pub notice: Option<String>,
 }
 
 /// One saved session, as the session picker lists it.

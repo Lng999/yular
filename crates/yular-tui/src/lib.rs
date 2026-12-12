@@ -33,6 +33,9 @@
 //!
 //! - [`term`]: the one layer that does touch the terminal: it paints frames,
 //!   switches raw mode on and off, and reads the keyboard as [`input`]s.
+//!
+//! And [`run`] ties it all together: it takes over the terminal and runs the
+//! interface until the user leaves it.
 
 pub mod app;
 pub mod editor;
@@ -42,6 +45,7 @@ pub mod i18n;
 pub mod input;
 pub mod markdown;
 pub mod mascot;
+mod run;
 pub mod slash;
 pub mod style;
 pub mod term;
@@ -50,5 +54,6 @@ mod view;
 pub use app::{App, Effect};
 pub use host::Host;
 pub use i18n::Language;
+pub use run::run;
 
 pub use style::{Color, Line, Span, Style};

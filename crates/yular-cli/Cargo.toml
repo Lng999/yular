@@ -23,6 +23,7 @@ yular-store.workspace = true
 yular-protocol.workspace = true
 yular-providers.workspace = true
 yular-tools.workspace = true
+yular-tui.workspace = true
 
 [dev-dependencies]
 base64.workspace = true

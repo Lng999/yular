@@ -17,6 +17,7 @@ yular-core = { path = "crates/yular-core" }
 yular-protocol = { path = "crates/yular-protocol" }
 yular-providers = { path = "crates/yular-providers" }
 yular-tools = { path = "crates/yular-tools" }
+yular-tui = { path = "crates/yular-tui" }
 
 async-trait = "0.1"
 # Encodes PKCE values and OAuth state as base64url (ChatGPT sign-in).

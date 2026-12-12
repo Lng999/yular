@@ -9,6 +9,7 @@ mod sessions;
 mod settings;
 mod setup;
 mod text;
+mod tui;
 
 use std::future::Future;
 use std::io::IsTerminal;
@@ -127,6 +128,9 @@ async fn run(args: Args, printer: Arc<Printer>) -> ExitCode {
             }
             Err(error) => fail(&printer, &error),
         };
+    }
+    if tui::wanted(&args, yular_tui::term::is_interactive()) {
+        return tui::run(host, &args, &printer).await;
     }
     let opened = match host.open_line_mode(&args).await {
         Ok(opened) => opened,

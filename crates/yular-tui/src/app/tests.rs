@@ -29,6 +29,7 @@ fn view(n: u32) -> SessionView {
         message_count: 0,
         warnings: Vec::new(),
         history: Vec::new(),
+        notice: None,
     }
 }
 
@@ -198,6 +199,26 @@ fn the_banner_shows_the_mascot_version_model_and_directory() {
     assert!(text.contains("~/proj"));
     assert!(text.contains("/help"));
     assert!(harness.committed[0].starts_with('╭'));
+}
+
+#[test]
+fn a_credential_notice_is_shown_whenever_its_session_opens() {
+    let notice = "Using ChatGPT plan. Manage usage: https://chatgpt.com/settings/usage";
+    let mut harness = Harness::new(Ok(SessionView {
+        notice: Some(notice.into()),
+        ..view(1)
+    }));
+    assert_eq!(harness.committed_text().matches(notice).count(), 1);
+
+    let effects = harness.submit("/model gpt-other");
+    assert!(matches!(effects[..], [Effect::Open { .. }]));
+    harness.app.open_finished(Ok(SessionView {
+        model: "gpt-other".into(),
+        notice: Some(notice.into()),
+        ..view(1)
+    }));
+    harness.render();
+    assert_eq!(harness.committed_text().matches(notice).count(), 2);
 }
 
 #[test]

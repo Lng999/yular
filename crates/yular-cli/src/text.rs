@@ -20,8 +20,9 @@ use crate::setup::{CredentialKind, ProviderKind, SetupError};
 /// The one-line description in `--help`.
 pub const ABOUT: &str = "A coding agent that works in your terminal.";
 /// Help for the prompt argument.
-pub const HELP_PROMPT: &str =
-    "Run this one prompt and exit. Without it, yular reads prompts line by line until /exit";
+pub const HELP_PROMPT: &str = "Run this one prompt and exit. Without it, yular opens the \
+interactive interface in a terminal, or reads prompts line by line until /exit when input is \
+piped";
 /// Help for `--provider`.
 pub const HELP_PROVIDER: &str = "The model provider to use [default: Anthropic if \
 ANTHROPIC_API_KEY, then OPENAI_API_KEY, then a ChatGPT sign-in, then a Claude subscription sign-in]";
@@ -126,6 +127,31 @@ pub fn using_chatgpt_plan(email: Option<&str>) -> String {
         ),
         None => format!("Using ChatGPT plan. Manage usage: {USAGE_SETTINGS_URL}"),
     }
+}
+
+// --- Terminal interface ------------------------------------------------------
+
+/// The credentials of a session as the interface shows them, in the status
+/// bar and the banner. `account` is the ChatGPT account, already masked.
+pub fn credential_label(kind: CredentialKind, account: Option<&str>) -> String {
+    match (kind, account) {
+        (CredentialKind::ApiKey(_), _) => "API key".to_owned(),
+        (CredentialKind::ChatGptSignIn, Some(account)) => format!("ChatGPT plan ({account})"),
+        (CredentialKind::ChatGptSignIn, None) => "ChatGPT plan".to_owned(),
+        (CredentialKind::ClaudeSignIn, _) => "Claude subscription".to_owned(),
+    }
+}
+
+/// Why a sign-in failed when it printed no error line of its own.
+pub const SIGN_IN_INCOMPLETE: &str = "the sign-in did not complete.";
+
+/// Why a sign-out failed when it printed no error line of its own.
+pub const SIGN_OUT_INCOMPLETE: &str = "the sign-out did not complete.";
+
+/// The terminal interface stopped because the terminal failed, printed once
+/// the terminal is back to normal.
+pub fn interface_error(error: &std::io::Error) -> String {
+    format!("error: the terminal interface stopped: {error}")
 }
 
 // --- Signing in and out -----------------------------------------------------

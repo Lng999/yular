@@ -3034,6 +3034,7 @@ dependencies = [
  "yular-providers",
  "yular-store",
  "yular-tools",
+ "yular-tui",
 ]
 
 [[package]]
@@ -3132,11 +3133,15 @@ dependencies = [
  "futures",
  "pulldown-cmark",
  "serde_json",
+ "tempfile",
  "tokio",
  "unicode-segmentation",
  "unicode-width",
  "yular-core",
  "yular-protocol",
+ "yular-providers",
+ "yular-store",
+ "yular-tools",
 ]
 
 [[package]]

@@ -34,7 +34,7 @@ mod events;
 mod guard;
 mod painter;
 #[cfg(test)]
-mod vt;
+pub(crate) mod vt;
 
 use std::ffi::OsStr;
 use std::io::{self, IsTerminal};

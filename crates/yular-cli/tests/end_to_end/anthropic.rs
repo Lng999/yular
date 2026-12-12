@@ -1012,3 +1012,26 @@ async fn json_output_reports_errors_before_the_session_opens_as_text() {
     assert!(run.stderr.contains("permissions.toml"), "{}", run.stderr);
     assert!(api.request_bodies().await.is_empty());
 }
+
+#[tokio::test]
+async fn without_a_terminal_a_plain_yular_keeps_the_line_mode() {
+    let api = FakeApi::start(Provider::Anthropic, vec![simple_answer("Hello there.")]).await;
+    let project = Project::new();
+
+    let run = run_yular(Invocation {
+        api: &api,
+        project: &project,
+        args: &[],
+        stdin: Some("hi\n"),
+        output: Output::Separate,
+    })
+    .await;
+
+    assert_success(&run);
+    // The answer as plain text, not painted by the terminal interface: no
+    // escape sequences, no banner, no input box.
+    assert_eq!(run.stdout, "Hello there.\n");
+    assert!(!run.stderr.contains('\x1b'), "{:?}", run.stderr);
+    assert!(!run.stderr.contains("yular v"), "{}", run.stderr);
+    assert_eq!(api.request_bodies().await.len(), 1);
+}

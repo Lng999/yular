@@ -8,7 +8,7 @@
 //! and read credentials afresh on every call.
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 
@@ -53,13 +53,6 @@ pub struct HostSetup {
 
 /// Which session [`CliHost::open`] opens.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "used by the terminal interface, which is wired up next"
-    )
-)]
 pub enum OpenTarget {
     /// A new, empty session in the working directory.
     New,
@@ -96,13 +89,6 @@ pub struct Opened {
     pub credentials: CredentialKind,
     /// The ChatGPT account in use, with the email address masked the way
     /// yular always prints it. `None` for every other kind of credentials.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "used by the terminal interface, which is wired up next"
-        )
-    )]
     pub account: Option<String>,
     /// A line to show whenever the session starts, if its credentials need
     /// one: a plan sign-in says which plan pays for the requests.
@@ -110,13 +96,6 @@ pub struct Opened {
     /// The saved messages, oldest first, for showing the conversation so far.
     /// Empty for a new session, and always empty in the line mode, which
     /// does not show it.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "used by the terminal interface, which is wired up next"
-        )
-    )]
     pub history: Vec<Message>,
 }
 
@@ -150,6 +129,11 @@ impl CliHost {
         }
     }
 
+    /// The canonical working directory for new sessions.
+    pub fn cwd(&self) -> &Path {
+        &self.setup.cwd
+    }
+
     /// The saved sessions, newest first: those of the working directory, or
     /// all of them. The error is ready to show.
     pub async fn sessions(&self, all: bool) -> Result<Vec<SessionRecord>, String> {
@@ -169,6 +153,25 @@ impl CliHost {
             args.provider,
             args.model.clone(),
             Front::Lines,
+        )
+        .await
+    }
+
+    /// Opens the session the command line asks for, for the terminal
+    /// interface: `--continue` and `--resume` select a saved session (whose
+    /// history is loaded for display), and `--provider` and `--model` apply
+    /// as in the line mode, except that switching a saved session to another
+    /// provider without `--model` picks that provider's default model, as
+    /// `/provider` does.
+    pub async fn open_startup(&self, args: &Args) -> Result<Opened, String> {
+        let (open, record) =
+            sessions::select(self.setup.store.clone(), args, &self.setup.cwd).await?;
+        self.open_found(
+            open,
+            record,
+            args.provider,
+            args.model.clone(),
+            Front::Interface,
         )
         .await
     }
@@ -249,13 +252,6 @@ impl CliHost {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "used by the terminal interface, which is wired up next"
-    )
-)]
 impl CliHost {
     /// Opens a session for the terminal interface. The error is ready to
     /// show, worded exactly as the line mode words it.
@@ -671,6 +667,28 @@ mod tests {
         ]);
         let error = fixture.host.open_line_mode(&args).await.err().unwrap();
         assert!(error.contains("explicitly select a model"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn the_interface_starts_with_the_session_the_flags_select_and_its_history() {
+        let fixture = fixture();
+        let id = saved_session(&fixture).await;
+        for flags in [vec!["--continue"], vec!["--resume", text::short_id(&id)]] {
+            let args = Args::parse_from(std::iter::once("yular").chain(flags.iter().copied()));
+            let opened = fixture.host.open_startup(&args).await.unwrap();
+            assert_eq!(opened.session.info().id, id, "{flags:?}");
+            assert!(opened.session.info().resumed);
+            assert_eq!(opened.history, conversation());
+            close(&opened.session).await;
+        }
+
+        let args = Args::parse_from(["yular", "--model", "chosen", "--provider", "openai"]);
+        let opened = fixture.host.open_startup(&args).await.unwrap();
+        assert_ne!(opened.session.info().id, id);
+        assert_eq!(opened.session.info().provider, "openai");
+        assert_eq!(opened.session.info().model, "chosen");
+        assert!(opened.history.is_empty());
+        close(&opened.session).await;
     }
 
     #[tokio::test]
