@@ -4,6 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use yular_core::{OpenMode, YularDirs, normalise_canonical_path};
+use yular_protocol::{Message, SessionId};
 use yular_store::{
     MemoryStore, SessionFilter, SessionRecord, SessionStore, SqliteStore, StoreError,
 };
@@ -39,29 +40,63 @@ pub async fn open_store(
     .map_err(|error| StoreError::Io(error.to_string()))?
 }
 
+/// Which session to open, before anything has been looked up.
+#[derive(Debug, Clone)]
+pub enum Selection {
+    /// A new, empty session.
+    New,
+    /// A saved session named by a unique part of its id (`--resume`).
+    Fragment(String),
+    /// The most recently used session in the working directory (`--continue`).
+    Newest,
+    /// A saved session whose full id is already known.
+    Exact(SessionId),
+}
+
+impl Selection {
+    /// What the resume flags ask for.
+    pub fn from_args(args: &Args) -> Self {
+        if let Some(fragment) = &args.resume {
+            Selection::Fragment(fragment.clone())
+        } else if args.continue_session {
+            Selection::Newest
+        } else {
+            Selection::New
+        }
+    }
+}
+
 /// Resolve resume flags and read only the selected session's record.
 pub async fn select(
     store: Arc<dyn SessionStore>,
     args: &Args,
     cwd: &Path,
 ) -> Result<(OpenMode, Option<SessionRecord>), String> {
-    let fragment = args.resume.clone();
-    let continue_session = args.continue_session;
+    resolve(store, Selection::from_args(args), cwd).await
+}
+
+/// Find the selected session and read only its record.
+pub async fn resolve(
+    store: Arc<dyn SessionStore>,
+    selection: Selection,
+    cwd: &Path,
+) -> Result<(OpenMode, Option<SessionRecord>), String> {
     let cwd = cwd.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        let id = if let Some(fragment) = fragment {
-            Some(store.resolve_id(&fragment).map_err(text::start_error)?)
-        } else if continue_session {
-            Some(
+        let id = match selection {
+            Selection::New => None,
+            Selection::Fragment(fragment) => {
+                Some(store.resolve_id(&fragment).map_err(text::start_error)?)
+            }
+            Selection::Newest => Some(
                 matching_records(store.as_ref(), &cwd, false)
                     .map_err(text::start_error)?
                     .first()
                     .ok_or_else(|| text::NO_SESSION.to_owned())?
                     .id
                     .clone(),
-            )
-        } else {
-            None
+            ),
+            Selection::Exact(id) => Some(id),
         };
         match id {
             Some(id) => {
@@ -74,6 +109,14 @@ pub async fn select(
     })
     .await
     .map_err(text::start_error)?
+}
+
+/// The saved messages of one session, oldest first.
+pub async fn history(store: Arc<dyn SessionStore>, id: SessionId) -> Result<Vec<Message>, String> {
+    tokio::task::spawn_blocking(move || store.load_session(&id).map(|stored| stored.messages))
+        .await
+        .map_err(text::start_error)?
+        .map_err(text::start_error)
 }
 
 /// List records newest first.

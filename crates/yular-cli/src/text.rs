@@ -803,6 +803,43 @@ pub fn session_row(record: &yular_store::SessionRecord, now_ms: i64, all: bool) 
     )
 }
 
+// --- Settings ------------------------------------------------------------------
+
+/// The settings file exists but could not be read or parsed.
+pub fn settings_unreadable(path: &Path, reason: &str) -> String {
+    format!(
+        "warning: {} could not be read, so the default settings are used: {}",
+        display_path(path),
+        reason.trim()
+    )
+}
+
+/// The settings file names a language this build cannot show.
+pub fn settings_unknown_language(path: &Path, language: &str) -> String {
+    format!(
+        "warning: {} sets the language to {language:?}, which this build does not know, so \
+         the default language is used.",
+        display_path(path)
+    )
+}
+
+/// Saving a setting failed.
+pub fn settings_save_error(path: &Path, reason: &str) -> String {
+    format!(
+        "error: could not save the settings to {}: {}",
+        display_path(path),
+        reason.trim()
+    )
+}
+
+/// A language code that is not one of the supported ones.
+pub fn unknown_language(code: &str, known: &[&str]) -> String {
+    format!(
+        "error: unknown language {code:?}; choose one of {}.",
+        known.join(", ")
+    )
+}
+
 #[cfg(test)]
 mod tests {
     fn failure(error: ProviderError) -> ErrorInfo {
