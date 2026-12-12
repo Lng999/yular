@@ -12,8 +12,13 @@
 //! - [`editor`]: the input box as a state machine, with history and layout.
 //! - [`markdown`]: model replies from Markdown to lines.
 //! - [`mascot`]: yular's mascot.
+//! - [`input`]: what the person at the keyboard did, independent of the
+//!   terminal library.
+//! - [`frame`]: one picture of the interface, ready to be painted.
 
 pub mod editor;
+pub mod frame;
+pub mod input;
 pub mod markdown;
 pub mod mascot;
 pub mod style;
