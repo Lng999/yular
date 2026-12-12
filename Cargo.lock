@@ -2994,9 +2994,14 @@ dependencies = [
 name = "yular-tui"
 version = "0.0.1"
 dependencies = [
+ "async-trait",
  "pulldown-cmark",
+ "serde_json",
+ "tokio",
  "unicode-segmentation",
  "unicode-width",
+ "yular-core",
+ "yular-protocol",
 ]
 
 [[package]]

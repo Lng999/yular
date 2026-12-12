@@ -15,12 +15,34 @@
 //! - [`input`]: what the person at the keyboard did, independent of the
 //!   terminal library.
 //! - [`frame`]: one picture of the interface, ready to be painted.
+//!
+//! On top of them sits the interface itself, still without touching the
+//! terminal:
+//!
+//! - [`app`]: the state machine. It takes keys, protocol events, host results
+//!   and the time, and gives back effects (work for the run loop) and frames.
+//!   Its module documentation is the contract the run loop follows.
+//! - [`host`]: what the interface needs from the program around it (opening
+//!   sessions, signing in, settings), as the [`Host`] trait.
+//! - [`slash`]: the slash commands.
+//! - [`i18n`]: the interface languages and every text it shows.
+//!
+//! The view, which turns the state into lines, is internal to the crate.
 
+pub mod app;
 pub mod editor;
 pub mod frame;
+pub mod host;
+pub mod i18n;
 pub mod input;
 pub mod markdown;
 pub mod mascot;
+pub mod slash;
 pub mod style;
+mod view;
+
+pub use app::{App, Effect};
+pub use host::Host;
+pub use i18n::Language;
 
 pub use style::{Color, Line, Span, Style};
