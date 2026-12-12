@@ -42,14 +42,31 @@ The first public release, v0.1, covers stages 0 to 5.
   macOS; Linux/Windows CI and live runs of the new session path remain
   unverified. Windows console Ctrl-C behavior needs a real console check.
   There is no sandbox, event replay, input queue or context compaction.
+- **Stage 3 is implemented (as of 2026-12-12).** Plain `yular` in a terminal
+  opens an inline interface (`crates/yular-tui`): streamed output, approval
+  dialogs, diff previews, a session picker, slash commands, queued input and
+  English and Turkish text. The scriptable non-interactive mode (`--json`)
+  already existed. The interface's logic and painter are tested with unit tests
+  and a test-only virtual terminal. It has not been used by hand in a real
+  terminal (Windows Terminal, Warp, macOS or Linux terminals), and no live model
+  has been run through it, so the stage's check ("good enough for daily work")
+  is still open. See the [README](../README.md#the-interactive-interface) for
+  the known limits.
+- **Stage 4 has started (as of 2026-12-12).** Done so far: Anthropic prompt
+  cache breakpoints on both request paths (a cache hit has not been confirmed
+  against the live service); connect (30 s) and idle (5 min) timeouts in every
+  model client. In progress: panic isolation and a total size limit for the
+  `read` tool. Not done: retries on transient errors, context compaction (a
+  session whose context overflows gets stuck today), a live cost display,
+  background processes, sandboxing and the MCP client.
 
 | Stage | What gets built | Done when | Status |
 |---|---|---|---|
 | **0. Groundwork** | Repository, licenses, workspace skeleton, CI on three platforms | The workspace builds and tests pass on macOS, Linux and Windows | Done |
 | **1. Smallest working loop** | Streaming provider clients, the agent loop, four tools (read, write, edit, shell), plain terminal output | It can find and fix a given bug in a small repository | Done (live check on macOS with a ChatGPT plan) |
 | **2. Core architecture** | The core/front-end protocol, session storage, the permission system, interrupting a running agent, project instruction files | A closed session resumes where it stopped; the core is tested without any interface | Implemented (macOS tests; Linux/Windows verification pending) |
-| **3. Terminal interface** | Streaming output, permission dialogs, diff view, session list, a scriptable non-interactive mode | It is good enough for daily work | Not started |
-| **4. Robustness** | Context compaction, prompt caching, live cost display, error recovery, background processes, sandboxing, MCP client | A session of several hours neither crashes nor loses its thread | Not started |
+| **3. Terminal interface** | Streaming output, permission dialogs, diff view, session list, a scriptable non-interactive mode | It is good enough for daily work | Implemented (manual verification in a real terminal pending) |
+| **4. Robustness** | Context compaction, prompt caching, live cost display, error recovery, background processes, sandboxing, MCP client | A session of several hours neither crashes nor loses its thread | In progress |
 | **5. First public release (v0.1)** | Documentation, release builds, one-command install | Someone new can install and use it with one command | Not started |
 | **6. Desktop app** | A Tauri shell with the core embedded: chat, diff viewer, session tabs | The same session opens consistently from both interfaces | Not started |
 | **7. Multiple models and sub-agents** | More providers, fallback chains, sub-agents in separate worktrees, a model routing table, budgets, running the core on another machine | A strong model plans, a cheaper one executes, and the cost breakdown is visible | Not started |

@@ -36,11 +36,16 @@ tools, memory and limits, and keeps it pointed at the task.
 - **Project instructions:** user and project `AGENTS.md` files, with
   `CLAUDE.md` as the project fallback, are included in the system prompt.
 - **Interruption:** Ctrl-C stops a turn and leaves a valid saved history.
-- **One-shot and interactive modes:** give a prompt as an argument to run one
-  task and exit, or start `yular` without one to type prompts line by line.
+- **Interactive terminal interface:** typing plain `yular` in a terminal opens
+  an inline interface with an input box, a status bar, slash commands, approval
+  dialogs and a session picker, in English or Turkish
+  ([details and verification status below](#the-interactive-interface)).
+- **One-shot, line and script modes:** give a prompt as an argument to run one
+  task and exit; pipe input to read one prompt per line; or add `--json` for
+  machine-readable output.
 
-The full-screen terminal interface, desktop app, sandbox and context compaction
-remain for later stages in the [roadmap](docs/ROADMAP.md).
+The desktop app, sandbox and context compaction remain for later stages in the
+[roadmap](docs/ROADMAP.md).
 
 ## Building and running
 
@@ -66,6 +71,8 @@ cargo install --path crates/yular-cli
 This builds a release binary and puts it in Cargo's bin directory
 (`~/.cargo/bin`, or `%USERPROFILE%\.cargo\bin` on Windows), which rustup adds
 to your `PATH`. Run the same command again to update it after a `git pull`.
+After that, typing `yular` in a terminal opens the
+[interactive interface](#the-interactive-interface).
 
 ### Environment variables
 
@@ -82,11 +89,106 @@ Claude subscription sign-in. With an explicit provider, its API key wins over
 its sign-in. yular never prints a key, and removes it from error messages that a
 server echoes it in.
 
+### The interactive interface
+
+**When it opens.** Plain `yular` opens the interface when all of these hold:
+no subcommand, no prompt (neither the argument nor `-p`), no `--json`, and both
+standard input and standard output are terminals. Otherwise the line mode and
+script mode work as before: `yular "…"`, `-p`, piped input and `--json` are
+unchanged. It also opens without any stored credentials; sign in from inside
+with `/login`.
+
+**Layout.** The interface is inline: it does not use the alternate screen, so
+finished output stays in the terminal's normal scrollback. A banner with the
+mascot (a small horse head in a halter) and the version is printed at startup.
+Below the output sit the input box and, while a turn runs, a status line with a
+spinner, the elapsed time and an `esc to interrupt` hint. The bottom row is a
+status bar: model, credential and directory (or `no session` and the directory)
+on the left, and on the right `auto-approve` when `-y` is on, the language
+code, the session's token counts and the last context size. On narrow
+terminals the right side drops the context size, then the tokens, then the
+language first.
+
+The command-line options `--provider`, `--model`, `-y`, `--continue`,
+`--resume`, `--ephemeral`, `-C` and `--max-steps` apply to the interface's
+first session as well.
+
+**Slash commands.** Typing `/` opens a menu of matching commands; unknown
+commands are reported, while text that starts with a path such as
+`/usr/bin/env` is sent as an ordinary message. Commands that replace the
+session are refused while a turn runs (press Esc first) or while a sign-in or
+other operation is in progress.
+
+| Command | Alias | What it does |
+|---|---|---|
+| `/help` | | Show the commands and keys |
+| `/login [anthropic\|openai]` | | Sign in to a provider; without a name, a picker asks |
+| `/logout [anthropic\|openai] [--forget]` | | Sign out of a provider |
+| `/status` | | Show the session and sign-in status |
+| `/model [id]` | | Show or change the model |
+| `/provider <anthropic\|openai> [model]` | | Switch the session to another provider |
+| `/resume [id]` | `/sessions` | Resume a saved session; without an id, a picker (press `a` to switch between this directory and all directories) |
+| `/new` | `/clear` | Start a new session |
+| `/language [en\|tr]` | `/lang` | Change the interface language |
+| `/exit` | `/quit` | Exit yular |
+
+`/model` and `/provider` close the running session and reopen the same session
+with the new model or provider, so its history is kept. There is no model
+catalog: type the model id yourself. Inside the interface, `/login anthropic`
+uses the browser route only; for the paste-code route run
+`yular login anthropic --paste-code` outside the interface.
+
+**Keys.**
+
+| Key | What it does |
+|---|---|
+| Enter | Send the message. While a turn runs, the message is queued and sent when the turn ends |
+| Shift+Enter, Alt+Enter, Ctrl+J, or `\` then Enter | New line |
+| ↑ / ↓ | Move between lines of a multi-line input; on the top or bottom line, browse earlier messages. With the slash menu open, choose a command |
+| Tab | Complete the selected slash command |
+| Esc | Interrupt the running turn; close the slash menu; cancel a sign-in or sign-out in progress; go back from a picker or the reason box |
+| Ctrl+C | Clear the input if it has text; otherwise interrupt the running turn or cancel a sign-in. On an empty idle prompt, press it twice within two seconds to exit |
+| Ctrl+D | Exit when the input is empty; otherwise delete the character under the cursor |
+| Ctrl+L | Clear and redraw the screen |
+| ← → , Home, End, Backspace, Delete | Move and delete |
+| Ctrl+A / Ctrl+E | Start / end of the line |
+| Ctrl+U / Ctrl+K | Delete to the start / end of the line |
+| Ctrl+W | Delete the word before the cursor |
+| Ctrl+← / Ctrl+→ or Alt+B / Alt+F | Move by word |
+
+The usual Ctrl+B, Ctrl+F, Ctrl+P, Ctrl+N and Ctrl+H also work. If a turn fails or
+is interrupted, messages that were still queued return to the input box.
+
+**Approval dialog.** When a tool call needs approval, the dialog replaces the
+input box and shows what is asked, a preview or diff, and these choices:
+**Yes** (once), one or more **Yes, and remember** choices that show what is
+remembered and whether for this session or this project, **No**, and **No, and
+tell yular what to do instead**, which opens a box for your reason (Enter sends
+it, Esc goes back). Keys: ↑ ↓ or Tab to choose, Enter to confirm, `y` for yes,
+`n` for no, a digit to pick that numbered choice, Esc to deny. Ctrl+C interrupts
+the turn.
+
+**Language.** The interface's own text is English or Turkish and starts in
+English. `/language tr` (or `/lang tr`; without an argument a picker opens)
+switches at once and saves the choice as `language = "en"` or `language = "tr"`
+in `settings.toml` in yular's configuration directory, the same directory as
+`credentials.json`. Line mode, `--help` and error texts that come from the
+providers or the core stay in English.
+
+**What is verified.** The interface's logic and its painter are covered by
+unit tests and by a test-only virtual terminal. It has not yet been used by
+hand in real terminals (Windows Terminal, Warp, or the macOS and Linux
+terminals), and it has not yet been run through the interface against a live
+model. Known limits: the Windows console delivers a paste as individual
+keystrokes, so a fast burst of keys is handled with a heuristic; when the window
+width changes, refresh the screen with Ctrl+L; in terminals that draw characters
+such as `│ ─ • …` at double width (some CJK locales), the bottom area can shift.
+
 ### Options
 
 | Option | Meaning |
 |---|---|
-| `PROMPT` or `-p, --prompt PROMPT` | Run this one prompt and exit. Without it, yular reads prompts line by line until `/exit` or end of input |
+| `PROMPT` or `-p, --prompt PROMPT` | Run this one prompt and exit. Without it, yular opens the [interactive interface](#the-interactive-interface) in a terminal, or reads prompts line by line when input is piped |
 | `--provider anthropic\|openai` | The provider to use |
 | `--model ID` | The model to use. Defaults: `claude-opus-5-5` for Anthropic, `gpt-6.2-astra` for OpenAI with an API key, `gpt-6.2-sol` for OpenAI with a ChatGPT sign-in |
 | `-y, --yes` | Allow tool calls without asking, except deny rules and protected paths |
@@ -202,7 +304,9 @@ Ctrl-C during a turn cancels it. A partial model response is discarded; tools
 finish cancellation cleanup, and pending tool calls receive cancelled results.
 The interactive prompt then accepts another message. A second Ctrl-C before
 the turn ends waits up to one second for cleanup, then exits with code 130.
-Ctrl-C at an idle prompt exits. A forced exit cannot guarantee that a running tool has finished cleanup. The CLI prints
+Ctrl-C at an idle prompt exits. (This describes line mode; in the
+[interactive interface](#the-interactive-interface), Ctrl+C and Esc interrupt a
+turn, and Ctrl+C at an empty idle prompt must be pressed twice.) A forced exit cannot guarantee that a running tool has finished cleanup. The CLI prints
 usage after successful, failed and interrupted turns.
 
 ### JSON output for scripts
@@ -401,7 +505,7 @@ tokens: 230 input, 300 cached, 62 output
 ```
 
 This illustrates the event-driven line interface; text and counts depend on
-the model response. The interface is in English only for now.
+the model response. Line-mode output is in English.
 
 ## Security notes
 
@@ -440,8 +544,8 @@ See the [roadmap](docs/ROADMAP.md) for the order things will be built in.
 | `yular-permissions` | Permission decisions and remembered grants (no sandbox) |
 | `yular-store` | SQLite and in-memory session storage |
 | `yular-core` | The agent loop, session state, context management |
-| `yular-tui` | Full-screen terminal interface (not started) |
-| `yular-cli` | The `yular` binary, with a plain line-based interface |
+| `yular-tui` | The inline interactive terminal interface (input box, slash commands, approval dialogs, session picker, English and Turkish); the CLI starts it |
+| `yular-cli` | The `yular` binary: starts the interface in a terminal, and keeps the line mode and `--json` for prompts, pipes and scripts |
 
 ## License
 
