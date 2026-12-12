@@ -110,6 +110,12 @@
 //! - Commands that replace the session (`/model`, `/provider`, `/resume`,
 //!   `/new`, `/login`, `/logout`) are refused while a turn runs, with a hint
 //!   to press Esc first; they are also refused while another host call runs.
+//! - `/compact` sends `Command::Compact` and is treated like a turn while it
+//!   runs (input is queued, Esc cancels it, the commands above are refused),
+//!   but it is no turn: it ends with the compaction's own ending event, and
+//!   does not count as one. Compactions inside a turn (automatic, or to
+//!   recover from a conversation that no longer fits) show the same status
+//!   line and closing note within that turn.
 //! - Replacing the session always closes the current one first; if opening
 //!   the new one fails, there is no session, and the old one's id is shown
 //!   for `/resume`.
@@ -123,8 +129,8 @@ mod tests;
 use std::time::{Duration, Instant};
 
 use yular_protocol::{
-    AccessInfo, ApprovalDecision, ApprovalRequest, Command, ErrorKind, Event, EventEnvelope,
-    GrantScope, SessionId, StopReason, ToolCall, Usage,
+    AccessInfo, ApprovalDecision, ApprovalRequest, Command, CompactionTrigger, ErrorKind, Event,
+    EventEnvelope, GrantScope, SessionId, StopReason, ToolCall, Usage,
 };
 
 use crate::editor::Editor;
@@ -237,17 +243,39 @@ enum Phase {
         attempt: u32,
         max_attempts: u32,
     },
+    /// The core is replacing the older part of the conversation with a
+    /// summary.
+    Compacting,
 }
 
-/// A turn that was started and has not ended.
+/// A turn that was started and has not ended, or a compaction asked for
+/// with `/compact`: both keep the session busy in the same way (input is
+/// queued, Esc stops them, the session cannot be replaced meanwhile).
 #[derive(Debug, Clone)]
 struct Turn {
     started: Instant,
-    /// `TurnStarted` arrived; until then a rejection means it never began.
+    /// `TurnStarted` (or `CompactionStarted`) arrived; until then a
+    /// rejection means it never began.
     confirmed: bool,
     phase: Phase,
     output_tokens: u64,
     interrupting: bool,
+    /// This is a compaction asked for with `/compact`, not a turn: it ends
+    /// with the compaction's own ending event.
+    compaction: bool,
+}
+
+impl Turn {
+    fn new(now: Instant, confirmed: bool, phase: Phase, compaction: bool) -> Turn {
+        Turn {
+            started: now,
+            confirmed,
+            phase,
+            output_tokens: 0,
+            interrupting: false,
+            compaction,
+        }
+    }
 }
 
 /// Why a session is being opened.
@@ -782,13 +810,16 @@ impl App {
         self.entries
             .push(Entry::User(text.trim_end_matches('\n').to_owned()));
         self.effects.push(Effect::Send(Command::SendInput { text }));
-        self.turn = Some(Turn {
-            started: self.now,
-            confirmed: false,
-            phase: Phase::Thinking,
-            output_tokens: 0,
-            interrupting: false,
-        });
+        self.turn = Some(Turn::new(self.now, false, Phase::Thinking, false));
+    }
+
+    /// `/compact`: asks the session to summarise the older part of the
+    /// conversation. Until it ends, the app is busy as during a turn.
+    fn compact(&mut self) {
+        if self.can_switch(true) {
+            self.effects.push(Effect::Send(Command::Compact));
+            self.turn = Some(Turn::new(self.now, false, Phase::Compacting, true));
+        }
     }
 
     fn interrupt(&mut self) {
@@ -864,6 +895,7 @@ impl App {
             SlashCommand::Exit => self.exit(),
             SlashCommand::Status => self.status(),
             SlashCommand::Mcp => self.effects.push(Effect::McpStatus),
+            SlashCommand::Compact => self.compact(),
             SlashCommand::Language(None) => {
                 let selected = Language::ALL
                     .iter()
@@ -929,8 +961,12 @@ impl App {
     /// Whether a command that replaces the session may run now; says why
     /// not if it may not.
     fn can_switch(&mut self, needs_session: bool) -> bool {
-        let refusal = if self.turn.is_some() {
-            Some(Text::BusyTurn)
+        let refusal = if let Some(turn) = &self.turn {
+            Some(if turn.compaction {
+                Text::BusyCompacting
+            } else {
+                Text::BusyTurn
+            })
         } else if self.blocking.is_some() {
             Some(Text::BusyHost)
         } else if needs_session && self.session.is_none() {
@@ -1258,15 +1294,66 @@ impl App {
             Event::TurnStarted { .. } => match &mut self.turn {
                 Some(turn) => turn.confirmed = true,
                 None => {
-                    self.turn = Some(Turn {
-                        started: self.now,
-                        confirmed: true,
-                        phase: Phase::Thinking,
-                        output_tokens: 0,
-                        interrupting: false,
-                    });
+                    self.turn = Some(Turn::new(self.now, true, Phase::Thinking, false));
                 }
             },
+            Event::CompactionStarted { trigger, .. } => {
+                self.flush_reply();
+                match &mut self.turn {
+                    Some(turn) => {
+                        turn.phase = Phase::Compacting;
+                        if turn.compaction {
+                            turn.confirmed = true;
+                        }
+                    }
+                    // Asked for by another front end of the same session.
+                    None => {
+                        self.turn = Some(Turn::new(self.now, true, Phase::Compacting, true));
+                    }
+                }
+                // A compaction the user did not ask for says why it happens.
+                match trigger {
+                    CompactionTrigger::Manual => {}
+                    CompactionTrigger::Automatic => {
+                        self.note(Text::CompactingAutomatic, Tone::Muted);
+                    }
+                    CompactionTrigger::Recovery => {
+                        self.note(Text::CompactingRecovery, Tone::Muted);
+                    }
+                }
+            }
+            Event::CompactionFinished {
+                messages_before,
+                messages_after,
+                usage,
+                ..
+            } => {
+                self.usage.add(&usage);
+                // The last step measured the history before it was replaced.
+                self.context = None;
+                let text = self.language.fill(
+                    Text::Compacted,
+                    &[
+                        ("before", &messages_before.to_string()),
+                        ("after", &messages_after.to_string()),
+                    ],
+                );
+                self.note_text(text, Tone::Muted);
+                self.end_compaction(true);
+            }
+            Event::CompactionFailed { error, usage, .. } => {
+                self.usage.add(&usage);
+                let text = self.language.fill(
+                    Text::CompactionFailed,
+                    &[("message", error.message.lines().next().unwrap_or(""))],
+                );
+                self.note_text(text, Tone::Danger);
+                self.end_compaction(false);
+            }
+            Event::CompactionInterrupted { .. } => {
+                self.note(Text::CompactionCancelled, Tone::Warning);
+                self.end_compaction(false);
+            }
             Event::TextDelta { text } => {
                 self.reply.text.push_str(&text);
                 let pieces = self.reply.take_finished();
@@ -1398,6 +1485,9 @@ impl App {
                     (ErrorKind::StepLimit, _) => {
                         Some(self.language.text(Text::HintStepLimit).to_owned())
                     }
+                    (ErrorKind::ContextOverflow, _) => {
+                        Some(self.language.text(Text::HintContextOverflow).to_owned())
+                    }
                     _ => None,
                 };
                 if let Some(hint) = hint {
@@ -1438,6 +1528,26 @@ impl App {
     fn flush_reply(&mut self) {
         let pieces = self.reply.finish();
         self.entries.extend(pieces);
+    }
+
+    /// After a compaction's ending event: a `/compact` is over, and like a
+    /// turn it sends the next queued message if it succeeded, or puts the
+    /// queue back into the input box if not. A compaction inside a turn
+    /// leaves the turn running.
+    fn end_compaction(&mut self, succeeded: bool) {
+        match &mut self.turn {
+            Some(turn) if turn.compaction => {
+                self.end_turn();
+                if !succeeded {
+                    self.restore_queue();
+                } else if !self.queue.is_empty() {
+                    let next = self.queue.remove(0);
+                    self.send_prompt(next);
+                }
+            }
+            Some(turn) => turn.phase = Phase::Thinking,
+            None => {}
+        }
     }
 
     fn end_turn(&mut self) {
@@ -1904,6 +2014,7 @@ impl App {
                 (true, _) => Text::Interrupting,
                 (false, Phase::Thinking | Phase::Retrying { .. }) => Text::Thinking,
                 (false, Phase::Working) => Text::Working,
+                (false, Phase::Compacting) => Text::Compacting,
             };
             let mut details = vec![view::elapsed(
                 self.now.saturating_duration_since(turn.started),
@@ -1917,7 +2028,13 @@ impl App {
             }
             // While the approval dialog is open, Esc answers it instead.
             if !turn.interrupting && !matches!(self.overlay, Overlay::Approval(_)) {
-                details.push(language.text(Text::EscToInterrupt).to_owned());
+                // Esc cancels a `/compact`; inside a turn it stops the turn.
+                let esc = if turn.compaction {
+                    Text::EscToCancel
+                } else {
+                    Text::EscToInterrupt
+                };
+                details.push(language.text(esc).to_owned());
             }
             return Some(view::status_line(
                 spin,

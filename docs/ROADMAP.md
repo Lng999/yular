@@ -67,11 +67,19 @@ The first public release, v0.1, covers stages 0 to 5.
   sampling), the revisions with the `initialize` handshake up to `2025-11-25`
   (not `2026-07-28`), and a tool list read once at startup. It is tested
   against in-memory and failing servers and was run by hand with `yular mcp`
-  on Windows; no live model has called an MCP tool yet. In
-  progress: panic isolation and a total size limit for the
-  `read` tool. Not done: context compaction (a
-  session whose context overflows gets stuck today), a live cost display,
-  background processes and sandboxing.
+  on Windows; no live model has called an MCP tool yet. Context compaction:
+  the older part of a long conversation is replaced by a summary the same
+  model writes, while the most recent messages are kept word for word and the
+  replaced ones are archived in the session database (format version 3). It
+  happens with `/compact`, automatically before a model call once the last
+  call's input passed 150,000 tokens, and as a recovery when the provider
+  reports that a request does not fit, after which the same call is made once
+  more; a session whose context overflows is no longer stuck. New `compact`
+  command and compaction events (protocol version 3); tested against mock
+  providers only, and the providers' "too long" errors have not been seen
+  live. In progress: panic isolation and a total size limit for the
+  `read` tool. Not done: a live cost display, background processes and
+  sandboxing.
 
 | Stage | What gets built | Done when | Status |
 |---|---|---|---|

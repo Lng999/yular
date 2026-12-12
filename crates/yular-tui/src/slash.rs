@@ -88,6 +88,12 @@ pub const COMMANDS: &[CommandSpec] = &[
         about: Text::AboutResume,
     },
     CommandSpec {
+        name: "compact",
+        aliases: &[],
+        args: "",
+        about: Text::AboutCompact,
+    },
+    CommandSpec {
         name: "new",
         aliases: &["clear"],
         args: "",
@@ -136,6 +142,8 @@ pub enum SlashCommand {
     },
     /// `/resume [id]`; without an id, the session picker.
     Resume(Option<String>),
+    /// `/compact`: summarise the older part of the conversation.
+    Compact,
     /// `/new`.
     New,
     /// `/language [code]`; without one, a picker.
@@ -200,6 +208,7 @@ fn parse_args(spec: &'static CommandSpec, args: &[&str]) -> Result<SlashCommand,
         "help" => none(SlashCommand::Help),
         "status" => none(SlashCommand::Status),
         "mcp" => none(SlashCommand::Mcp),
+        "compact" => none(SlashCommand::Compact),
         "new" => none(SlashCommand::New),
         "exit" => none(SlashCommand::Exit),
         "login" => match args {
@@ -332,6 +341,11 @@ mod tests {
             parsed("/resume ab12"),
             SlashCommand::Resume(Some("ab12".into()))
         );
+        assert_eq!(parsed("/compact"), SlashCommand::Compact);
+        assert!(matches!(
+            parse("/compact now"),
+            Some(Err(SlashError::BadArgument { .. }))
+        ));
     }
 
     #[test]
@@ -374,6 +388,7 @@ mod tests {
         assert_eq!(names("s"), ["status", "resume"]);
         assert_eq!(names("cl"), ["new"]);
         assert_eq!(names("m"), ["mcp", "model"]);
+        assert_eq!(names("co"), ["compact"]);
         assert!(names("zzz").is_empty());
     }
 }

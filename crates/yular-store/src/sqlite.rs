@@ -15,8 +15,8 @@ use rusqlite::{
 use yular_protocol::{Message, SessionId, Usage};
 
 use crate::{
-    NewSession, SessionFilter, SessionRecord, SessionStore, SessionUpdate, StoreError,
-    StoredSession, TurnRecord, TurnStatus, cwd_text, next_revision, normalise_prefix,
+    ArchivedHistory, NewSession, SessionFilter, SessionRecord, SessionStore, SessionUpdate,
+    StoreError, StoredSession, TurnRecord, TurnStatus, cwd_text, next_revision, normalise_prefix,
     nothing_to_replace, now_ms,
 };
 
@@ -299,6 +299,71 @@ impl SessionStore for SqliteStore {
         })
     }
 
+    fn replace_history(
+        &self,
+        id: &SessionId,
+        expected_revision: u64,
+        messages: &[Message],
+        usage: &Usage,
+    ) -> Result<u64, StoreError> {
+        let usage = UsageColumns::from_usage(usage)?;
+        self.write(|tx| {
+            let (_, revision) = checked_message_state(tx, id, expected_revision)?;
+            let revision = next_revision(revision)?;
+            let now = now_ms();
+            let generation: i64 = tx
+                .query_row(sql::NEXT_ARCHIVE_GENERATION, [id.as_str()], |row| {
+                    row.get(0)
+                })
+                .map_err(db_error)?;
+            tx.execute(sql::ARCHIVE_MESSAGES, params![id.as_str(), generation, now])
+                .map_err(db_error)?;
+            tx.execute(sql::DELETE_MESSAGES, [id.as_str()])
+                .map_err(db_error)?;
+            let mut insert = tx.prepare_cached(sql::INSERT_MESSAGE).map_err(db_error)?;
+            for (position, message) in messages.iter().enumerate() {
+                insert
+                    .execute(params![
+                        id.as_str(),
+                        to_db_int(position as u64)?,
+                        to_json(message)?,
+                        now
+                    ])
+                    .map_err(db_error)?;
+            }
+            tx.execute(
+                sql::SET_MESSAGE_COUNT,
+                params![
+                    id.as_str(),
+                    to_db_int(messages.len() as u64)?,
+                    now,
+                    to_db_int(revision)?
+                ],
+            )
+            .map_err(db_error)?;
+            tx.execute(
+                sql::ADD_USAGE_TO_SESSION,
+                params![
+                    id.as_str(),
+                    usage.input,
+                    usage.output,
+                    usage.cache_read,
+                    usage.cache_creation,
+                ],
+            )
+            .map_err(db_error)?;
+            Ok(revision)
+        })
+    }
+
+    fn archived_histories(&self, id: &SessionId) -> Result<Vec<ArchivedHistory>, StoreError> {
+        self.read(|tx| {
+            // Reports a missing session rather than an empty archive.
+            select_session(tx, id)?;
+            select_archive(tx, id)
+        })
+    }
+
     fn record_turn(&self, id: &SessionId, turn: &TurnRecord) -> Result<(), StoreError> {
         let usage = UsageColumns::from_usage(&turn.usage)?;
         self.write(|tx| {
@@ -464,6 +529,41 @@ fn select_messages(tx: &Transaction<'_>, id: &SessionId) -> Result<Vec<Message>,
         messages.push(message);
     }
     Ok(messages)
+}
+
+/// Reads a session's archived histories, one per generation, oldest first.
+fn select_archive(
+    tx: &Transaction<'_>,
+    id: &SessionId,
+) -> Result<Vec<ArchivedHistory>, StoreError> {
+    let mut statement = tx
+        .prepare_cached(sql::SELECT_ARCHIVED_MESSAGES)
+        .map_err(db_error)?;
+    let mut rows = statement.query([id.as_str()]).map_err(db_error)?;
+    let mut histories: Vec<ArchivedHistory> = Vec::new();
+    let mut current_generation = None;
+    while let Some(row) = rows.next().map_err(db_error)? {
+        let generation: i64 = row.get(0).map_err(db_error)?;
+        let position: i64 = row.get(1).map_err(db_error)?;
+        let json: String = row.get(2).map_err(db_error)?;
+        let archived_at_ms: i64 = row.get(3).map_err(db_error)?;
+        if current_generation != Some(generation) {
+            current_generation = Some(generation);
+            histories.push(ArchivedHistory {
+                archived_at_ms,
+                messages: Vec::new(),
+            });
+        }
+        let history = histories.last_mut().expect("a history was just started");
+        let message = serde_json::from_str(&json).map_err(|err| {
+            StoreError::Corrupt(format!(
+                "archived message at position {position} (generation {generation}) of \
+                 session {id} cannot be read: {err}"
+            ))
+        })?;
+        history.messages.push(message);
+    }
+    Ok(histories)
 }
 
 /// Reads the message count and revision under the write lock, refusing stale writers.

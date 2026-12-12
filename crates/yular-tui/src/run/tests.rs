@@ -246,6 +246,7 @@ impl Host for FakeHost {
             max_steps: 5,
             allow_all: false,
             retry: yular_core::RetryPolicy::disabled(),
+            compaction: yular_core::CompactionPolicy::default(),
             open,
         })
         .await

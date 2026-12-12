@@ -186,6 +186,173 @@ fn replacing_in_an_empty_session_is_an_error(fixture: &Fixture) {
     ));
 }
 
+/// The usage of a history replacement in these tests.
+fn summary_usage() -> Usage {
+    Usage {
+        input_tokens: 1000,
+        output_tokens: 200,
+        cache_read_input_tokens: 30,
+        cache_creation_input_tokens: 4,
+    }
+}
+
+fn replacing_the_history_archives_the_messages_it_replaces(fixture: &Fixture) {
+    let store = &fixture.store;
+    let id = store.create_session(new_session()).unwrap().id;
+    let original = messages_of_every_kind();
+    store.append_messages(&id, 0, &original).unwrap();
+    store
+        .record_turn(&id, &turn(TurnStatus::Finished, 1))
+        .unwrap();
+    let before = store.session_record(&id).unwrap();
+
+    let compacted = [text("summary of the conversation"), text("latest input")];
+    assert_eq!(
+        store
+            .replace_history(&id, 1, &compacted, &summary_usage())
+            .unwrap(),
+        2
+    );
+
+    let loaded = store.load_session(&id).unwrap();
+    assert_eq!(loaded.messages, compacted);
+    assert_eq!(loaded.record.message_count, 2);
+    assert_eq!(loaded.record.revision, 2);
+    // The cost of the summary counts towards the session, but is no turn.
+    assert_eq!(loaded.record.turn_count, before.turn_count);
+    let mut usage = before.usage;
+    usage.add(&summary_usage());
+    assert_eq!(loaded.record.usage, usage);
+
+    let archive = store.archived_histories(&id).unwrap();
+    assert_eq!(archive.len(), 1);
+    assert_eq!(archive[0].messages, original);
+    assert!(archive[0].archived_at_ms >= before.updated_at_ms);
+
+    // The history goes on after the replacement.
+    store.append_messages(&id, 2, &[text("more")]).unwrap();
+    assert_eq!(
+        store.load_session(&id).unwrap().messages,
+        [
+            text("summary of the conversation"),
+            text("latest input"),
+            text("more")
+        ]
+    );
+
+    // A second replacement archives the first one's result, after it.
+    store
+        .replace_history(&id, 3, &[text("second summary")], &Usage::default())
+        .unwrap();
+    let archive = store.archived_histories(&id).unwrap();
+    assert_eq!(archive.len(), 2);
+    assert_eq!(archive[0].messages, original);
+    assert_eq!(
+        archive[1].messages,
+        [
+            text("summary of the conversation"),
+            text("latest input"),
+            text("more")
+        ]
+    );
+    assert_eq!(
+        store.load_session(&id).unwrap().messages,
+        [text("second summary")]
+    );
+}
+
+fn replacing_the_history_checks_the_expected_revision(fixture: &Fixture) {
+    let store = &fixture.store;
+    let id = store.create_session(new_session()).unwrap().id;
+    store
+        .append_messages(&id, 0, &[text("a"), text("b")])
+        .unwrap();
+    let before = store.load_session(&id).unwrap();
+
+    for wrong in [0, 2] {
+        assert_eq!(
+            store
+                .replace_history(&id, wrong, &[text("summary")], &summary_usage())
+                .unwrap_err(),
+            StoreError::Conflict {
+                expected: wrong,
+                actual: 1
+            }
+        );
+    }
+    // Nothing changed: not the history, not the usage, not the archive.
+    assert_eq!(store.load_session(&id).unwrap(), before);
+    assert!(store.archived_histories(&id).unwrap().is_empty());
+}
+
+fn replacing_the_history_of_a_missing_session_is_not_found(fixture: &Fixture) {
+    let missing = SessionId::generate();
+    assert!(matches!(
+        fixture
+            .store
+            .replace_history(&missing, 0, &[text("a")], &Usage::default()),
+        Err(StoreError::NotFound { .. })
+    ));
+    assert!(matches!(
+        fixture.store.archived_histories(&missing),
+        Err(StoreError::NotFound { .. })
+    ));
+}
+
+fn replacing_an_empty_history_archives_nothing(fixture: &Fixture) {
+    let store = &fixture.store;
+    let id = store.create_session(new_session()).unwrap().id;
+    assert!(store.archived_histories(&id).unwrap().is_empty());
+    assert_eq!(
+        store
+            .replace_history(&id, 0, &[text("a")], &Usage::default())
+            .unwrap(),
+        1
+    );
+    assert!(store.archived_histories(&id).unwrap().is_empty());
+    assert_eq!(store.load_session(&id).unwrap().messages, [text("a")]);
+}
+
+fn a_second_handle_sees_a_replaced_history_and_its_archive(fixture: &Fixture) {
+    let first = &fixture.store;
+    let id = first.create_session(new_session()).unwrap().id;
+    first
+        .append_messages(&id, 0, &[text("a"), text("b"), text("c")])
+        .unwrap();
+    first
+        .replace_history(&id, 1, &[text("summary"), text("c")], &summary_usage())
+        .unwrap();
+
+    let second = fixture.second_handle();
+    let loaded = second.load_session(&id).unwrap();
+    assert_eq!(loaded.messages, [text("summary"), text("c")]);
+    assert_eq!(loaded.record.revision, 2);
+    assert_eq!(
+        second.archived_histories(&id).unwrap()[0].messages,
+        [text("a"), text("b"), text("c")]
+    );
+    // A handle that has not seen the replacement cannot write over it.
+    assert_eq!(
+        second
+            .append_messages(&id, 1, &[text("stale")])
+            .unwrap_err(),
+        StoreError::Conflict {
+            expected: 1,
+            actual: 2
+        }
+    );
+    assert_eq!(
+        second
+            .replace_history(&id, 1, &[text("stale")], &Usage::default())
+            .unwrap_err(),
+        StoreError::Conflict {
+            expected: 1,
+            actual: 2
+        }
+    );
+    assert_eq!(first.load_session(&id).unwrap(), loaded);
+}
+
 fn turns_add_up_their_usage(fixture: &Fixture) {
     let store = &fixture.store;
     let id = store.create_session(new_session()).unwrap().id;
@@ -295,6 +462,10 @@ fn every_write_moves_the_update_time(fixture: &Fixture) {
     check("append_messages");
     store.replace_last_message(id, 1, &text("b")).unwrap();
     check("replace_last_message");
+    store
+        .replace_history(id, 2, &[text("c")], &Usage::default())
+        .unwrap();
+    check("replace_history");
     store
         .record_turn(id, &turn(TurnStatus::Finished, 1))
         .unwrap();
@@ -774,6 +945,11 @@ for_both_stores!(
     the_last_message_can_be_replaced,
     replacing_checks_the_expected_revision,
     replacing_in_an_empty_session_is_an_error,
+    replacing_the_history_archives_the_messages_it_replaces,
+    replacing_the_history_checks_the_expected_revision,
+    replacing_the_history_of_a_missing_session_is_not_found,
+    replacing_an_empty_history_archives_nothing,
+    a_second_handle_sees_a_replaced_history_and_its_archive,
     turns_add_up_their_usage,
     updating_changes_only_the_given_fields,
     every_write_moves_the_update_time,

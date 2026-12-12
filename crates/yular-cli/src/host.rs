@@ -286,6 +286,7 @@ impl CliHost {
             max_steps: self.setup.max_steps,
             allow_all: self.setup.allow_all,
             retry: crate::setup::retry_policy(&self.setup.env),
+            compaction: yular_core::CompactionPolicy::default(),
             open,
         })
         .await

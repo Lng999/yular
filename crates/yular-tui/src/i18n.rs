@@ -182,6 +182,7 @@ catalog! {
     Queued { en: "queued", tr: "sırada" }
     RetryingIn { en: "Retrying in {seconds}s…", tr: "{seconds} sn sonra yeniden denenecek…" }
     RetryAttempt { en: "attempt {attempt}/{max}", tr: "deneme {attempt}/{max}" }
+    Compacting { en: "Compacting the conversation…", tr: "Konuşma sıkıştırılıyor…" }
 
     // --- Hint line -----------------------------------------------------------
     HintIdle {
@@ -234,6 +235,30 @@ catalog! {
     HintStepLimit {
         en: "The turn reached its step limit; send a message to continue.",
         tr: "Tur adım sınırına ulaştı; devam etmek için bir mesaj gönderin."
+    }
+    HintContextOverflow {
+        en: "The conversation is too long for the model. Summarize it with /compact, or start over with /new.",
+        tr: "Konuşma model için fazla uzun. /compact ile özetleyin ya da /new ile baştan başlayın."
+    }
+    CompactingAutomatic {
+        en: "The conversation is getting long; compacting it to make room.",
+        tr: "Konuşma uzuyor; yer açmak için sıkıştırılıyor."
+    }
+    CompactingRecovery {
+        en: "The conversation no longer fits in the model's context window; compacting it and trying again.",
+        tr: "Konuşma artık modelin bağlam penceresine sığmıyor; sıkıştırılıp yeniden deneniyor."
+    }
+    Compacted {
+        en: "Compacted: {before} → {after} messages",
+        tr: "Sıkıştırıldı: {before} → {after} mesaj"
+    }
+    CompactionFailed {
+        en: "Compacting failed, the conversation is unchanged: {message}",
+        tr: "Sıkıştırma başarısız, konuşma değişmedi: {message}"
+    }
+    CompactionCancelled {
+        en: "Compacting cancelled; the conversation is unchanged.",
+        tr: "Sıkıştırma iptal edildi; konuşma değişmedi."
     }
     ToolDenied { en: "Denied", tr: "Reddedildi" }
     ToolNotRun { en: "Not run", tr: "Çalıştırılmadı" }
@@ -313,6 +338,10 @@ catalog! {
     AboutModel { en: "Show or change the model", tr: "Modeli göster ya da değiştir" }
     AboutProvider { en: "Switch the session to another provider", tr: "Oturumu başka bir sağlayıcıya geçir" }
     AboutResume { en: "Resume a saved session", tr: "Kayıtlı bir oturuma devam et" }
+    AboutCompact {
+        en: "Summarize the older part of the conversation to free up context",
+        tr: "Bağlamda yer açmak için konuşmanın eski kısmını özetle"
+    }
     AboutNew { en: "Start a new session", tr: "Yeni bir oturum başlat" }
     AboutLanguage { en: "Change the interface language", tr: "Arayüz dilini değiştir" }
     AboutExit { en: "Exit yular", tr: "yular'dan çık" }
@@ -330,6 +359,10 @@ catalog! {
     BusyHost {
         en: "Wait for the current operation to finish.",
         tr: "Süren işlemin bitmesini bekleyin."
+    }
+    BusyCompacting {
+        en: "The conversation is being compacted; press esc to cancel it first.",
+        tr: "Konuşma sıkıştırılıyor; önce esc ile iptal edin."
     }
     NoSessionPrompt {
         en: "No session is open. Sign in with /login first; your message is kept.",

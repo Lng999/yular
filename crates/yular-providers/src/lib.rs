@@ -108,6 +108,17 @@ pub enum ProviderError {
     /// succeed.
     #[error("invalid request: {0}")]
     InvalidRequest(String),
+    /// The request does not fit in the model's context window: the
+    /// conversation is longer than the model can read, or the answer ran
+    /// into the end of the window.
+    ///
+    /// Kept apart from [`ProviderError::InvalidRequest`] because, unlike
+    /// other rejected requests, this one has a cure the core can apply on
+    /// its own: a shorter conversation (compaction). Each provider decides
+    /// what counts as this in one place, where it translates its errors, so
+    /// nothing else ever looks at error text.
+    #[error("the conversation does not fit in the model's context window: {0}")]
+    ContextOverflow(String),
     /// Any other error response from the provider.
     #[error("provider returned HTTP {status}: {message}")]
     Api {
@@ -142,7 +153,8 @@ impl ProviderError {
     /// at the status rather than the variant and comes out the same for
     /// every provider. Rejected credentials, a rejected request, a response
     /// yular cannot read and any other status fail the same way every time,
-    /// so they are never retried.
+    /// so they are never retried. Neither is a context overflow: only a
+    /// shorter conversation cures it.
     pub fn is_retryable(&self) -> bool {
         match self {
             ProviderError::RateLimited { .. }
@@ -151,6 +163,7 @@ impl ProviderError {
             ProviderError::Api { status, .. } => TEMPORARY_STATUSES.contains(status),
             ProviderError::Auth(_)
             | ProviderError::InvalidRequest(_)
+            | ProviderError::ContextOverflow(_)
             | ProviderError::Protocol(_) => false,
         }
     }

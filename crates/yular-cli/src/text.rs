@@ -7,7 +7,7 @@ use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use yular_protocol::Usage;
-use yular_protocol::{ErrorInfo, ErrorKind, RememberOption};
+use yular_protocol::{CompactionTrigger, ErrorInfo, ErrorKind, RememberOption};
 use yular_providers::ProviderError;
 use yular_providers::openai::chatgpt::{
     SignInError, SignInState, SignInSummary, SignOutOutcome, StoreError, USAGE_SETTINGS_URL,
@@ -524,6 +524,38 @@ pub fn turn_usage(usage: &Usage) -> String {
     )
 }
 
+/// Said when the core starts replacing the older part of the conversation
+/// with a summary, with why.
+pub fn compaction_started(trigger: CompactionTrigger, messages: u64) -> String {
+    let why = match trigger {
+        CompactionTrigger::Manual => "compacting the conversation",
+        CompactionTrigger::Automatic => "the conversation is getting long; compacting it",
+        CompactionTrigger::Recovery => {
+            "the conversation no longer fits in the model's context window; compacting it"
+        }
+    };
+    format!("{why} ({messages} messages)…")
+}
+
+/// Said when the conversation was compacted, with what the summary cost.
+pub fn compaction_finished(before: u64, after: u64, usage: &Usage) -> String {
+    format!(
+        "compacted: {before} → {after} messages ({})",
+        turn_usage(usage)
+    )
+}
+
+/// Said when compacting failed; the conversation is as it was.
+pub fn compaction_failed(error: &str) -> String {
+    format!(
+        "compacting failed, the conversation is unchanged: {}",
+        error.lines().next().unwrap_or("").trim()
+    )
+}
+
+/// Said when compacting was cancelled.
+pub const COMPACTION_INTERRUPTED: &str = "compacting cancelled, the conversation is unchanged";
+
 /// The longest error shown in a retry line; the whole error comes with the
 /// turn's failure if the retries do not help.
 const MAX_RETRY_ERROR_CHARS: usize = 160;
@@ -652,6 +684,9 @@ pub fn agent_error(error: &ErrorInfo, credentials: impl Into<CredentialKind>) ->
             "{}. Send another message to continue, or allow more with --max-steps.",
             error.message
         ),
+        // Before the sign-in wording below: the cure is the same for every
+        // provider and credential.
+        ErrorKind::ContextOverflow => context_overflow(&error.message),
         ErrorKind::Store | ErrorKind::Internal | ErrorKind::Provider => error.message.clone(),
         _ => {
             let provider_error = match error.kind {
@@ -675,6 +710,15 @@ pub fn agent_error(error: &ErrorInfo, credentials: impl Into<CredentialKind>) ->
         }
     };
     format!("error: {message}")
+}
+
+/// A conversation too long for the model's context window, with the two
+/// ways out. The line mode has no `/compact`, so it names the interface.
+fn context_overflow(message: &str) -> String {
+    format!(
+        "{message}. Compact the conversation with /compact in the interactive interface \
+         (`yular --continue` opens it there), or start a new session with /new."
+    )
 }
 
 /// The same as [`provider_error_message`], for requests made with a ChatGPT
@@ -766,6 +810,7 @@ fn provider_error_message(error: &ProviderError, provider: ProviderKind) -> Stri
             "the provider rejected the request: {message}. Check the model name given with \
              --model."
         ),
+        ProviderError::ContextOverflow(message) => context_overflow(message),
         ProviderError::Api { status, message } => {
             format!("the provider returned an error (HTTP {status}): {message}")
         }
@@ -1093,6 +1138,31 @@ mod tests {
             message: "slow down".into(),
         });
         assert!(agent_error(&error, ProviderKind::Anthropic).contains("30 seconds"));
+    }
+
+    #[test]
+    fn a_conversation_too_long_for_the_model_points_to_compact_and_new_for_every_credential() {
+        let error = ErrorInfo {
+            kind: ErrorKind::ContextOverflow,
+            message: "the conversation does not fit in the model's context window: prompt is \
+                      too long"
+                .into(),
+            retry_after_ms: None,
+        };
+        for credentials in [
+            CredentialKind::ApiKey(ProviderKind::Anthropic),
+            CredentialKind::ChatGptSignIn,
+            CredentialKind::ClaudeSignIn,
+        ] {
+            let text = agent_error(&error, credentials);
+            assert!(
+                text.starts_with("error: the conversation does not fit"),
+                "{text}"
+            );
+            assert!(text.contains("/compact"), "{text}");
+            assert!(text.contains("/new"), "{text}");
+            assert!(!text.contains("--model"), "{text}");
+        }
     }
 
     #[test]

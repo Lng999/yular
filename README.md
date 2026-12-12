@@ -46,8 +46,12 @@ tools, memory and limits, and keeps it pointed at the task.
 - **One-shot, line and script modes:** give a prompt as an argument to run one
   task and exit; pipe input to read one prompt per line; or add `--json` for
   machine-readable output.
+- **Long sessions:** when the conversation grows too long for the model, its
+  older part is replaced by a summary the model writes, automatically or with
+  `/compact`, and the replaced messages stay in the database
+  ([details and limits below](#long-sessions-and-compaction)).
 
-The desktop app, sandbox and context compaction remain for later stages in the
+The desktop app and sandbox remain for later stages in the
 [roadmap](docs/ROADMAP.md).
 
 ## Building and running
@@ -132,6 +136,7 @@ other operation is in progress.
 | `/model [id]` | | Show or change the model |
 | `/provider <anthropic\|openai> [model]` | | Switch the session to another provider |
 | `/resume [id]` | `/sessions` | Resume a saved session; without an id, a picker (press `a` to switch between this directory and all directories) |
+| `/compact` | | Summarize the older part of the conversation to free up context ([details](#long-sessions-and-compaction)) |
 | `/new` | `/clear` | Start a new session |
 | `/language [en\|tr]` | `/lang` | Change the interface language |
 | `/exit` | `/quit` | Exit yular |
@@ -150,7 +155,7 @@ uses the browser route only; for the paste-code route run
 | Shift+Enter, Alt+Enter, Ctrl+J, or `\` then Enter | New line |
 | ↑ / ↓ | Move between lines of a multi-line input; on the top or bottom line, browse earlier messages. With the slash menu open, choose a command |
 | Tab | Complete the selected slash command |
-| Esc | Interrupt the running turn; close the slash menu; cancel a sign-in or sign-out in progress; go back from a picker or the reason box |
+| Esc | Interrupt the running turn or cancel a `/compact`; close the slash menu; cancel a sign-in or sign-out in progress; go back from a picker or the reason box |
 | Ctrl+C | Clear the input if it has text; otherwise interrupt the running turn or cancel a sign-in. On an empty idle prompt, press it twice within two seconds to exit |
 | Ctrl+D | Exit when the input is empty; otherwise delete the character under the cursor |
 | Ctrl+L | Clear and redraw the screen |
@@ -439,9 +444,84 @@ Only a call that failed before any of its text or reasoning was shown is
 retried. If a connection breaks in the middle of an answer, the turn fails as
 before and the partial answer is discarded, because text already on the
 screen cannot be taken back. Rejected credentials (401, 403), an invalid
-request (400, 404, 413, 422, a context that is too long) and a response yular
-cannot read are never retried. When every attempt fails, the turn fails with
-the last error and says how many attempts were made.
+request (400, 404, 413, 422) and a response yular cannot read are never
+retried. A conversation too long for the model's context window is not retried
+either; [compaction](#long-sessions-and-compaction) handles it instead. When
+every attempt fails, the turn fails with the last error and says how many
+attempts were made.
+
+### Long sessions and compaction
+
+Every model call sends the whole conversation, so a long session eventually
+fills the model's context window, and the provider refuses it as too long;
+every later call would be refused the same way. yular keeps such a session
+going by *compacting* it: the older part of the conversation is replaced by a
+summary that the same model writes, and the most recent messages are kept
+word for word.
+
+**When it happens.**
+
+- **By hand:** `/compact` in the interactive interface, whenever no turn is
+  running. It is not a turn: a status line says `Compacting the
+  conversation…`, Esc cancels it and leaves the conversation as it was, and
+  messages typed meanwhile are queued and sent after it.
+- **Automatically:** when the input of the last model call, as the provider
+  counted it (cached tokens included), was more than 150,000 tokens, before
+  the next model call: at the start of a turn or between two of its steps.
+- **To recover:** when the provider reports that a request does not fit in the
+  context window, yular compacts once and makes the same call again. If it
+  still does not fit, or compacting fails, the turn fails with an error that
+  says to run `/compact` or start over with `/new`. The session is not stuck:
+  `/compact` then summarizes further, the recent messages too if they are
+  what does not fit.
+
+Line mode prints a progress line when compacting starts and when it ends
+(`compacted: 124 → 9 messages (tokens: …)`), the interface shows a status line
+and a dim note, and `--json` emits the events described in
+[JSON output for scripts](#json-output-for-scripts). Line mode has no
+`/compact`; for that, open the session in the interface with
+`yular --continue`.
+
+**What is kept and what is summarized.** The kept part is about the last
+20,000 tokens of the conversation, cut where no tool call is separated from its
+result; it is sent exactly as before, reasoning and provider data included.
+The summary is asked to keep the user's goal and explicit instructions and
+preferences, the decisions made and why, the files read and changed and what
+changed, the commands run and their important results, the errors met, and the
+unfinished work and the next step. It comes first, in a message that tells the
+model it is a summary of the earlier conversation. The summary call sends the
+older part as plain text, without tools. If that is more than about 100,000
+tokens, long tool outputs are shortened first, then the oldest messages are
+left out; if the provider still finds the request too long, it is halved and
+sent again. The summary's tokens count towards the session's total (as
+`/status` shows), but not towards any turn.
+
+**Nothing is deleted.** The replaced messages move to an archive in the same
+session database (the `archived_messages` table), in the same write that saves
+the compacted conversation. A resumed session opens with the compacted
+conversation. There is no command to read the archive yet.
+
+**Limits.**
+
+- A summary is lossy: what it leaves out is gone from the model's view, though
+  not from the database.
+- Sizes are estimates: yular has no tokenizer and counts about four bytes per
+  token for the kept part and the summary request. Only the 150,000 threshold
+  is compared with the provider's own count.
+- The threshold is fixed, because yular does not know each model's context
+  window. 150,000 suits the common 200,000-token windows, with room for the
+  32,000-token answer yular allows; models with larger windows are compacted
+  earlier than they need to be, and for smaller windows the recovery steps in
+  when the provider refuses a request. There is no option yet to change the
+  threshold or turn automatic compaction off.
+- If an automatic compaction does not bring the input below the threshold (for
+  example because the system prompt and tool descriptions alone are that
+  large), it is not repeated in the same turn.
+- Tested against mock providers only. The "too long" errors yular recognizes
+  are Anthropic's `prompt is too long` (and the older `exceed context limit`)
+  and stop reason `model_context_window_exceeded`, and OpenAI's
+  `context_length_exceeded` error code; none was triggered against the live
+  services.
 
 ### JSON output for scripts
 
@@ -452,7 +532,7 @@ every line of standard input is one prompt. It cannot be combined with the
 commands.
 
 The first line describes the session: `type` is `"session"`, then
-`protocol_version` (now `2`), `session_id`, `provider`, `model`, `cwd`,
+`protocol_version` (now `3`), `session_id`, `provider`, `model`, `cwd`,
 `resumed`, `message_count` and `warnings` (setup warnings, including MCP
 servers that did not start; otherwise an empty list). It is written once per run. Every following line is one event of the
 session protocol, unchanged: `session_id`, `seq` (from 1, increasing by
@@ -460,9 +540,10 @@ exactly 1) and `event`, whose `type` is one of `turn_started`, `text_delta`,
 `reasoning_delta`, `tool_call_requested`, `approval_requested`,
 `approval_resolved`, `tool_call_started`, `tool_call_finished`, `retrying`,
 `step_finished`, `turn_finished`, `turn_failed`, `turn_interrupted`,
-`command_rejected` and `warning`. No event is left out. A turn ends with
-`turn_finished`, `turn_failed` or `turn_interrupted`; `retrying` never ends
-one.
+`compaction_started`, `compaction_finished`, `compaction_failed`,
+`compaction_interrupted`, `command_rejected` and `warning`. No event is left
+out. A turn ends with `turn_finished`, `turn_failed` or `turn_interrupted`;
+`retrying` and the compaction events never end one.
 
 Version 2 of the protocol added `retrying`, sent before each wait described in
 [Temporary errors](#temporary-errors): `attempt` is the attempt that just
@@ -474,11 +555,30 @@ of `turn_failed`:
 {"session_id":"01a26ac1-0f81-7153-8d5c-48f377c3e0e2","seq":2,"event":{"type":"retrying","attempt":1,"max_attempts":5,"delay_ms":1042,"error":{"kind":{"type":"overloaded"},"message":"provider overloaded: Overloaded","retry_after_ms":null}}}
 ```
 
+Version 3 added the events of [compaction](#long-sessions-and-compaction).
+`compaction_started` (with `trigger` and the current number of `messages`) is
+followed by exactly one of `compaction_finished` (`trigger`,
+`messages_before`, `messages_after`, and the `usage` of the summary call),
+`compaction_failed` (`trigger`, `error`, `usage`; the conversation is
+unchanged) or `compaction_interrupted` (`trigger`). `trigger` is
+`{"type":"manual"}`, `{"type":"automatic"}` or `{"type":"recovery"}`. An
+automatic or recovery compaction happens inside a turn, between its
+`turn_started` and its ending; a manual one is not a turn. A turn that fails
+because the conversation does not fit has the error kind
+`{"type":"context_overflow"}`. The protocol's `compact` command starts a
+manual compaction; line mode never sends it. A turn that recovered, from the
+end-to-end tests:
+
+```
+{"session_id":"01a26ac1-0f81-7153-8d5c-48f377c3e0e2","seq":2,"event":{"type":"compaction_started","trigger":{"type":"recovery"},"messages":3}}
+{"session_id":"01a26ac1-0f81-7153-8d5c-48f377c3e0e2","seq":3,"event":{"type":"compaction_finished","trigger":{"type":"recovery"},"messages_before":3,"messages_after":1,"usage":{"input_tokens":1,"output_tokens":1,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}
+```
+
 A run with two prompts on standard input, from the end-to-end tests (`cwd`
 shortened):
 
 ```
-{"type":"session","protocol_version":2,"session_id":"01a26ac1-0f81-7153-8d5c-48f377c3e0e2","provider":"anthropic","model":"claude-opus-5-5","cwd":"/home/me/project","resumed":false,"message_count":0,"warnings":[]}
+{"type":"session","protocol_version":3,"session_id":"01a26ac1-0f81-7153-8d5c-48f377c3e0e2","provider":"anthropic","model":"claude-opus-5-5","cwd":"/home/me/project","resumed":false,"message_count":0,"warnings":[]}
 {"session_id":"01a26ac1-0f81-7153-8d5c-48f377c3e0e2","seq":1,"event":{"type":"turn_started","turn":1}}
 {"session_id":"01a26ac1-0f81-7153-8d5c-48f377c3e0e2","seq":2,"event":{"type":"text_delta","text":"first answer"}}
 {"session_id":"01a26ac1-0f81-7153-8d5c-48f377c3e0e2","seq":3,"event":{"type":"step_finished","usage":{"input_tokens":1,"output_tokens":1,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}

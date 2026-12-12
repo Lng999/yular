@@ -481,6 +481,16 @@ impl MessageAssembler {
                 "the message ended without a stop reason".to_owned(),
             ));
         };
+        // The answer ran into the end of the context window. Whatever it
+        // holds is cut off at an arbitrary point, and the next call would
+        // start with an even longer conversation, so this is the same
+        // failure as a prompt that is too long, not a finished answer.
+        if stop_reason == CONTEXT_WINDOW_EXCEEDED {
+            return Err(ProviderError::ContextOverflow(format!(
+                "the answer reached the end of the model's context window (stop reason \
+                 `{CONTEXT_WINDOW_EXCEEDED}`)"
+            )));
+        }
 
         let mut blocks = std::mem::take(&mut self.finished_blocks);
         blocks.sort_by_key(|(index, _)| *index);
@@ -543,14 +553,18 @@ fn parse_tool_input(
     }
 }
 
+/// The stop reason of an answer that filled the context window; see
+/// [`MessageAssembler::finish`].
+const CONTEXT_WINDOW_EXCEEDED: &str = "model_context_window_exceeded";
+
 fn map_stop_reason(reason: &str) -> StopReason {
     match reason {
         "end_turn" => StopReason::EndTurn,
         "tool_use" => StopReason::ToolUse,
         "max_tokens" => StopReason::MaxTokens,
         "refusal" => StopReason::Refusal,
-        // `stop_sequence`, `pause_turn`, `model_context_window_exceeded` and
-        // anything added later.
+        // `stop_sequence`, `pause_turn` and anything added later.
+        // (`model_context_window_exceeded` never gets here: it is an error.)
         other => StopReason::Other(other.to_owned()),
     }
 }

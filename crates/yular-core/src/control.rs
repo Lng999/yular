@@ -13,6 +13,18 @@ pub(crate) struct Control {
     pub hub: Arc<Hub>,
     pub cancel: CancellationToken,
     pub shutdown: bool,
+    /// What is running, so that a refused command can say why.
+    activity: Activity,
+}
+
+/// The two things that keep the session busy. Both refuse new input and
+/// compaction requests, and both stop on `Interrupt`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Activity {
+    /// A turn, which may itself compact the history between model calls.
+    Turn,
+    /// A compaction asked for with `Command::Compact`.
+    Compaction,
 }
 
 impl Control {
@@ -22,11 +34,14 @@ impl Control {
             hub,
             cancel: CancellationToken::new(),
             shutdown: false,
+            activity: Activity::Turn,
         }
     }
 
-    pub fn begin_turn(&mut self) {
+    /// Starts a turn or a manual compaction with a fresh cancellation token.
+    pub fn begin(&mut self, activity: Activity) {
         self.cancel = CancellationToken::new();
+        self.activity = activity;
     }
 
     pub fn reject(&self, reason: &str) {
@@ -42,9 +57,19 @@ impl Control {
                 self.shutdown = true;
                 self.cancel.cancel();
             }
-            Some(Command::SendInput { .. }) => {
-                self.reject("a turn is already running; input is not queued")
-            }
+            Some(Command::SendInput { .. }) => self.reject(match self.activity {
+                Activity::Turn => "a turn is already running; input is not queued",
+                Activity::Compaction => {
+                    "the conversation is being compacted; input is not queued, send it again \
+                     once compacting has finished"
+                }
+            }),
+            Some(Command::Compact) => self.reject(match self.activity {
+                Activity::Turn => {
+                    "a turn is running; compact the conversation after the turn has ended"
+                }
+                Activity::Compaction => "the conversation is already being compacted",
+            }),
             Some(Command::ResolveApproval { .. }) => {
                 self.reject("there is no matching pending approval request")
             }

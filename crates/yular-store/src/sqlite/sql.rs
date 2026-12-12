@@ -74,6 +74,22 @@ pub(super) const MIGRATIONS: &[&str] = &[
     ",
     // Version 2: detect message replacements as well as appends.
     "ALTER TABLE sessions ADD COLUMN revision INTEGER NOT NULL DEFAULT 0;",
+    // Version 3: a compacted history is replaced as a whole, and the rows it
+    // replaces move here instead of being deleted. Each replacement of a
+    // session is one `generation`, counting from 0; within it the rows keep
+    // the position and creation time they had in `messages`. Only a new
+    // table, so databases of version 2 need no other change.
+    "
+    CREATE TABLE archived_messages (
+        session_id     TEXT NOT NULL REFERENCES sessions (id) ON DELETE CASCADE,
+        generation     INTEGER NOT NULL,
+        position       INTEGER NOT NULL,
+        message_json   TEXT NOT NULL,
+        created_at_ms  INTEGER NOT NULL,
+        archived_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (session_id, generation, position)
+    ) STRICT;
+    ",
 ];
 
 // Sessions.
@@ -141,7 +157,18 @@ pub(super) const ADD_TURN_TO_SESSION: &str = "
         updated_at_ms = ?6
     WHERE id = ?1";
 
-/// The session's messages and turns go with it (`ON DELETE CASCADE`).
+/// Adds the cost of a history replacement to the session's total, without
+/// counting a turn.
+pub(super) const ADD_USAGE_TO_SESSION: &str = "
+    UPDATE sessions
+    SET input_tokens = input_tokens + ?2,
+        output_tokens = output_tokens + ?3,
+        cache_read_input_tokens = cache_read_input_tokens + ?4,
+        cache_creation_input_tokens = cache_creation_input_tokens + ?5
+    WHERE id = ?1";
+
+/// The session's messages, archived messages and turns go with it
+/// (`ON DELETE CASCADE`).
 pub(super) const DELETE_SESSION: &str = "
     DELETE FROM sessions WHERE id = ?1";
 
@@ -159,6 +186,27 @@ pub(super) const INSERT_MESSAGE: &str = "
 pub(super) const REPLACE_MESSAGE: &str = "
     UPDATE messages SET message_json = ?3, created_at_ms = ?4
     WHERE session_id = ?1 AND position = ?2";
+
+pub(super) const DELETE_MESSAGES: &str = "
+    DELETE FROM messages WHERE session_id = ?1";
+
+// Archived messages.
+
+pub(super) const NEXT_ARCHIVE_GENERATION: &str = "
+    SELECT coalesce(max(generation) + 1, 0) FROM archived_messages WHERE session_id = ?1";
+
+/// Copies every current message of session `?1` into generation `?2` of the
+/// archive, archived at time `?3`.
+pub(super) const ARCHIVE_MESSAGES: &str = "
+    INSERT INTO archived_messages
+        (session_id, generation, position, message_json, created_at_ms, archived_at_ms)
+    SELECT session_id, ?2, position, message_json, created_at_ms, ?3
+    FROM messages WHERE session_id = ?1";
+
+pub(super) const SELECT_ARCHIVED_MESSAGES: &str = "
+    SELECT generation, position, message_json, archived_at_ms FROM archived_messages
+    WHERE session_id = ?1
+    ORDER BY generation, position";
 
 // Turns.
 

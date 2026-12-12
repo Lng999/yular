@@ -179,7 +179,11 @@ impl Provider for OpenAiProvider {
                     chatgpt::request::error_message(status, &headers, &body)
                 }
             };
-            return Err(http_error(status, retry_after, redact(message, &token)));
+            let message = redact(message, &token);
+            if is_context_overflow(&body) {
+                return Err(ProviderError::ContextOverflow(message));
+            }
+            return Err(http_error(status, retry_after, message));
         }
         Ok(stream::event_stream(response, self.timeouts))
     }
@@ -204,6 +208,19 @@ fn http_error(status: StatusCode, retry_after: Option<Duration>, message: String
             message,
         },
     }
+}
+
+/// Whether an error response body says the request does not fit in the
+/// model's context window.
+///
+/// The API reports this as HTTP 400 with the error code
+/// `context_length_exceeded` (`{"error": {"code": "context_length_exceeded",
+/// "type": "invalid_request_error", ...}}`); the same code arrives inside a
+/// stream and is handled by `stream::stream_error`. The code, not the
+/// message, is what is compared, for API keys and ChatGPT sign-ins alike.
+fn is_context_overflow(body: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(body)
+        .is_ok_and(|json| json["error"]["code"].as_str() == Some(stream::CONTEXT_LENGTH_EXCEEDED))
 }
 
 /// Reads the `retry-after` header, which the API sends as a number of

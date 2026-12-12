@@ -100,6 +100,7 @@ pub(super) fn redact(error: ProviderError, api_key: &str) -> ProviderError {
         },
         ProviderError::Overloaded(message) => ProviderError::Overloaded(clean(message)),
         ProviderError::InvalidRequest(message) => ProviderError::InvalidRequest(clean(message)),
+        ProviderError::ContextOverflow(message) => ProviderError::ContextOverflow(clean(message)),
         ProviderError::Api { status, message } => ProviderError::Api {
             status,
             message: clean(message),
@@ -120,10 +121,27 @@ fn classify(status: u16, message: String, retry_after: Option<Duration>) -> Prov
         // 529 is Anthropic's own "overloaded" status; 503 is the standard
         // "temporarily unavailable" one that proxies in front of it use.
         503 | 529 => ProviderError::Overloaded(message),
+        400 | 413 if is_context_overflow(&message) => ProviderError::ContextOverflow(message),
         // Bad request, unknown model, request too large.
         400 | 404 | 413 => ProviderError::InvalidRequest(message),
         _ => ProviderError::Api { status, message },
     }
+}
+
+/// Whether a rejected request's message says the conversation does not fit
+/// in the model's context window.
+///
+/// Anthropic has no error type of its own for this: it is an
+/// `invalid_request_error` (HTTP 400) like any malformed request, told apart
+/// only by its message. Two wordings are known: current models say "prompt
+/// is too long: 215000 tokens > 200000 maximum", older ones "input length
+/// and `max_tokens` exceed context limit: 188240 + 21333 > 200000, decrease
+/// input length or `max_tokens` and try again". This is the only place the
+/// text is looked at; both HTTP responses and stream `error` events pass
+/// through [`classify`].
+fn is_context_overflow(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    message.contains("prompt is too long") || message.contains("exceed context limit")
 }
 
 /// The HTTP status the API documents for each error type.

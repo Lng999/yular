@@ -238,6 +238,23 @@ impl Printer {
                 delay_ms,
                 &error.message,
             )),
+            Event::CompactionStarted { trigger, messages } => {
+                self.line(&text::compaction_started(trigger, messages))
+            }
+            Event::CompactionFinished {
+                messages_before,
+                messages_after,
+                usage,
+                ..
+            } => self.line(&text::compaction_finished(
+                messages_before,
+                messages_after,
+                &usage,
+            )),
+            Event::CompactionFailed { error, .. } => {
+                self.line(&text::compaction_failed(&error.message))
+            }
+            Event::CompactionInterrupted { .. } => self.line(text::COMPACTION_INTERRUPTED),
             _ => {}
         }
     }
@@ -482,6 +499,58 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn each_compaction_event_is_one_progress_line() {
+        use yular_protocol::{CompactionTrigger, ErrorInfo, ErrorKind};
+        let capture = Capture::default();
+        let printer = capture.printer();
+        printer.event(Event::CompactionStarted {
+            trigger: CompactionTrigger::Manual,
+            messages: 124,
+        });
+        printer.event(Event::CompactionFinished {
+            trigger: CompactionTrigger::Manual,
+            messages_before: 124,
+            messages_after: 9,
+            usage: Usage {
+                input_tokens: 900,
+                output_tokens: 80,
+                ..Usage::default()
+            },
+        });
+        printer.event(Event::CompactionStarted {
+            trigger: CompactionTrigger::Automatic,
+            messages: 30,
+        });
+        printer.event(Event::CompactionFailed {
+            trigger: CompactionTrigger::Automatic,
+            error: ErrorInfo {
+                kind: ErrorKind::Network,
+                message: "network error: reset\nmore".into(),
+                retry_after_ms: None,
+            },
+            usage: Usage::default(),
+        });
+        printer.event(Event::CompactionStarted {
+            trigger: CompactionTrigger::Recovery,
+            messages: 31,
+        });
+        printer.event(Event::CompactionInterrupted {
+            trigger: CompactionTrigger::Recovery,
+        });
+        assert_eq!(
+            capture.stream("err"),
+            "compacting the conversation (124 messages)…\n\
+             compacted: 124 → 9 messages (tokens: 900 input, 0 cached, 80 output)\n\
+             the conversation is getting long; compacting it (30 messages)…\n\
+             compacting failed, the conversation is unchanged: network error: reset\n\
+             the conversation no longer fits in the model's context window; compacting it \
+             (31 messages)…\n\
+             compacting cancelled, the conversation is unchanged\n"
+        );
+        assert_eq!(capture.stream("out"), "");
     }
 
     #[test]

@@ -7,14 +7,15 @@ use std::time::Duration;
 
 use futures::{FutureExt, StreamExt};
 use yular_protocol::{
-    ContentBlock, ErrorInfo, ErrorKind, Event, Message, Role, StopReason, ToolCall, ToolResult,
-    ToolStatus, ToolUse, Usage, validate_history,
+    CompactionTrigger, ContentBlock, ErrorInfo, ErrorKind, Event, Message, Role, StopReason,
+    ToolCall, ToolResult, ToolStatus, ToolUse, Usage, validate_history,
 };
 use yular_providers::{Completion, ProviderError, Request, StreamEvent};
 use yular_store::{SessionUpdate, TurnRecord, TurnStatus};
 
 use crate::RetryPolicy;
 use crate::actor::Actor;
+use crate::compaction::Outcome;
 
 enum Ending {
     Finished(StopReason),
@@ -176,11 +177,22 @@ impl Actor {
     }
 
     async fn steps(&mut self, usage: &mut Usage, steps: &mut u32) -> Ending {
+        // Automatic compaction stops for the rest of the turn once it failed
+        // or did not help (the call after it was still over the threshold,
+        // as when the system prompt and tools alone are that large): the
+        // history still fits, as the threshold is below the window, and
+        // every further attempt would cost a model call for nothing.
+        let mut automatic_off = false;
+        // Set between an automatic compaction and the next completed call.
+        let mut just_compacted = false;
+        // Set while the same step is made again after a recovery
+        // compaction; a second overflow then ends the turn.
+        let mut recovering = false;
         loop {
             if self.control.cancel.is_cancelled() {
                 return Ending::Interrupted;
             }
-            if *steps >= self.setup.max_steps {
+            if !recovering && *steps >= self.setup.max_steps {
                 return Ending::Failed(error_info(
                     ErrorKind::StepLimit,
                     format!(
@@ -192,16 +204,55 @@ impl Actor {
             if let Err(error) = validate_history(&self.history) {
                 return Ending::Failed(invalid_history(error));
             }
-            *steps += 1;
-            let completion = match self.call_model_with_retries().await {
+            if !recovering && !automatic_off && self.wants_automatic_compaction() {
+                match self.compact(CompactionTrigger::Automatic).await {
+                    Outcome::Compacted => just_compacted = true,
+                    Outcome::Nothing | Outcome::Failed { fatal: false, .. } => {
+                        automatic_off = true;
+                    }
+                    Outcome::Failed { error, fatal: true } => return Ending::Failed(error),
+                    Outcome::Interrupted => return Ending::Interrupted,
+                }
+            }
+            // The call made again after a recovery is the same step.
+            if !recovering {
+                *steps += 1;
+            }
+            let request = self.turn_request();
+            let completion = match self.call_model_with_retries(request, true).await {
                 Ok(Some(completion)) => completion,
                 Ok(None) => return Ending::Interrupted,
+                Err(error) if error.kind == ErrorKind::ContextOverflow => {
+                    if recovering || !self.setup.compaction.automatic {
+                        return Ending::Failed(overflow(error, recovering));
+                    }
+                    match self.compact(CompactionTrigger::Recovery).await {
+                        Outcome::Compacted => {
+                            recovering = true;
+                            continue;
+                        }
+                        Outcome::Failed { error, fatal: true } => return Ending::Failed(error),
+                        Outcome::Nothing | Outcome::Failed { fatal: false, .. } => {
+                            return Ending::Failed(overflow(error, false));
+                        }
+                        Outcome::Interrupted => return Ending::Interrupted,
+                    }
+                }
                 Err(error) => return Ending::Failed(error),
             };
+            recovering = false;
             self.control.hub.emit(Event::StepFinished {
                 usage: completion.usage,
             });
             usage.add(&completion.usage);
+            self.last_input_tokens = Some(
+                completion.usage.input_tokens
+                    + completion.usage.cache_read_input_tokens
+                    + completion.usage.cache_creation_input_tokens,
+            );
+            if std::mem::take(&mut just_compacted) && self.wants_automatic_compaction() {
+                automatic_off = true;
+            }
             let Completion {
                 mut message,
                 stop_reason,
@@ -300,20 +351,36 @@ impl Actor {
         }
     }
 
+    /// The next model call of a turn: the whole saved history, with tools.
+    fn turn_request(&self) -> Request {
+        Request {
+            model: self.record.model.clone(),
+            system: Some(self.record.system_prompt.clone()),
+            messages: self.history.clone(),
+            tools: self.specs.clone(),
+            max_output_tokens: self.setup.max_output_tokens,
+        }
+    }
+
     /// Makes one model call, retrying temporary failures as the session's
     /// [`RetryPolicy`] allows. `Ok(None)` means the call, or a wait between
-    /// attempts, was interrupted.
+    /// attempts, was interrupted. With `show`, its text and reasoning are
+    /// streamed to the front ends; the summary call of a compaction is not.
     ///
-    /// Each attempt sends the same saved history, because a failed attempt
-    /// adds nothing to it. An attempt that already streamed text or
+    /// Each attempt sends the same request, because a failed attempt adds
+    /// nothing to the history. An attempt that already streamed text or
     /// reasoning is never retried: the front ends have shown that text, and a
     /// second answer would appear after it rather than replace it.
-    async fn call_model_with_retries(&mut self) -> Result<Option<Completion>, ErrorInfo> {
+    pub(crate) async fn call_model_with_retries(
+        &mut self,
+        request: Request,
+        show: bool,
+    ) -> Result<Option<Completion>, ErrorInfo> {
         let policy = self.setup.retry;
         let mut attempt = 1;
         loop {
             let mut streamed = false;
-            let error = match self.call_model(&mut streamed).await {
+            let error = match self.call_model(request.clone(), show, &mut streamed).await {
                 Ok(outcome) => return Ok(outcome),
                 Err(error) => error,
             };
@@ -348,18 +415,14 @@ impl Actor {
     }
 
     /// One attempt of a model call. `streamed` is set once a delta of this
-    /// attempt has been emitted to the front ends.
+    /// attempt has been emitted to the front ends, which only happens with
+    /// `show`.
     async fn call_model(
         &mut self,
+        request: Request,
+        show: bool,
         streamed: &mut bool,
     ) -> Result<Option<Completion>, ProviderError> {
-        let request = Request {
-            model: self.record.model.clone(),
-            system: Some(self.record.system_prompt.clone()),
-            messages: self.history.clone(),
-            tools: self.specs.clone(),
-            max_output_tokens: self.setup.max_output_tokens,
-        };
         let provider = self.setup.provider.clone();
         let Some(stream) = self.control.wait(provider.stream(request), true).await else {
             return Ok(None);
@@ -370,6 +433,7 @@ impl Actor {
                 return Ok(None);
             };
             match item {
+                Some(Ok(StreamEvent::TextDelta(_) | StreamEvent::ReasoningDelta(_))) if !show => {}
                 Some(Ok(StreamEvent::TextDelta(text))) => {
                     *streamed = true;
                     self.control.hub.emit(Event::TextDelta { text })
@@ -510,6 +574,22 @@ fn invalid_history(error: yular_protocol::HistoryError) -> ErrorInfo {
     error_info(ErrorKind::Internal, error.to_string())
 }
 
+/// The ending of a turn whose request did not fit in the context window, in
+/// the words of what was tried. The front ends add what the user can do
+/// (`/compact`, `/new`), as they do for other errors.
+fn overflow(error: ErrorInfo, after_compacting: bool) -> ErrorInfo {
+    let message = if after_compacting {
+        format!(
+            "the conversation was compacted, but the request still does not fit in the model's \
+             context window ({})",
+            error.message
+        )
+    } else {
+        error.message
+    };
+    ErrorInfo { message, ..error }
+}
+
 /// How long to wait before retrying after `attempt` (counting from 1)
 /// failed with `error`, or `None` if the call must not be retried.
 ///
@@ -559,6 +639,7 @@ fn provider_error(error: ProviderError) -> ErrorInfo {
         ProviderError::RateLimited { .. } => ErrorKind::RateLimited,
         ProviderError::Overloaded(_) => ErrorKind::Overloaded,
         ProviderError::InvalidRequest(_) => ErrorKind::InvalidRequest,
+        ProviderError::ContextOverflow(_) => ErrorKind::ContextOverflow,
         ProviderError::Network(_) => ErrorKind::Network,
         ProviderError::Api { .. } | ProviderError::Protocol(_) => ErrorKind::Provider,
     };

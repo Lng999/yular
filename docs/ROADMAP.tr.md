@@ -70,10 +70,18 @@ aşama başlamaz.
   örnekleme yok), `2025-11-25`'e kadar `initialize` el sıkışmalı revizyonlar
   (`2026-07-28` değil) ve açılışta bir kez okunan araç listesi. Bellek içi ve
   başlayamayan sunuculara karşı sınandı, Windows'ta `yular mcp` ile elle
-  çalıştırıldı; henüz canlı bir model MCP aracı çağırmadı. Sürüyor: panik
-  yalıtımı ve `read` aracına toplam boyut sınırı. Yapılmayanlar: bağlam
-  sıkıştırma (bugün bağlamı taşan oturum kilitleniyor), canlı maliyet göstergesi,
-  arka plan süreçleri ve sandbox.
+  çalıştırıldı; henüz canlı bir model MCP aracı çağırmadı. Bağlam sıkıştırma:
+  uzun bir konuşmanın eski kısmı aynı modelin yazdığı bir özetle değiştirilir;
+  en yeni mesajlar kelimesi kelimesine korunur, değiştirilenler oturum
+  veritabanında arşivlenir (biçim sürümü 3). Bu `/compact` ile, son çağrının
+  girdisi 150.000 tokeni aştıktan sonra bir model çağrısından önce
+  kendiliğinden ve sağlayıcı bir isteğin sığmadığını bildirdiğinde kurtarma
+  olarak olur; kurtarmadan sonra aynı çağrı bir kez daha yapılır. Bağlamı taşan
+  bir oturum artık kilitlenmiyor. Yeni `compact` komutu ve sıkıştırma olayları
+  (protokol sürümü 3); yalnız sahte sağlayıcılara karşı sınandı, sağlayıcıların
+  "fazla uzun" hataları canlıda görülmedi. Sürüyor: panik yalıtımı ve `read`
+  aracına toplam boyut sınırı. Yapılmayanlar: canlı maliyet göstergesi, arka
+  plan süreçleri ve sandbox.
 
 | Aşama | Ne yapılır | Bitti ölçütü | Durum |
 |---|---|---|---|

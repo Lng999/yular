@@ -2018,3 +2018,284 @@ fn a_session_that_closed_by_itself_does_not_send_the_user_to_sign_in() {
     let text = harness.committed_text();
     assert!(text.contains("Open one with /resume or /new"), "{text}");
 }
+
+// --- Compaction ----------------------------------------------------------------------
+
+fn compaction_started(trigger: CompactionTrigger) -> Event {
+    Event::CompactionStarted {
+        trigger,
+        messages: 124,
+    }
+}
+
+fn compaction_finished(trigger: CompactionTrigger) -> Event {
+    Event::CompactionFinished {
+        trigger,
+        messages_before: 124,
+        messages_after: 9,
+        usage: Usage {
+            input_tokens: 1_000,
+            output_tokens: 200,
+            ..Usage::default()
+        },
+    }
+}
+
+/// A harness whose `/compact` has been sent and has started.
+fn compacting() -> Harness {
+    let mut harness = Harness::session();
+    assert_eq!(harness.submit("/compact"), [Effect::Send(Command::Compact)]);
+    assert!(harness.app.is_busy());
+    harness.event(compaction_started(CompactionTrigger::Manual));
+    harness
+}
+
+#[test]
+fn compact_sends_the_command_and_shows_a_status_line_until_it_finishes() {
+    let mut harness = compacting();
+    let live = harness.live_text();
+    assert!(live.contains("Compacting the conversation…"), "{live}");
+    assert!(live.contains("esc to cancel"), "{live}");
+    // Nothing explains a compaction the user asked for.
+    assert!(!harness.committed_text().contains("getting long"));
+
+    let effects = harness.event(compaction_finished(CompactionTrigger::Manual));
+    assert!(effects.is_empty());
+    assert!(!harness.app.is_busy());
+    assert!(
+        harness
+            .committed_text()
+            .contains("Compacted: 124 → 9 messages")
+    );
+    assert!(!harness.live_text().contains("Compacting"));
+    // Its cost counts towards the session; the old context size is gone.
+    harness.submit("/status");
+    let text = harness.committed_text();
+    assert!(
+        text.contains("Tokens: 1.0k in · 200 out · last context 0"),
+        "{text}"
+    );
+}
+
+#[test]
+fn input_during_a_compaction_is_queued_and_sent_after_it() {
+    let mut harness = compacting();
+    assert!(harness.submit("next question").is_empty());
+    assert!(harness.live_text().contains("↳ next question  · queued"));
+    let effects = harness.event(compaction_finished(CompactionTrigger::Manual));
+    assert_eq!(
+        effects,
+        [Effect::Send(Command::SendInput {
+            text: "next question".into()
+        })]
+    );
+    assert!(harness.app.is_busy());
+}
+
+#[test]
+fn esc_cancels_a_compaction_and_the_queue_comes_back() {
+    let mut harness = compacting();
+    harness.submit("queued");
+    assert_eq!(harness.key(esc()), [Effect::Send(Command::Interrupt)]);
+    assert!(harness.live_text().contains("Interrupting…"));
+    harness.event(Event::CompactionInterrupted {
+        trigger: CompactionTrigger::Manual,
+    });
+    assert!(!harness.app.is_busy());
+    assert_eq!(harness.editor(), "queued");
+    assert!(
+        harness
+            .committed_text()
+            .contains("Compacting cancelled; the conversation is unchanged.")
+    );
+}
+
+#[test]
+fn a_failed_compaction_says_why_and_leaves_the_app_idle() {
+    let mut harness = compacting();
+    harness.event(Event::CompactionFailed {
+        trigger: CompactionTrigger::Manual,
+        error: ErrorInfo {
+            kind: ErrorKind::Network,
+            message: "network error: reset\nmore detail".into(),
+            retry_after_ms: None,
+        },
+        usage: Usage::default(),
+    });
+    assert!(!harness.app.is_busy());
+    let text = harness.committed_text();
+    assert!(
+        text.contains("Compacting failed, the conversation is unchanged: network error: reset"),
+        "{text}"
+    );
+    assert!(!text.contains("more detail"));
+}
+
+#[test]
+fn a_refused_compaction_leaves_the_app_idle() {
+    let mut harness = Harness::session();
+    harness.submit("/compact");
+    harness.event(Event::CommandRejected {
+        reason: "there is nothing to compact yet".into(),
+    });
+    assert!(!harness.app.is_busy());
+    assert!(
+        harness
+            .committed_text()
+            .contains("Not accepted: there is nothing to compact yet")
+    );
+}
+
+#[test]
+fn compact_is_refused_during_a_turn_and_session_commands_during_a_compaction() {
+    let mut harness = Harness::session();
+    harness.start_turn("x");
+    assert!(harness.submit("/compact").is_empty());
+    assert!(
+        harness
+            .committed_text()
+            .contains("A turn is running; press esc to interrupt it first.")
+    );
+
+    let mut harness = compacting();
+    assert!(harness.submit("/new").is_empty());
+    assert!(harness.submit("/compact").is_empty());
+    assert!(
+        harness
+            .committed_text()
+            .contains("The conversation is being compacted; press esc to cancel it first.")
+    );
+
+    let mut harness = Harness::new(Err(HostError::new("no session")));
+    assert!(harness.submit("/compact").is_empty());
+    assert!(!harness.app.is_busy());
+}
+
+#[test]
+fn a_compaction_inside_a_turn_says_why_and_the_turn_goes_on() {
+    let mut harness = Harness::session();
+    harness.start_turn("go");
+    harness.event(Event::TextDelta {
+        text: "Reading.\n\n".into(),
+    });
+    harness.event(compaction_started(CompactionTrigger::Automatic));
+    let live = harness.live_text();
+    assert!(live.contains("Compacting the conversation…"), "{live}");
+    assert!(live.contains("esc to interrupt"), "{live}");
+    assert!(
+        harness
+            .committed_text()
+            .contains("The conversation is getting long; compacting it to make room.")
+    );
+    harness.event(compaction_finished(CompactionTrigger::Automatic));
+    assert!(harness.app.is_busy(), "the turn is still running");
+    assert!(harness.live_text().contains("Thinking…"));
+    assert!(
+        harness
+            .committed_text()
+            .contains("Compacted: 124 → 9 messages")
+    );
+    harness.finish_turn();
+    assert!(!harness.app.is_busy());
+
+    harness.start_turn("again");
+    harness.event(compaction_started(CompactionTrigger::Recovery));
+    // Long notes wrap at the frame's width.
+    assert!(
+        harness
+            .committed_text()
+            .contains("The conversation no longer fits in the model's context window;")
+    );
+}
+
+#[test]
+fn a_conversation_too_long_for_the_model_points_to_compact_and_new() {
+    let mut harness = Harness::session();
+    harness.start_turn("x");
+    harness.event(Event::TurnFailed {
+        turn: 1,
+        error: ErrorInfo {
+            kind: ErrorKind::ContextOverflow,
+            message: "prompt is too long".into(),
+            retry_after_ms: None,
+        },
+        usage: Usage::default(),
+        steps: 1,
+    });
+    let text = harness.committed_text();
+    assert!(
+        text.contains(
+            "Error: prompt is too long\n  The conversation is too long for the model. Summarize it \
+             with /compact,"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("start over with /new."), "{text}");
+}
+
+#[test]
+fn compaction_is_shown_in_turkish_too() {
+    let mut harness = Harness::with(StartupView {
+        language: Language::Tr,
+        ..startup(Ok(view(1)))
+    });
+    harness.submit("/compact");
+    harness.event(compaction_started(CompactionTrigger::Manual));
+    let live = harness.live_text();
+    assert!(live.contains("Konuşma sıkıştırılıyor…"), "{live}");
+    assert!(live.contains("iptal için esc"), "{live}");
+    harness.event(compaction_finished(CompactionTrigger::Manual));
+    assert!(
+        harness
+            .committed_text()
+            .contains("Sıkıştırıldı: 124 → 9 mesaj")
+    );
+    harness.start_turn("devam");
+    harness.event(compaction_started(CompactionTrigger::Automatic));
+    harness.event(Event::CompactionFailed {
+        trigger: CompactionTrigger::Automatic,
+        error: ErrorInfo {
+            kind: ErrorKind::Network,
+            message: "reset".into(),
+            retry_after_ms: None,
+        },
+        usage: Usage::default(),
+    });
+    harness.event(Event::TurnFailed {
+        turn: 2,
+        error: ErrorInfo {
+            kind: ErrorKind::ContextOverflow,
+            message: "too long".into(),
+            retry_after_ms: None,
+        },
+        usage: Usage::default(),
+        steps: 1,
+    });
+    let text = harness.committed_text();
+    assert!(
+        text.contains("Konuşma uzuyor; yer açmak için sıkıştırılıyor."),
+        "{text}"
+    );
+    assert!(
+        text.contains("Sıkıştırma başarısız, konuşma değişmedi: reset"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Konuşma model için fazla uzun. /compact ile özetleyin ya da /new"),
+        "{text}"
+    );
+}
+
+#[test]
+fn compact_is_in_the_slash_menu_and_in_help() {
+    let mut harness = Harness::session();
+    harness.type_text("/comp");
+    let live = harness.live_text();
+    assert!(live.contains("❯ /compact"), "{live}");
+    assert!(live.contains("Summarize the older part"), "{live}");
+    harness.key(Key::ctrl('c'));
+    harness.submit("/help");
+    let text = harness.committed_text();
+    assert!(text.contains("/compact"), "{text}");
+    assert!(text.contains("Summarize the older part"), "{text}");
+}

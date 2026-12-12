@@ -845,7 +845,7 @@ async fn json_output_is_a_session_header_then_every_event_in_order() {
     // No progress lines for people: the events say it all.
     assert_eq!(run.stderr, "");
     let (header, events) = json_lines(&run.stdout);
-    assert_eq!(header["protocol_version"], 2);
+    assert_eq!(header["protocol_version"], 3);
     assert_eq!(header["provider"], "anthropic");
     assert!(
         header["model"]
@@ -944,7 +944,7 @@ async fn an_overloaded_provider_is_retried_with_a_progress_line_and_a_json_event
     assert_success(&run);
     assert_eq!(run.stderr, "");
     let (header, events) = json_lines(&run.stdout);
-    assert_eq!(header["protocol_version"], 2);
+    assert_eq!(header["protocol_version"], 3);
     let kinds: Vec<_> = events
         .iter()
         .map(|envelope| serde_json::to_value(&envelope.event).unwrap()["type"].clone())
@@ -970,6 +970,136 @@ async fn an_overloaded_provider_is_retried_with_a_progress_line_and_a_json_event
                 "kind": { "type": "overloaded" },
                 "message": "provider overloaded: Overloaded",
                 "retry_after_ms": null,
+            },
+        })
+    );
+    assert!(matches!(
+        events.last().unwrap().event,
+        Event::TurnFinished { steps: 1, .. }
+    ));
+}
+
+/// Anthropic's answer to a request too long for the model.
+fn prompt_too_long() -> ResponseTemplate {
+    ResponseTemplate::new(400).set_body_json(json!({
+        "type": "error",
+        "error": {
+            "type": "invalid_request_error",
+            "message": "prompt is too long: 215000 tokens > 200000 maximum",
+        },
+    }))
+}
+
+/// A saved session whose first answer is long, then a second run that
+/// continues it with `args`, where the provider first refuses the request
+/// as too long, then writes the summary, then answers.
+async fn continue_into_an_overflow(args: &[&str]) -> (FakeApi, Run) {
+    let long_answer = format!("first answer {}", "x".repeat(100_000));
+    let api = FakeApi::start(
+        Provider::Anthropic,
+        vec![
+            simple_answer(&long_answer),
+            prompt_too_long(),
+            simple_answer("SUMMARY: the user asked a first question."),
+            simple_answer("Recovered."),
+        ],
+    )
+    .await;
+    let project = Project::new();
+    let first = run_one_shot(&api, &project, &[]).await;
+    assert_success(&first);
+    let mut all = vec!["--continue"];
+    all.extend_from_slice(args);
+    all.push("second question");
+    let run = run_yular(Invocation {
+        api: &api,
+        project: &project,
+        args: &all,
+        stdin: None,
+        output: Output::Separate,
+    })
+    .await;
+    (api, run)
+}
+
+#[tokio::test]
+async fn a_conversation_too_long_for_the_model_is_compacted_and_the_turn_succeeds() {
+    let (api, run) = continue_into_an_overflow(&[]).await;
+    assert_success(&run);
+    // The summary is never shown as an answer.
+    assert_eq!(run.stdout, "Recovered.\n");
+    assert!(
+        run.stderr.ends_with(
+            "the conversation no longer fits in the model's context window; compacting it \
+             (3 messages)…\n\
+             compacted: 3 → 1 messages (tokens: 1 input, 0 cached, 1 output)\n\
+             tokens: 1 input, 0 cached, 1 output\n"
+        ),
+        "{}",
+        run.stderr
+    );
+
+    let bodies = api.request_bodies().await;
+    assert_eq!(bodies.len(), 4);
+    // The refused request held the whole history.
+    assert_eq!(bodies[1]["messages"].as_array().unwrap().len(), 3);
+    // The summary request: one message, no tools, the old part as text.
+    let summary_request = &bodies[2];
+    assert!(summary_request.get("tools").is_none());
+    let messages = summary_request["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 1);
+    let prompt = messages[0]["content"][0]["text"].as_str().unwrap();
+    assert!(prompt.contains("first answer xxx"), "{prompt}");
+    // The same call again, with the summary in front of the new question.
+    let retried = bodies[3]["messages"].as_array().unwrap();
+    assert_eq!(retried.len(), 1);
+    let content = retried[0]["content"].as_array().unwrap();
+    let first_text = content[0]["text"].as_str().unwrap();
+    assert!(first_text.starts_with("[Summary of the earlier conversation]"));
+    assert!(first_text.contains("SUMMARY: the user asked a first question."));
+    assert_eq!(content.last().unwrap()["text"], "second question");
+    assert!(bodies[3].get("tools").is_some());
+}
+
+#[tokio::test]
+async fn json_output_shows_the_compaction_events_of_a_recovered_turn() {
+    let (_api, run) = continue_into_an_overflow(&["--json"]).await;
+    assert_success(&run);
+    assert_eq!(run.stderr, "");
+    let (header, events) = json_lines(&run.stdout);
+    assert_eq!(header["protocol_version"], 3);
+    assert_eq!(header["message_count"], 2);
+    let kinds: Vec<_> = events
+        .iter()
+        .map(|envelope| serde_json::to_value(&envelope.event).unwrap()["type"].clone())
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "turn_started",
+            "compaction_started",
+            "compaction_finished",
+            "text_delta",
+            "step_finished",
+            "turn_finished"
+        ]
+    );
+    assert_eq!(
+        serde_json::to_value(&events[1].event).unwrap(),
+        json!({"type": "compaction_started", "trigger": {"type": "recovery"}, "messages": 3})
+    );
+    assert_eq!(
+        serde_json::to_value(&events[2].event).unwrap(),
+        json!({
+            "type": "compaction_finished",
+            "trigger": {"type": "recovery"},
+            "messages_before": 3,
+            "messages_after": 1,
+            "usage": {
+                "input_tokens": 1,
+                "output_tokens": 1,
+                "cache_read_input_tokens": 0,
+                "cache_creation_input_tokens": 0,
             },
         })
     );

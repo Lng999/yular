@@ -5,6 +5,10 @@
 //! summary of every turn. Saving it lets the user close yular and continue
 //! later, and lets several front ends open the same conversation.
 //!
+//! The history only grows, except when it is compacted: then it is replaced
+//! as a whole, and the replaced messages move to an archive instead of being
+//! deleted.
+//!
 //! [`SessionStore`] is the interface the core uses. [`SqliteStore`] keeps
 //! sessions in a database file and is what yular runs with; [`MemoryStore`]
 //! keeps them in memory, for tests of other crates. Both behave the same,
@@ -72,6 +76,31 @@ pub trait SessionStore: Send + Sync {
         message: &Message,
     ) -> Result<u64, StoreError>;
 
+    /// Replaces a session's whole history with `messages`, for example with
+    /// a summary of its older part followed by its most recent messages.
+    ///
+    /// Nothing is deleted: the messages being replaced are archived, as one
+    /// [`ArchivedHistory`], in the same atomic write, so a lossy replacement
+    /// can never lose what the user and the model said. `usage` is what
+    /// producing the replacement cost (the model call that wrote the
+    /// summary); it is added to the session's total, because that call is
+    /// part of no recorded turn.
+    ///
+    /// Checks `expected_revision` like [`append_messages`](Self::append_messages)
+    /// and advances the revision once. A conflict changes nothing, the
+    /// archive included.
+    fn replace_history(
+        &self,
+        id: &SessionId,
+        expected_revision: u64,
+        messages: &[Message],
+        usage: &Usage,
+    ) -> Result<u64, StoreError>;
+
+    /// The histories [`replace_history`](Self::replace_history) has replaced,
+    /// oldest first. Replacing an empty history archives nothing.
+    fn archived_histories(&self, id: &SessionId) -> Result<Vec<ArchivedHistory>, StoreError>;
+
     /// Records a finished turn and adds its usage to the session's total.
     fn record_turn(&self, id: &SessionId, turn: &TurnRecord) -> Result<(), StoreError>;
 
@@ -93,8 +122,8 @@ pub trait SessionStore: Send + Sync {
     /// [`StoreError::NotFound`], several are [`StoreError::Ambiguous`].
     fn resolve_id(&self, prefix: &str) -> Result<SessionId, StoreError>;
 
-    /// Deletes a session with its messages and turns. Sessions that name it
-    /// as their parent are kept.
+    /// Deletes a session with its messages, archived histories and turns.
+    /// Sessions that name it as their parent are kept.
     fn delete_session(&self, id: &SessionId) -> Result<(), StoreError>;
 }
 
@@ -146,7 +175,8 @@ pub struct SessionRecord {
     pub message_count: u64,
     /// How many turns have been recorded.
     pub turn_count: u64,
-    /// The usage of every recorded turn, added up.
+    /// The usage of every recorded turn and every history replacement, added
+    /// up.
     pub usage: Usage,
 }
 
@@ -156,6 +186,16 @@ pub struct StoredSession {
     /// Everything about the session except the messages.
     pub record: SessionRecord,
     /// The history, oldest first.
+    pub messages: Vec<Message>,
+}
+
+/// A history that [`SessionStore::replace_history`] replaced, kept so that
+/// nothing said in a session is ever lost.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArchivedHistory {
+    /// When it was replaced, in Unix milliseconds.
+    pub archived_at_ms: i64,
+    /// The replaced messages, oldest first, exactly as they were stored.
     pub messages: Vec<Message>,
 }
 

@@ -472,6 +472,7 @@ mod turn_tests {
             max_steps: 5,
             allow_all: true,
             retry: yular_core::RetryPolicy::disabled(),
+            compaction: yular_core::CompactionPolicy::default(),
             open: OpenMode::New,
         })
         .await

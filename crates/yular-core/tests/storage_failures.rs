@@ -69,6 +69,19 @@ impl SessionStore for FailingStore {
         self.check("replace")?;
         self.inner.replace_last_message(id, expected, message)
     }
+    fn replace_history(
+        &self,
+        id: &SessionId,
+        expected: u64,
+        messages: &[Message],
+        usage: &Usage,
+    ) -> Result<u64, StoreError> {
+        self.check("compact")?;
+        self.inner.replace_history(id, expected, messages, usage)
+    }
+    fn archived_histories(&self, id: &SessionId) -> Result<Vec<ArchivedHistory>, StoreError> {
+        self.inner.archived_histories(id)
+    }
     fn record_turn(&self, id: &SessionId, record: &TurnRecord) -> Result<(), StoreError> {
         self.check("record")?;
         self.inner.record_turn(id, record)?;
@@ -240,6 +253,57 @@ async fn conflict_reloads_without_merging_and_requires_reopening() {
     send(&h, "now continue");
     finish(&mut rx).await;
     f.history(&h);
+    close(&h, &mut rx).await;
+}
+
+#[tokio::test]
+async fn a_store_failure_while_compacting_keeps_the_saved_history_and_the_session_usable() {
+    let mut f = Fixture::new(vec![text("one"), text("summary"), text("two")]);
+    let store = Arc::new(FailingStore::default());
+    f.store = store.clone();
+    let h = f.open(OpenMode::New).await;
+    let mut rx = h.subscribe();
+    send(&h, "first");
+    finish(&mut rx).await;
+    let before = f.history(&h);
+
+    store.arm("compact", 1);
+    h.send(Command::Compact).unwrap();
+    let events = until(&mut rx, |event| {
+        matches!(
+            event,
+            Event::CompactionFinished { .. }
+                | Event::CompactionFailed { .. }
+                | Event::CompactionInterrupted { .. }
+        )
+    })
+    .await;
+    let Event::CompactionFailed { error, usage, .. } = &events.last().unwrap().event else {
+        panic!("{events:?}");
+    };
+    assert_eq!(error.kind, ErrorKind::Store);
+    assert!(error.message.contains("injected compact failure"));
+    // The summary was paid for, even though it could not be saved.
+    assert_eq!(*usage, common::usage());
+    assert_eq!(f.history(&h), before);
+    assert!(store.archived_histories(&h.info().id).unwrap().is_empty());
+
+    // The actor reloaded the saved history; the next turn continues from it.
+    send(&h, "second");
+    assert!(matches!(
+        finish(&mut rx).await.last().unwrap().event,
+        Event::TurnFinished { .. }
+    ));
+    let sent = f
+        .provider
+        .requests
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .messages
+        .len();
+    assert_eq!(sent, before.len() + 1);
     close(&h, &mut rx).await;
 }
 

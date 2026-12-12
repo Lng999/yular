@@ -49,9 +49,13 @@ odaklı tutar.
 - **Tek seferlik, satır ve betik kipleri:** komuta bir istem verirseniz o işi
   yapıp çıkar; girdiyi pipe ile verirseniz her satırı bir istem olarak okur;
   `--json` eklerseniz makine tarafından okunabilir çıktı üretir.
+- **Uzun oturumlar:** konuşma model için fazla uzadığında eski kısmı, modelin
+  yazdığı bir özetle değiştirilir; bu kendiliğinden ya da `/compact` ile olur
+  ve değiştirilen mesajlar veritabanında kalır
+  ([ayrıntılar ve sınırlar aşağıda](#uzun-oturumlar-ve-sıkıştırma)).
 
-Masaüstü uygulaması, sandbox ve bağlam sıkıştırma
-[yol haritasının](docs/ROADMAP.tr.md) sonraki aşamalarında.
+Masaüstü uygulaması ve sandbox [yol haritasının](docs/ROADMAP.tr.md) sonraki
+aşamalarında.
 
 ## Derleme ve çalıştırma
 
@@ -132,6 +136,7 @@ basın) ya da bir giriş veya başka bir işlem sürerken reddedilir.
 | `/model [id]` | | Modeli gösterir ya da değiştirir |
 | `/provider <anthropic\|openai> [model]` | | Oturumu başka bir sağlayıcıya geçirir |
 | `/resume [id]` | `/sessions` | Kayıtlı bir oturuma devam eder; id yoksa seçici açılır (`a` tuşu bu dizin ile tüm dizinler arasında geçiş yapar) |
+| `/compact` | | Bağlamda yer açmak için konuşmanın eski kısmını özetler ([ayrıntılar](#uzun-oturumlar-ve-sıkıştırma)) |
 | `/new` | `/clear` | Yeni bir oturum başlatır |
 | `/language [en\|tr]` | `/lang` | Arayüz dilini değiştirir |
 | `/exit` | `/quit` | yular'dan çıkar |
@@ -150,7 +155,7 @@ kullanır; `--paste-code` yolu için arayüzün dışında
 | Shift+Enter, Alt+Enter, Ctrl+J ya da `\` ve ardından Enter | Yeni satır |
 | ↑ / ↓ | Çok satırlı girdide satırlar arasında gezer; en üst ya da en alt satırdayken önceki mesajlara bakar. Slash menüsü açıkken komut seçer |
 | Tab | Seçili slash komutunu tamamlar |
-| Esc | Süren turu keser; slash menüsünü kapatır; süren giriş ya da çıkışı iptal eder; seçiciden ya da gerekçe kutusundan geri döner |
+| Esc | Süren turu keser ya da `/compact`'i iptal eder; slash menüsünü kapatır; süren giriş ya da çıkışı iptal eder; seçiciden ya da gerekçe kutusundan geri döner |
 | Ctrl+C | Girdide metin varsa temizler; yoksa süren turu keser ya da girişi iptal eder. Boşta ve girdi boşken, çıkmak için iki saniye içinde iki kez basılır |
 | Ctrl+D | Girdi boşken çıkar; doluyken imlecin üzerindeki karakteri siler |
 | Ctrl+L | Ekranı temizleyip yeniden çizer |
@@ -447,9 +452,81 @@ Yalnız, metninden ya da akıl yürütmesinden hiçbir şey gösterilmeden başa
 olan çağrı yeniden denenir. Bağlantı bir yanıtın ortasında koparsa tur eskisi
 gibi başarısız olur ve yarım yanıt atılır, çünkü ekrana yazılmış metin geri
 alınamaz. Reddedilen kimlik bilgileri (401, 403), geçersiz istek (400, 404,
-413, 422, fazla uzun bağlam) ve yular'ın okuyamadığı yanıtlar hiçbir zaman
-yeniden denenmez. Tüm denemeler başarısız olursa tur son hatayla biter ve kaç
-deneme yapıldığını söyler.
+413, 422) ve yular'ın okuyamadığı yanıtlar hiçbir zaman yeniden denenmez.
+Modelin bağlam penceresine sığmayacak kadar uzun bir konuşma da yeniden
+denenmez; onu [sıkıştırma](#uzun-oturumlar-ve-sıkıştırma) çözer. Tüm denemeler
+başarısız olursa tur son hatayla biter ve kaç deneme yapıldığını söyler.
+
+### Uzun oturumlar ve sıkıştırma
+
+Her model çağrısı konuşmanın tamamını gönderir; bu yüzden uzun bir oturum
+sonunda modelin bağlam penceresini doldurur ve sağlayıcı isteği fazla uzun
+diye reddeder; sonraki her çağrı da aynı şekilde reddedilirdi. yular böyle bir
+oturumu *sıkıştırarak* sürdürür: konuşmanın eski kısmı aynı modelin yazdığı bir
+özetle değiştirilir, en yeni mesajlar ise kelimesi kelimesine korunur.
+
+**Ne zaman olur.**
+
+- **Elle:** etkileşimli arayüzde, tur sürmüyorken `/compact`. Bu bir tur
+  değildir: durum satırında `Konuşma sıkıştırılıyor…` yazar, Esc onu iptal eder
+  ve konuşmayı olduğu gibi bırakır, bu sırada yazılan mesajlar kuyruğa alınıp
+  sıkıştırmadan sonra gönderilir.
+- **Kendiliğinden:** son model çağrısının girdisi, sağlayıcının saydığı
+  biçimiyle (önbellekten okunan tokenler dahil) 150.000 tokeni aştığında, bir
+  sonraki model çağrısından önce: turun başında ya da iki adımı arasında.
+- **Kurtarma için:** sağlayıcı bir isteğin bağlam penceresine sığmadığını
+  bildirirse yular bir kez sıkıştırır ve aynı çağrıyı yeniden yapar. Yine
+  sığmazsa ya da sıkıştırma başarısız olursa tur, `/compact` çalıştırmanızı ya
+  da `/new` ile baştan başlamanızı söyleyen bir hatayla biter. Oturum kilitli
+  kalmaz: `/compact` o zaman daha fazlasını özetler; sığmayan şey son mesajlarsa
+  onları da.
+
+Satır kipi sıkıştırma başladığında ve bittiğinde birer ilerleme satırı yazar
+(`compacted: 124 → 9 messages (tokens: …)`), arayüz bir durum satırı ve soluk
+bir not gösterir, `--json` ise [Betikler için JSON çıktısı](#betikler-için-json-çıktısı)
+bölümünde anlatılan olayları gönderir. Satır kipinde `/compact` yoktur; bunun
+için oturumu `yular --continue` ile arayüzde açın.
+
+**Ne korunur, ne özetlenir.** Korunan kısım konuşmanın yaklaşık son 20.000
+tokenidir ve hiçbir araç çağrısını sonucundan ayırmayan bir yerden kesilir;
+akıl yürütme blokları ve sağlayıcı verileri dahil, eskisi gibi aynen
+gönderilir. Özetten şunları koruması istenir: kullanıcının amacı ve açıkça
+verdiği talimatlar ve tercihler, alınan kararlar ve nedenleri, okunan ve
+değiştirilen dosyalar ve neyin değiştiği, çalıştırılan komutlar ve önemli
+sonuçları, karşılaşılan hatalar, yarım kalan iş ve sıradaki adım. Özet en
+başa, modele bunun önceki konuşmanın özeti olduğunu söyleyen bir mesajın içine
+konur. Özet çağrısı eski kısmı araçsız, düz metin olarak gönderir. Bu metin
+yaklaşık 100.000 tokenden uzunsa önce uzun araç çıktıları kısaltılır, sonra en
+eski mesajlar dışarıda bırakılır; sağlayıcı isteği yine de fazla uzun bulursa
+istek yarıya indirilip yeniden gönderilir. Özetin tokenleri oturumun toplamına
+eklenir (`/status` bunu gösterir), ama hiçbir turun toplamına eklenmez.
+
+**Hiçbir şey silinmez.** Değiştirilen mesajlar, sıkıştırılmış konuşmayı
+kaydeden aynı yazma işleminde, aynı oturum veritabanındaki bir arşive
+(`archived_messages` tablosu) taşınır. Devam edilen bir oturum sıkıştırılmış
+konuşmayla açılır. Arşivi okuyacak bir komut henüz yok.
+
+**Sınırlar.**
+
+- Özet kayıplıdır: dışarıda bıraktığı şey modelin görüşünden çıkar
+  (veritabanından değil).
+- Boyutlar tahminidir: yular'ın tokenizer'ı yoktur; korunan kısım ve özet
+  isteği için token başına yaklaşık dört bayt sayar. Yalnız 150.000 eşiği
+  sağlayıcının kendi sayımıyla karşılaştırılır.
+- Eşik sabittir, çünkü yular her modelin bağlam penceresini bilmez. 150.000,
+  yaygın 200.000 tokenlik pencerelere, yular'ın izin verdiği 32.000 tokenlik
+  yanıta da yer bırakarak uyar; daha büyük pencereli modeller gerekenden önce
+  sıkıştırılır, daha küçük pencerelerde ise sağlayıcı bir isteği reddettiğinde
+  kurtarma devreye girer. Eşiği değiştirecek ya da kendiliğinden sıkıştırmayı
+  kapatacak bir seçenek henüz yok.
+- Kendiliğinden yapılan bir sıkıştırma girdiyi eşiğin altına indiremezse
+  (örneğin sistem istemi ve araç açıklamaları tek başına o kadar büyükse) aynı
+  turda tekrarlanmaz.
+- Yalnız sahte sağlayıcılara karşı test edildi. yular'ın tanıdığı "fazla uzun"
+  hataları Anthropic'in `prompt is too long` (ve daha eski `exceed context
+  limit`) mesajı ile `model_context_window_exceeded` durma nedeni, OpenAI'ın
+  ise `context_length_exceeded` hata kodudur; hiçbiri canlı servislerde
+  tetiklenmedi.
 
 ### Betikler için JSON çıktısı
 
@@ -460,7 +537,7 @@ girdinin her satırı bir istem olacak şekilde çalışır. Komutlarla birlikte
 kullanılamaz.
 
 İlk satır oturumu tanıtır: `type` değeri `"session"`, ardından
-`protocol_version` (şu an `2`), `session_id`, `provider`, `model`, `cwd`,
+`protocol_version` (şu an `3`), `session_id`, `provider`, `model`, `cwd`,
 `resumed`, `message_count` ve `warnings` (başlamayan MCP sunucuları dahil
 kurulum uyarıları, yoksa boş liste).
 Bu satır her çalıştırmada bir kez yazılır. Sonraki her satır, oturum
@@ -469,9 +546,11 @@ başlar, her olayda tam 1 artar) ve `event`. `event` içindeki `type` şunlardan
 biridir: `turn_started`, `text_delta`, `reasoning_delta`,
 `tool_call_requested`, `approval_requested`, `approval_resolved`,
 `tool_call_started`, `tool_call_finished`, `retrying`, `step_finished`,
-`turn_finished`, `turn_failed`, `turn_interrupted`, `command_rejected` ve
-`warning`. Hiçbir olay atlanmaz. Bir tur `turn_finished`, `turn_failed` ya da
-`turn_interrupted` ile biter; `retrying` hiçbir zaman turu bitirmez.
+`turn_finished`, `turn_failed`, `turn_interrupted`, `compaction_started`,
+`compaction_finished`, `compaction_failed`, `compaction_interrupted`,
+`command_rejected` ve `warning`. Hiçbir olay atlanmaz. Bir tur
+`turn_finished`, `turn_failed` ya da `turn_interrupted` ile biter; `retrying`
+ve sıkıştırma olayları hiçbir zaman turu bitirmez.
 
 Protokolün 2. sürümü `retrying` olayını ekledi; bu olay
 [Geçici hatalar](#geçici-hatalar) bölümünde anlatılan her beklemeden önce
@@ -484,11 +563,30 @@ denemeden önceki bekleme, `error` ise başarısızlığın nedenidir ve
 {"session_id":"01a26ac1-0f81-7153-8d5c-48f377c3e0e2","seq":2,"event":{"type":"retrying","attempt":1,"max_attempts":5,"delay_ms":1042,"error":{"kind":{"type":"overloaded"},"message":"provider overloaded: Overloaded","retry_after_ms":null}}}
 ```
 
+Protokolün 3. sürümü [sıkıştırmanın](#uzun-oturumlar-ve-sıkıştırma) olaylarını
+ekledi. `compaction_started` (`trigger` ve o anki mesaj sayısı `messages` ile)
+gönderildikten sonra şunlardan tam olarak biri gelir: `compaction_finished`
+(`trigger`, `messages_before`, `messages_after` ve özet çağrısının `usage`
+değeri), `compaction_failed` (`trigger`, `error`, `usage`; konuşma değişmez)
+ya da `compaction_interrupted` (`trigger`). `trigger` değeri
+`{"type":"manual"}`, `{"type":"automatic"}` ya da `{"type":"recovery"}`
+olur. Kendiliğinden ya da kurtarma için yapılan sıkıştırma bir turun içinde,
+turun `turn_started` olayı ile bitişi arasında olur; elle yapılan sıkıştırma
+bir tur değildir. Konuşma sığmadığı için başarısız olan bir turun hata türü
+`{"type":"context_overflow"}` olur. Protokolün `compact` komutu elle
+sıkıştırmayı başlatır; satır kipi bu komutu hiç göndermez. Kurtarılan bir tur,
+uçtan uca testlerden:
+
+```
+{"session_id":"01a26ac1-0f81-7153-8d5c-48f377c3e0e2","seq":2,"event":{"type":"compaction_started","trigger":{"type":"recovery"},"messages":3}}
+{"session_id":"01a26ac1-0f81-7153-8d5c-48f377c3e0e2","seq":3,"event":{"type":"compaction_finished","trigger":{"type":"recovery"},"messages_before":3,"messages_after":1,"usage":{"input_tokens":1,"output_tokens":1,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}
+```
+
 Standart girdiden iki istem verilen bir çalıştırma, uçtan uca testlerden
 (`cwd` kısaltıldı):
 
 ```
-{"type":"session","protocol_version":2,"session_id":"01a26ac1-0f81-7153-8d5c-48f377c3e0e2","provider":"anthropic","model":"claude-opus-5-5","cwd":"/home/me/project","resumed":false,"message_count":0,"warnings":[]}
+{"type":"session","protocol_version":3,"session_id":"01a26ac1-0f81-7153-8d5c-48f377c3e0e2","provider":"anthropic","model":"claude-opus-5-5","cwd":"/home/me/project","resumed":false,"message_count":0,"warnings":[]}
 {"session_id":"01a26ac1-0f81-7153-8d5c-48f377c3e0e2","seq":1,"event":{"type":"turn_started","turn":1}}
 {"session_id":"01a26ac1-0f81-7153-8d5c-48f377c3e0e2","seq":2,"event":{"type":"text_delta","text":"first answer"}}
 {"session_id":"01a26ac1-0f81-7153-8d5c-48f377c3e0e2","seq":3,"event":{"type":"step_finished","usage":{"input_tokens":1,"output_tokens":1,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}

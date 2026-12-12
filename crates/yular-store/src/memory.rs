@@ -7,9 +7,9 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use yular_protocol::{Message, SessionId, Usage};
 
 use crate::{
-    NewSession, SessionFilter, SessionRecord, SessionStore, SessionUpdate, StoreError,
-    StoredSession, TurnRecord, cwd_text, next_revision, normalise_prefix, nothing_to_replace,
-    now_ms,
+    ArchivedHistory, NewSession, SessionFilter, SessionRecord, SessionStore, SessionUpdate,
+    StoreError, StoredSession, TurnRecord, cwd_text, next_revision, normalise_prefix,
+    nothing_to_replace, now_ms,
 };
 
 /// A [`SessionStore`] that keeps sessions in memory and forgets them when
@@ -29,6 +29,7 @@ pub struct MemoryStore {
 struct Session {
     record: SessionRecord,
     messages: Vec<Message>,
+    archive: Vec<ArchivedHistory>,
 }
 
 impl MemoryStore {
@@ -92,6 +93,7 @@ impl SessionStore for MemoryStore {
         let session = Session {
             record: record.clone(),
             messages: Vec::new(),
+            archive: Vec::new(),
         };
         self.sessions().insert(record.id.clone(), session);
         Ok(record)
@@ -147,6 +149,38 @@ impl SessionStore for MemoryStore {
         session.record.updated_at_ms = now_ms();
         session.record.revision = revision;
         Ok(revision)
+    }
+
+    fn replace_history(
+        &self,
+        id: &SessionId,
+        expected_revision: u64,
+        messages: &[Message],
+        usage: &Usage,
+    ) -> Result<u64, StoreError> {
+        let mut sessions = self.sessions();
+        let session = session_mut(&mut sessions, id)?;
+        check_revision(session, expected_revision)?;
+        let revision = next_revision(session.record.revision)?;
+        let now = now_ms();
+        let replaced = std::mem::replace(&mut session.messages, messages.to_vec());
+        // As in the database, where an archived history is its rows: an
+        // empty history leaves nothing to archive.
+        if !replaced.is_empty() {
+            session.archive.push(ArchivedHistory {
+                archived_at_ms: now,
+                messages: replaced,
+            });
+        }
+        session.record.message_count = session.messages.len() as u64;
+        session.record.usage.add(usage);
+        session.record.updated_at_ms = now;
+        session.record.revision = revision;
+        Ok(revision)
+    }
+
+    fn archived_histories(&self, id: &SessionId) -> Result<Vec<ArchivedHistory>, StoreError> {
+        Ok(session_mut(&mut self.sessions(), id)?.archive.clone())
     }
 
     fn record_turn(&self, id: &SessionId, turn: &TurnRecord) -> Result<(), StoreError> {

@@ -15,7 +15,7 @@ use rusqlite::Connection;
 use yular_store::{SessionFilter, SessionStore, SqliteStore, StoreError, TurnStatus};
 
 /// The format version this build writes.
-const CURRENT_VERSION: i64 = 2;
+const CURRENT_VERSION: i64 = 3;
 
 /// A plain connection to the database file, for looking at or damaging it
 /// the way another program could.
@@ -75,7 +75,10 @@ fn a_new_file_gets_the_current_format() {
         .collect::<Result<_, _>>()
         .unwrap();
     tables.sort();
-    assert_eq!(tables, ["messages", "sessions", "turns"]);
+    assert_eq!(
+        tables,
+        ["archived_messages", "messages", "sessions", "turns"]
+    );
 
     // Opening again does not migrate twice.
     drop(connection);
@@ -259,12 +262,15 @@ fn deleting_a_session_deletes_its_rows() {
     let id = store.create_session(new_session()).unwrap().id;
     store.append_messages(&id, 0, &[text("a")]).unwrap();
     store
+        .replace_history(&id, 1, &[text("b")], &yular_protocol::Usage::default())
+        .unwrap();
+    store
         .record_turn(&id, &turn(TurnStatus::Finished, 1))
         .unwrap();
     store.delete_session(&id).unwrap();
 
     let connection = raw(&path);
-    for table in ["sessions", "messages", "turns"] {
+    for table in ["sessions", "messages", "archived_messages", "turns"] {
         let count: i64 = connection
             .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
                 row.get(0)
@@ -441,7 +447,7 @@ fn a_version_one_database_upgrades_without_losing_history() {
         connection
             .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
             .unwrap(),
-        2
+        CURRENT_VERSION
     );
     let error: String = connection
         .query_row("SELECT error FROM turns", [], |row| row.get(0))
@@ -457,4 +463,135 @@ fn a_version_one_database_upgrades_without_losing_history() {
     drop(store);
     let reopened = SqliteStore::open(&path).unwrap();
     assert_eq!(reopened.session_record(&id).unwrap().revision, 1);
+}
+
+#[test]
+fn a_version_two_database_upgrades_and_can_then_be_compacted() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = database_path(&dir);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let id = yular_protocol::SessionId::generate();
+    let messages = [text("first"), text("second"), text("third")];
+    {
+        // Exactly what a released version-2 yular left behind.
+        let connection = raw(&path);
+        connection.execute_batch(sql::MIGRATIONS[0]).unwrap();
+        connection.execute_batch(sql::MIGRATIONS[1]).unwrap();
+        connection.pragma_update(None, "user_version", 2).unwrap();
+        connection
+            .execute(
+                sql::INSERT_SESSION,
+                rusqlite::params![
+                    id.as_str(),
+                    1000,
+                    "/work/project",
+                    "anthropic",
+                    "test-model",
+                    "stored prompt",
+                    "saved title",
+                    Option::<String>::None
+                ],
+            )
+            .unwrap();
+        for (position, message) in messages.iter().enumerate() {
+            connection
+                .execute(
+                    sql::INSERT_MESSAGE,
+                    rusqlite::params![
+                        id.as_str(),
+                        position as i64,
+                        serde_json::to_string(message).unwrap(),
+                        1000
+                    ],
+                )
+                .unwrap();
+        }
+        connection
+            .execute("UPDATE sessions SET message_count = 3, revision = 7", [])
+            .unwrap();
+    }
+
+    let store = SqliteStore::open(&path).unwrap();
+    let loaded = store.load_session(&id).unwrap();
+    assert_eq!(loaded.messages, messages);
+    assert_eq!(loaded.record.revision, 7);
+    assert!(store.archived_histories(&id).unwrap().is_empty());
+    assert_eq!(
+        raw(&path)
+            .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+            .unwrap(),
+        CURRENT_VERSION
+    );
+
+    let compacted = [text("summary"), text("third")];
+    let usage = yular_protocol::Usage {
+        input_tokens: 10,
+        output_tokens: 2,
+        ..yular_protocol::Usage::default()
+    };
+    assert_eq!(
+        store.replace_history(&id, 7, &compacted, &usage).unwrap(),
+        8
+    );
+    drop(store);
+
+    // A reopened store gives the compacted history, and the archive still
+    // holds every replaced row with its original creation time.
+    let reopened = SqliteStore::open(&path).unwrap();
+    let loaded = reopened.load_session(&id).unwrap();
+    assert_eq!(loaded.messages, compacted);
+    assert_eq!(loaded.record.message_count, 2);
+    assert_eq!(loaded.record.usage, usage);
+    assert_eq!(
+        reopened.archived_histories(&id).unwrap()[0].messages,
+        messages
+    );
+    let created: Vec<i64> = raw(&path)
+        .prepare("SELECT created_at_ms FROM archived_messages ORDER BY position")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(created, [1000, 1000, 1000]);
+}
+
+#[test]
+fn a_history_replacement_that_fails_halfway_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = database_path(&dir);
+    let store = SqliteStore::open(&path).unwrap();
+    let id = store.create_session(new_session()).unwrap().id;
+    store
+        .append_messages(&id, 0, &[text("a"), text("b"), text("c")])
+        .unwrap();
+    let before = store.load_session(&id).unwrap();
+
+    // The old rows are archived and deleted, and the first new one is
+    // inserted, before the database refuses the second.
+    raw(&path)
+        .execute_batch(
+            "CREATE TRIGGER refuse_position_1 BEFORE INSERT ON messages
+             WHEN NEW.position = 1
+             BEGIN SELECT RAISE(ABORT, 'refused by test'); END;",
+        )
+        .unwrap();
+    let usage = yular_protocol::Usage {
+        input_tokens: 5,
+        ..yular_protocol::Usage::default()
+    };
+    assert!(matches!(
+        store.replace_history(&id, 1, &[text("summary"), text("c")], &usage),
+        Err(StoreError::Io(_))
+    ));
+    assert_eq!(store.load_session(&id).unwrap(), before);
+    assert!(store.archived_histories(&id).unwrap().is_empty());
+
+    raw(&path)
+        .execute_batch("DROP TRIGGER refuse_position_1")
+        .unwrap();
+    store
+        .replace_history(&id, 1, &[text("summary"), text("c")], &usage)
+        .unwrap();
+    assert_eq!(store.archived_histories(&id).unwrap().len(), 1);
 }
