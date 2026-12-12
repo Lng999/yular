@@ -20,6 +20,13 @@ const MAX_LINES: u64 = 2000;
 /// dumps can have a single line of megabytes.
 const MAX_LINE_CHARS: usize = 2000;
 
+/// The most bytes one call returns. Without it, [`MAX_LINES`] lines of up to
+/// [`MAX_LINE_CHARS`] characters could put megabytes into the conversation,
+/// which is resent with every later model call. 256 KiB still fits
+/// [`MAX_LINES`] lines averaging over 120 bytes, so ordinary source files are
+/// limited only by the line count; files of many long lines stop earlier.
+const MAX_OUTPUT_BYTES: usize = 256 * 1024;
+
 /// Reads a text file and returns its lines prefixed with line numbers.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ReadTool;
@@ -33,10 +40,11 @@ impl Tool for ReadTool {
                 "Read a text file. Returns its lines, each prefixed with its line number and a \
                  tab (the prefix is not part of the file). Use this to look at a file before \
                  editing it; `edit` needs the exact text, so copy from this output without the \
-                 line-number prefix. Returns at most {MAX_LINES} lines per call; when a file is \
-                 longer, a note at the end tells you the total and the `offset` to continue \
-                 from. Lines longer than {MAX_LINE_CHARS} characters are cut. Binary files \
-                 cannot be read. To list a directory, use the shell tool."
+                 line-number prefix. Returns at most {MAX_LINES} lines and about {} KB per \
+                 call; when a file is longer, a note at the end tells you the total and the \
+                 `offset` to continue from. Lines longer than {MAX_LINE_CHARS} characters are cut. Binary files \
+                 cannot be read. To list a directory, use the shell tool.",
+                MAX_OUTPUT_BYTES / 1024
             ),
             input_schema: json!({
                 "type": "object",
@@ -113,35 +121,50 @@ async fn read_file(input: &Value, ctx: &ToolContext) -> Result<ToolOutput, ToolO
 
     // Read line by line instead of loading the whole file: only the requested
     // lines are kept, but every line is still checked so that a binary file is
-    // rejected and the total line count is known.
+    // rejected and the total line count is known. A line arrives in pieces of
+    // the reader's buffer, so even a single line of megabytes is never held
+    // in memory as a whole.
     let mut reader = BufReader::new(file);
-    let mut raw_line = Vec::new();
     let mut total_lines: u64 = 0;
     let mut shown_lines: u64 = 0;
+    let mut output_full = false;
     let mut output = String::new();
     loop {
-        raw_line.clear();
-        let bytes_read = reader
-            .read_until(b'\n', &mut raw_line)
-            .await
-            .map_err(|error| io_error(path_arg, &error))?;
-        if bytes_read == 0 {
+        let mut line = LineBuffer::default();
+        let mut read_any = false;
+        loop {
+            let buffer = reader
+                .fill_buf()
+                .await
+                .map_err(|error| io_error(path_arg, &error))?;
+            if buffer.is_empty() {
+                break;
+            }
+            read_any = true;
+            let newline = buffer.iter().position(|&byte| byte == b'\n');
+            let piece = &buffer[..newline.unwrap_or(buffer.len())];
+            line.push(piece).map_err(|NotText| binary_error(path_arg))?;
+            let used = newline.map_or(buffer.len(), |index| index + 1);
+            reader.consume(used);
+            if newline.is_some() {
+                break;
+            }
+        }
+        if !read_any {
             break;
         }
         total_lines += 1;
+        let (kept, total_chars) = line.finish().map_err(|NotText| binary_error(path_arg))?;
 
-        // A NUL byte is valid UTF-8 but practically never appears in text, so
-        // it is the usual sign of a binary file.
-        let line = match std::str::from_utf8(&raw_line) {
-            Ok(text) if !text.contains('\0') => text,
-            _ => return Err(binary_error(path_arg)),
-        };
-
-        if total_lines >= offset && shown_lines < limit {
-            let line = line.strip_suffix('\n').unwrap_or(line);
-            let line = line.strip_suffix('\r').unwrap_or(line);
-            output.push_str(&format!("{total_lines}\t{}\n", cut_long_line(line)));
-            shown_lines += 1;
+        if total_lines >= offset && shown_lines < limit && !output_full {
+            let entry = format!("{total_lines}\t{}\n", cut_long_line(kept, total_chars));
+            // The first line always fits: a cut line is far below the limit.
+            if shown_lines > 0 && output.len() + entry.len() > MAX_OUTPUT_BYTES {
+                output_full = true;
+            } else {
+                output.push_str(&entry);
+                shown_lines += 1;
+            }
         }
     }
 
@@ -159,6 +182,12 @@ async fn read_file(input: &Value, ctx: &ToolContext) -> Result<ToolOutput, ToolO
         output.push_str(&format!(
             "\n[Showing lines {offset}-{last_shown} of {total_lines}."
         ));
+        if output_full {
+            output.push_str(&format!(
+                " The output stopped early because one call returns at most {} KB.",
+                MAX_OUTPUT_BYTES / 1024
+            ));
+        }
         if last_shown < total_lines {
             output.push_str(&format!(
                 " To read more, call read again with offset={}.",
@@ -170,14 +199,78 @@ async fn read_file(input: &Value, ctx: &ToolContext) -> Result<ToolOutput, ToolO
     Ok(ToolOutput::ok(output))
 }
 
-/// Cuts a line to [`MAX_LINE_CHARS`] characters, marking the cut.
-fn cut_long_line(line: &str) -> String {
-    let total_chars = line.chars().count();
+/// Marks a line whose text was cut to [`MAX_LINE_CHARS`] characters.
+fn cut_long_line(kept: String, total_chars: usize) -> String {
     if total_chars <= MAX_LINE_CHARS {
-        return line.to_string();
+        return kept;
     }
-    let kept: String = line.chars().take(MAX_LINE_CHARS).collect();
     format!("{kept} [... line cut: {total_chars} characters in total]")
+}
+
+/// The line's bytes are not UTF-8 text without NUL bytes.
+struct NotText;
+
+/// One line, fed in pieces as the reader's buffer fills. It keeps only the
+/// first [`MAX_LINE_CHARS`] characters; the rest is checked and counted, then
+/// dropped, so memory stays bounded however long the line is.
+#[derive(Default)]
+struct LineBuffer {
+    kept: String,
+    /// Characters seen so far, including any not kept.
+    chars: usize,
+    /// The start of a multi-byte character split between two pieces (at most
+    /// three bytes once a piece has been processed).
+    pending: Vec<u8>,
+    ends_with_cr: bool,
+}
+
+impl LineBuffer {
+    fn push(&mut self, piece: &[u8]) -> Result<(), NotText> {
+        if piece.is_empty() {
+            return Ok(());
+        }
+        self.pending.extend_from_slice(piece);
+        let valid = match std::str::from_utf8(&self.pending) {
+            Ok(text) => text.len(),
+            // Only an unfinished character at the very end may wait for the
+            // next piece; anything else is not UTF-8.
+            Err(error) if error.error_len().is_none() => error.valid_up_to(),
+            Err(_) => return Err(NotText),
+        };
+        let text = std::str::from_utf8(&self.pending[..valid]).map_err(|_| NotText)?;
+        // A NUL byte is valid UTF-8 but practically never appears in text, so
+        // it is the usual sign of a binary file.
+        if text.contains('\0') {
+            return Err(NotText);
+        }
+        if !text.is_empty() {
+            let room = MAX_LINE_CHARS.saturating_sub(self.chars);
+            if room > 0 {
+                let end = text.char_indices().nth(room).map_or(text.len(), |(i, _)| i);
+                self.kept.push_str(&text[..end]);
+            }
+            self.chars += text.chars().count();
+            self.ends_with_cr = text.ends_with('\r');
+        }
+        self.pending.drain(..valid);
+        Ok(())
+    }
+
+    /// The kept text and the line's full length in characters, both without
+    /// the line ending.
+    fn finish(mut self) -> Result<(String, usize), NotText> {
+        if !self.pending.is_empty() {
+            return Err(NotText);
+        }
+        if self.ends_with_cr {
+            // A short line kept its `\r`; a cut one only counted it.
+            if self.chars <= MAX_LINE_CHARS {
+                self.kept.pop();
+            }
+            self.chars -= 1;
+        }
+        Ok((self.kept, self.chars))
+    }
 }
 
 fn binary_error(path_arg: &str) -> ToolOutput {
@@ -285,6 +378,91 @@ mod tests {
         assert!(output.content.contains("2\tshort"));
         let first_line = output.content.lines().next().unwrap();
         assert!(first_line.chars().count() < MAX_LINE_CHARS + 100);
+    }
+
+    #[tokio::test]
+    async fn output_over_the_size_limit_stops_at_a_whole_line_and_says_where_to_continue() {
+        let dir = tempfile::tempdir().unwrap();
+        // Multi-byte lines: a cut inside a character would show as a broken
+        // line or a wrong count.
+        let text: String = (1..=600)
+            .map(|n| format!("{n} {}\n", "€".repeat(500)))
+            .collect();
+        std::fs::write(dir.path().join("wide.txt"), &text).unwrap();
+        let first = read(&dir, json!({ "path": "wide.txt" })).await;
+        assert!(!first.is_error);
+        assert!(first.content.contains("at most 256 KB"));
+        let (body, note) = first.content.split_once("\n\n[").unwrap();
+        assert!(body.len() <= MAX_OUTPUT_BYTES);
+        let shown = body.lines().count();
+        assert!(shown > 1 && shown < 600);
+        for (index, line) in body.lines().enumerate() {
+            let n = index + 1;
+            assert_eq!(line, format!("{n}\t{n} {}", "€".repeat(500)));
+        }
+        assert!(note.contains(&format!("Showing lines 1-{shown} of 600")));
+        let next = shown + 1;
+        assert!(note.contains(&format!("offset={next}.")));
+
+        let second = read(&dir, json!({ "path": "wide.txt", "offset": next })).await;
+        assert!(
+            second
+                .content
+                .starts_with(&format!("{next}\t{next} {}\n", "€".repeat(500)))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_huge_single_line_gives_bounded_output() {
+        let dir = tempfile::tempdir().unwrap();
+        // A three-byte character never lines up with the reader's buffer, so
+        // characters are split between pieces throughout the line.
+        let chars = 3 * 1024 * 1024;
+        let mut text = "€".repeat(chars);
+        text.push_str("\r\nafter\n");
+        std::fs::write(dir.path().join("huge.txt"), text).unwrap();
+        let output = read(&dir, json!({ "path": "huge.txt" })).await;
+        assert!(!output.is_error, "{}", output.content);
+        let first = output.content.lines().next().unwrap();
+        assert_eq!(
+            first,
+            format!(
+                "1\t{} [... line cut: {chars} characters in total]",
+                "€".repeat(MAX_LINE_CHARS)
+            )
+        );
+        assert!(output.content.ends_with("\n2\tafter\n"));
+        assert!(output.content.len() < 10_000);
+    }
+
+    #[tokio::test]
+    async fn a_line_of_exactly_the_limit_before_crlf_is_not_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        let line = "é".repeat(MAX_LINE_CHARS);
+        std::fs::write(dir.path().join("a.txt"), format!("{line}\r\n{line}\r")).unwrap();
+        let output = read(&dir, json!({ "path": "a.txt" })).await;
+        assert_eq!(output.content, format!("1\t{line}\n2\t{line}\n"));
+    }
+
+    #[tokio::test]
+    async fn non_text_far_into_a_long_line_is_still_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut invalid = "a".repeat(100_000).into_bytes();
+        invalid.push(0xFF);
+        invalid.extend_from_slice(b"tail\n");
+        std::fs::write(dir.path().join("invalid.txt"), invalid).unwrap();
+        let mut nul = "a".repeat(100_000).into_bytes();
+        nul.push(0);
+        std::fs::write(dir.path().join("zero-byte.txt"), nul).unwrap();
+        // The file ends in the middle of a three-byte character.
+        let mut unfinished = "€".repeat(10_000).into_bytes();
+        unfinished.extend_from_slice(&"€".as_bytes()[..2]);
+        std::fs::write(dir.path().join("unfinished.txt"), unfinished).unwrap();
+        for name in ["invalid.txt", "zero-byte.txt", "unfinished.txt"] {
+            let output = read(&dir, json!({ "path": name })).await;
+            assert!(output.is_error, "{name}");
+            assert!(output.content.contains("binary"), "{name}");
+        }
     }
 
     #[tokio::test]
