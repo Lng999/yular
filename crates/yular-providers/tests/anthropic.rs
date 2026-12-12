@@ -500,7 +500,9 @@ async fn request_has_the_right_headers_and_omits_empty_fields() {
             "model": "claude-opus-5-5",
             "max_tokens": 4096,
             "stream": true,
-            "messages": [{ "role": "user", "content": [{ "type": "text", "text": "Hello" }] }],
+            "messages": [{ "role": "user", "content": [
+                { "type": "text", "text": "Hello", "cache_control": { "type": "ephemeral" } }
+            ] }],
         })
     );
 }
@@ -568,7 +570,12 @@ async fn history_with_tools_and_foreign_reasoning_is_translated() {
     complete(&server, history).await;
 
     let body = received_body(&server, 0).await;
-    assert_eq!(body["system"], json!("You are terse."));
+    // The system prompt is sent as a block so that it can end the cached
+    // prefix (tools, then system).
+    assert_eq!(
+        body["system"],
+        json!([{ "type": "text", "text": "You are terse.", "cache_control": { "type": "ephemeral" } }])
+    );
     assert_eq!(
         body["tools"],
         json!([{ "name": "read", "description": "Read a file", "input_schema": schema }])
@@ -584,7 +591,8 @@ async fn history_with_tools_and_foreign_reasoning_is_translated() {
             ] },
             { "role": "user", "content": [
                 { "type": "tool_result", "tool_use_id": "toolu_a", "content": "contents of a", "is_error": false },
-                { "type": "tool_result", "tool_use_id": "toolu_b", "content": "no such file", "is_error": true },
+                { "type": "tool_result", "tool_use_id": "toolu_b", "content": "no such file", "is_error": true,
+                  "cache_control": { "type": "ephemeral" } },
             ] },
         ])
     );

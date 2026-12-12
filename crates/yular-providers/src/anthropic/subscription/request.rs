@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use yular_protocol::ContentBlock;
 
 use super::SubscriptionSession;
-use crate::{EventStream, ProviderError, Request, StreamEvent};
+use crate::{EventStream, ProviderError, Request, StreamEvent, Timeouts};
 
 /// Both references: Hermes agent/anthropic_adapter.py:356,705-733;
 /// omp providers/claude-code-fingerprint.ts:76-77.
@@ -34,14 +34,16 @@ const API_VERSION: &str = "2023-06-01";
 const ACCEPT: &str = "text/event-stream";
 
 fn build_body(request: &Request) -> Value {
-    let mut body = super::super::request::build_body(request);
     let mut system = vec![json!({"type":"text", "text":SYSTEM_PREFIX})];
     // Preserve the complete original string, including whitespace and all
     // instruction-file content. The route prefix is its own leading block.
     if let Some(text) = request.system.as_deref().filter(|text| !text.is_empty()) {
         system.push(json!({"type":"text", "text":text}));
     }
-    body["system"] = json!(system);
+    // The shared builder places the prompt cache breakpoints, on the last
+    // system block and on the last conversation block, exactly as for the
+    // API-key route. Renaming tools below leaves them where they are.
+    let mut body = super::super::request::build_body_with_system(request, system);
     if let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) {
         for tool in tools {
             rename_tool(tool);
@@ -67,19 +69,22 @@ fn rename_tool(tool: &mut Value) {
     }
 }
 
+/// Sends one model call through the subscription route.
+///
+/// `client` is the provider's shared client, built once with redirects
+/// refused (so this bearer never follows an unexpected host) and with
+/// `timeouts`. Reusing it keeps connections open between the calls of a
+/// turn instead of opening a new one, with a new TLS handshake, every time.
 pub(crate) async fn stream(
     session: &SubscriptionSession,
+    client: &reqwest::Client,
+    timeouts: Timeouts,
     request: Request,
 ) -> Result<EventStream, ProviderError> {
     let token = session.access_token().await?;
     let mut authorization = HeaderValue::from_str(&format!("Bearer {}", token.expose()))
         .map_err(|_| ProviderError::Auth("the Claude subscription token is not valid in an HTTP header; run `yular login anthropic` again".into()))?;
     authorization.set_sensitive(true);
-    // Refuse redirects so this bearer never follows an unexpected host.
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .expect("the HTTP client can be built");
     let response = client
         .post(session.endpoints().messages_url())
         .header("authorization", authorization)
@@ -93,7 +98,7 @@ pub(crate) async fn stream(
         .await
         .map_err(|e| {
             super::super::errors::redact(
-                super::super::errors::from_transport_error(e),
+                super::super::errors::from_transport_error(e, timeouts),
                 token.expose(),
             )
         })?;
@@ -107,7 +112,7 @@ pub(crate) async fn stream(
         }
         return Err(super::super::errors::redact(error, token.expose()));
     }
-    let stream = super::super::response::into_event_stream(response).map(move |event| {
+    let stream = super::super::response::into_event_stream(response, timeouts).map(move |event| {
         let mut event =
             event.map_err(|error| super::super::errors::redact(error, token.expose()))?;
         if let StreamEvent::Completed(completion) = &mut event {

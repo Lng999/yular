@@ -123,4 +123,95 @@ pub enum ProviderError {
     Protocol(String),
 }
 
+/// How long a model call may wait on the network before it fails.
+///
+/// Without these limits a connection that silently stops delivering data (a
+/// dropped Wi-Fi link, a proxy that keeps the socket open but forwards
+/// nothing) leaves a turn hanging until the user cancels it.
+///
+/// There is deliberately no limit on a call's total duration: a long answer
+/// that keeps streaming is healthy and must not be cut off. Only silence is
+/// treated as a failure. A timeout surfaces as [`ProviderError::Network`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Timeouts {
+    /// The longest wait for a connection (TCP and TLS) to the provider.
+    pub connect: Duration,
+    /// The longest time the provider may send nothing at all, either while
+    /// the response has not started yet or between two pieces of it.
+    pub idle: Duration,
+}
+
+impl Timeouts {
+    /// The default [`Timeouts::connect`].
+    ///
+    /// Opening a connection takes well under a second on a working network,
+    /// so 30 seconds only ever fires when the provider is unreachable, while
+    /// still leaving room for slow DNS or a congested link.
+    pub const DEFAULT_CONNECT: Duration = Duration::from_secs(30);
+
+    /// The default [`Timeouts::idle`].
+    ///
+    /// Reasoning models can think for minutes before they send the first
+    /// visible token. Anthropic interleaves `ping` events into its streams,
+    /// but OpenAI's Responses API may stay silent while a model reasons, and
+    /// before the response headers arrive no provider sends anything. Five
+    /// minutes is long enough not to cut off a model that is merely
+    /// thinking, and short enough that a dead connection is noticed without
+    /// the user having to give up on it first.
+    pub const DEFAULT_IDLE: Duration = Duration::from_secs(300);
+
+    /// An HTTP client builder with these timeouts and nothing else set.
+    pub(crate) fn client_builder(self) -> reqwest::ClientBuilder {
+        reqwest::Client::builder()
+            .connect_timeout(self.connect)
+            // Applies to every read and restarts after each one, so it limits
+            // silence, not the length of the response.
+            .read_timeout(self.idle)
+    }
+
+    /// Describes a timeout in words the user can act on, or returns `None`
+    /// if `error` is not a timeout.
+    ///
+    /// reqwest's own message for a timeout is only "operation timed out",
+    /// which says neither which limit was hit nor how long it was.
+    pub(crate) fn describe(self, error: &reqwest::Error) -> Option<String> {
+        if !error.is_timeout() {
+            return None;
+        }
+        Some(if error.is_connect() {
+            format!(
+                "could not connect to the provider within {} seconds",
+                self.connect.as_secs_f64()
+            )
+        } else {
+            format!(
+                "no data from the provider for {} seconds; the connection was given up",
+                self.idle.as_secs_f64()
+            )
+        })
+    }
+}
+
+impl Default for Timeouts {
+    fn default() -> Self {
+        Self {
+            connect: Self::DEFAULT_CONNECT,
+            idle: Self::DEFAULT_IDLE,
+        }
+    }
+}
+
+/// Finishes building a model client.
+///
+/// Building fails only in rare environments (no TLS backend could be set
+/// up). The failure is kept and reported by the first model call, as a
+/// normal error, instead of panicking while a provider is being created.
+pub(crate) fn build_client(
+    builder: reqwest::ClientBuilder,
+) -> Result<reqwest::Client, ProviderError> {
+    builder.build().map_err(|error| {
+        ProviderError::Network(format!("could not set up the HTTP client: {error}"))
+    })
+}
+
 mod sign_in;

@@ -3,10 +3,13 @@
 mod approval;
 mod args;
 mod auth;
+mod host;
 mod output;
 mod sessions;
+mod settings;
 mod setup;
 mod text;
+mod tui;
 
 use std::future::Future;
 use std::io::IsTerminal;
@@ -16,23 +19,29 @@ use std::sync::Arc;
 
 use clap::Parser;
 use tokio::sync::mpsc;
-use yular_core::{SessionHandle, SessionSetup, normalise_canonical_path, start_session};
+use yular_core::{SessionHandle, normalise_canonical_path};
 use yular_protocol::{ApprovalDecision, Command as SessionCommand, Event, EventEnvelope};
-use yular_tools::builtin_tools;
 
 use crate::approval::{LineSource, StdinLines, TerminalApprover};
 use crate::args::{Args, Command, SignInProvider};
-use crate::output::Printer;
-use crate::setup::{
-    CredentialKind, Credentials, Environment, ProviderKind, StoredSignIn, build_provider,
-    choose_provider, credential_store, resolve_cwd, sign_in_endpoints,
-};
-
-const MAX_OUTPUT_TOKENS: u32 = 32_000;
+use crate::host::{CliHost, HostSetup};
+use crate::output::{Format, Printer};
+use crate::setup::{CredentialKind, Environment, resolve_cwd};
+// Sessions are opened by `host` now; the tests below still start their own.
+#[cfg(test)]
+use crate::setup::ProviderKind;
+#[cfg(test)]
+use yular_core::{SessionSetup, start_session};
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    run(Args::parse(), Arc::new(Printer::stdio())).await
+    let args = Args::parse();
+    let format = if args.json {
+        Format::Json
+    } else {
+        Format::Text
+    };
+    run(args, Arc::new(Printer::stdio().with_format(format))).await
 }
 
 async fn run(args: Args, printer: Arc<Printer>) -> ExitCode {
@@ -91,8 +100,18 @@ async fn run(args: Args, printer: Arc<Printer>) -> ExitCode {
         Ok(store) => store,
         Err(error) => return fail(&printer, &text::start_error(error)),
     };
+    let host = CliHost::new(HostSetup {
+        env,
+        dirs,
+        store,
+        cwd,
+        max_steps: args.max_steps,
+        allow_all: args.yes,
+        provider: args.provider,
+        model: args.model.clone(),
+    });
     if let Some(Command::Sessions { all }) = args.command {
-        return match sessions::list(store, &cwd, all).await {
+        return match host.sessions(all).await {
             Ok(records) => {
                 if records.is_empty() {
                     printer.text(&format!("{}\n", text::NO_SESSIONS));
@@ -107,69 +126,30 @@ async fn run(args: Args, printer: Arc<Printer>) -> ExitCode {
                 }
                 ExitCode::SUCCESS
             }
-            Err(error) => fail(&printer, &text::start_error(error)),
+            Err(error) => fail(&printer, &error),
         };
     }
-    let (open, record) = match sessions::select(store.clone(), &args, &cwd).await {
-        Ok(selected) => selected,
+    if tui::wanted(&args, yular_tui::term::is_interactive()) {
+        return tui::run(host, &args, &printer).await;
+    }
+    let opened = match host.open_line_mode(&args).await {
+        Ok(opened) => opened,
         Err(error) => return fail(&printer, &error),
     };
-    let requested_provider = match (args.provider, record.as_ref()) {
-        (Some(kind), _) => Some(kind),
-        (None, Some(record)) => Some(match record.provider.as_str() {
-            "anthropic" => ProviderKind::Anthropic,
-            "openai" => ProviderKind::OpenAi,
-            _ => return fail(&printer, text::UNKNOWN_PROVIDER),
-        }),
-        (None, None) => None,
-    };
-    let credential_store = credential_store(&env);
-    let sign_in = StoredSignIn::load(credential_store.as_ref(), sign_in_endpoints(&env));
-    let subscription = setup::StoredSubscription::load(&env);
-    let choice = match choose_provider(requested_provider, &env, &sign_in, &subscription) {
-        Ok(choice) => choice,
-        Err(error) => return fail(&printer, &text::setup_error(&error)),
-    };
-    let session = match start_session(SessionSetup {
-        provider: build_provider(&choice),
-        tools: builtin_tools(),
-        store,
-        dirs,
-        cwd,
-        model: args.model.clone(),
-        max_output_tokens: MAX_OUTPUT_TOKENS,
-        max_steps: args.max_steps,
-        allow_all: args.yes,
-        open,
-    })
-    .await
-    {
-        Ok(session) => session,
-        Err(error) => return fail(&printer, &text::start_error(error)),
-    };
+    let session = opened.session;
     let mut events = session.subscribe();
-    for warning in &session.info().warnings {
-        printer.line(&text::warning(warning));
+    printer.session(session.info());
+    if let Some(notice) = &opened.notice {
+        printer.progress(notice);
     }
-    if !session.info().instruction_files.is_empty() {
-        printer.line(&text::instructions(&session.info().instruction_files));
-    }
-    if session.info().resumed {
-        printer.line(&text::resumed(session.info()));
-    }
-    if let Credentials::ChatGptSignIn(sign_in) = &choice.credentials {
-        printer.line(&text::using_chatgpt_plan(sign_in.email()));
-    }
-
-    if let Credentials::ClaudeSignIn(_) = &choice.credentials {
-        printer.line(text::USING_CLAUDE_SUBSCRIPTION);
-    }
-    let terminal = std::io::stdin().is_terminal();
+    // Whether a person is there to be asked. JSON output is for scripts, so it
+    // never asks, shows a banner or prompts, even when stdin is a terminal.
+    let terminal = !args.json && std::io::stdin().is_terminal();
     let input: Arc<dyn LineSource> = Arc::new(StdinLines::new());
     let client = Client {
         session: &session,
         printer: &printer,
-        credentials: choice.credential_kind(),
+        credentials: opened.credentials,
         approver: Arc::new(TerminalApprover::new(
             terminal,
             printer.clone(),
@@ -234,7 +214,7 @@ impl Client<'_> {
                         | Event::TurnFailed { .. }
                         | Event::TurnInterrupted { .. }
                 );
-                self.printer.event(envelope.event);
+                self.printer.envelope(envelope);
                 if terminal {
                     break;
                 }
@@ -284,9 +264,10 @@ impl Client<'_> {
                         self.printer.line(text::SESSION_CLOSED);
                         return false;
                     };
-                    let event = envelope.event;
-                    match &event {
-                        Event::TurnStarted { .. } => started = true,
+                    // Every event is printed once, after any line that
+                    // explains it; `ended` says whether it ends the wait.
+                    let ended = match &envelope.event {
+                        Event::TurnStarted { .. } => { started = true; None }
                         Event::ApprovalRequested { request } if !interrupted => {
                             let approver = self.approver.clone();
                             let request = request.clone();
@@ -294,23 +275,23 @@ impl Client<'_> {
                                 let decision = approver.approve(&request).await;
                                 (request.request_id, decision)
                             }));
+                            None
                         }
-                        Event::TurnFinished { .. } => { self.printer.event(event); return true; }
+                        Event::TurnFinished { .. } => Some(true),
                         Event::TurnFailed { error, .. } => {
-                            self.printer.line(&text::agent_error(error, self.credentials));
-                            self.printer.event(event);
-                            return false;
+                            self.printer.progress(&text::agent_error(error, self.credentials));
+                            Some(false)
                         }
                         Event::TurnInterrupted { .. } => {
-                            self.printer.line(text::INTERRUPTED);
-                            self.printer.event(event);
-                            return false;
+                            self.printer.progress(text::INTERRUPTED);
+                            Some(false)
                         }
-                        Event::CommandRejected { .. } => {
-                            self.printer.event(event);
-                            if !started { return false; }
-                        }
-                        _ => self.printer.event(event),
+                        Event::CommandRejected { .. } if !started => Some(false),
+                        _ => None,
+                    };
+                    self.printer.envelope(envelope);
+                    if let Some(succeeded) = ended {
+                        return succeeded;
                     }
                 }
             }

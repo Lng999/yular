@@ -14,14 +14,26 @@ publish = false
 yular-store = { path = "crates/yular-store" }
 yular-permissions = { path = "crates/yular-permissions" }
 yular-core = { path = "crates/yular-core" }
+yular-mcp = { path = "crates/yular-mcp" }
 yular-protocol = { path = "crates/yular-protocol" }
 yular-providers = { path = "crates/yular-providers" }
 yular-tools = { path = "crates/yular-tools" }
+yular-tui = { path = "crates/yular-tui" }
 
 async-trait = "0.1"
 # Encodes PKCE values and OAuth state as base64url (ChatGPT sign-in).
 base64 = "0.22"
 clap = { version = "4", features = ["derive", "env"] }
+# Drives the terminal for the interactive interface: raw mode, bracketed
+# paste, the key and resize events as an async stream, and the escape
+# sequences on Windows consoles. The `derive-more` default feature is left
+# out: the interface does not need its helper methods.
+crossterm = { version = "0.29", default-features = false, features = [
+    "bracketed-paste",
+    "event-stream",
+    "events",
+    "windows",
+] }
 # The per-user configuration directory, where the ChatGPT sign-in is stored.
 dirs = "6"
 eventsource-stream = "0.2"
@@ -35,6 +47,9 @@ getrandom = "0.4"
 jsonwebtoken = { version = "10.3", default-features = false, features = ["rust_crypto"] }
 # Unix only: lets the shell tool kill a timed-out command's whole process group.
 nix = { version = "0.32", default-features = false, features = ["signal"] }
+# Parses Markdown in model replies for the terminal interface. Only the parser
+# is needed: the HTML renderer and the command-line tool are left out.
+pulldown-cmark = { version = "0.13", default-features = false }
 # Read pasted OAuth codes without terminal echo on Unix and Windows.
 rpassword = "7.5"
 reqwest = { version = "0.13", features = ["form", "json", "stream"] }
@@ -64,6 +79,12 @@ tokio = { version = "1", features = [
 ] }
 # `CancellationToken`, which tells a running tool call to stop.
 tokio-util = "0.7"
+# Splits text into user-perceived characters, so the cursor and line wrapping
+# never cut an accented letter or an emoji in half.
+unicode-segmentation = "1.13"
+# How many terminal columns a piece of text takes (wide CJK, emoji, combining
+# marks), so the interface knows exactly how many rows it draws.
+unicode-width = "0.2"
 # Session ids: UUID version 7, which sort by creation time.
 uuid = { version = "1.18", features = ["v7"] }
 # Opens the user's browser on the ChatGPT sign-in page.

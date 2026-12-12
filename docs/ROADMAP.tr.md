@@ -44,14 +44,31 @@ aşama başlamaz.
   doğrulandı; Linux/Windows CI kontrolü ve yeni oturum akışıyla canlı kullanım
   henüz doğrulanmadı. Windows'ta Ctrl-C davranışı gerçek konsolda denenmeli.
   Sandbox, olayları yeniden oynatma, istem kuyruğu ve bağlam sıkıştırma yok.
+- **3. aşama uygulandı (12.12.2026 itibarıyla).** Terminalde yalın `yular`
+  yazmak satır içi bir arayüz açar (`crates/yular-tui`): akışlı çıktı, onay
+  diyalogları, fark önizlemeleri, oturum seçicisi, slash komutları, kuyruğa alınan
+  girdi ve İngilizce ile Türkçe metinler. Betiklenebilir etkileşimsiz mod
+  (`--json`) zaten vardı. Arayüzün mantığı ve boyayıcısı birim testleriyle ve
+  teste özel bir sanal terminalle sınanıyor. Gerçek bir terminalde (Windows
+  Terminal, Warp, macOS ya da Linux terminalleri) elle kullanılmadı ve
+  arayüzden canlı bir model çalıştırılmadı; bu yüzden aşamanın ölçütü ("günlük
+  işte kullanılacak kadar iyidir") hâlâ açık. Bilinen sınırlar için
+  [README'ye](../README.tr.md#etkileşimli-arayüz) bakın.
+- **4. aşamaya başlandı (12.12.2026 itibarıyla).** Şimdiye kadar yapılanlar:
+  iki istek yolunda da Anthropic prompt cache kesme noktaları (canlı hizmette
+  önbellek isabeti doğrulanmadı); tüm model istemcilerinde bağlantı (30 sn) ve
+  boşta kalma (5 dk) zaman aşımı. Sürüyor: panik yalıtımı ve `read` aracına
+  toplam boyut sınırı. Yapılmayanlar: geçici hatalarda yeniden deneme, bağlam
+  sıkıştırma (bugün bağlamı taşan oturum kilitleniyor), canlı maliyet göstergesi,
+  arka plan süreçleri, sandbox ve MCP istemcisi.
 
 | Aşama | Ne yapılır | Bitti ölçütü | Durum |
 |---|---|---|---|
 | **0. Hazırlık** | Depo, lisanslar, çalışma alanı iskeleti, üç platformda CI | Çalışma alanı macOS, Linux ve Windows'ta derlenir, testler geçer | Bitti |
 | **1. En küçük çalışan döngü** | Streaming sağlayıcı istemcileri, ajan döngüsü, dört araç (oku, yaz, düzenle, kabuk), düz terminal çıktısı | Küçük bir depoda verilen hatayı bulup düzeltir | Bitti (macOS'te ChatGPT aboneliğiyle canlı kontrol) |
 | **2. Çekirdek mimari** | Çekirdek–arayüz protokolü, oturum deposu, izin sistemi, çalışan ajanı durdurma, proje talimat dosyaları | Kapatılan oturum kaldığı yerden devam eder; çekirdek arayüz olmadan test edilir | Uygulandı (macOS testleri; Linux/Windows doğrulaması bekleniyor) |
-| **3. Terminal arayüzü** | Akışlı çıktı, izin diyalogları, fark görünümü, oturum listesi, betiklenebilir etkileşimsiz mod | Günlük işte kullanılacak kadar iyidir | Başlanmadı |
-| **4. Sağlamlık** | Bağlam sıkıştırma, prompt cache, canlı maliyet göstergesi, hata kurtarma, arka plan süreçleri, sandbox, MCP istemcisi | Birkaç saatlik oturum çökmez ve bağlamını kaybetmez | Başlanmadı |
+| **3. Terminal arayüzü** | Akışlı çıktı, izin diyalogları, fark görünümü, oturum listesi, betiklenebilir etkileşimsiz mod | Günlük işte kullanılacak kadar iyidir | Uygulandı (gerçek terminalde elle doğrulama bekleniyor) |
+| **4. Sağlamlık** | Bağlam sıkıştırma, prompt cache, canlı maliyet göstergesi, hata kurtarma, arka plan süreçleri, sandbox, MCP istemcisi | Birkaç saatlik oturum çökmez ve bağlamını kaybetmez | Sürüyor |
 | **5. İlk açık sürüm (v0.1)** | Belgeler, sürüm derlemeleri, tek komutla kurulum | Yeni biri tek komutla kurup kullanır | Başlanmadı |
 | **6. Masaüstü uygulaması** | Çekirdeğin gömülü olduğu Tauri kabuğu: sohbet, fark görüntüleyici, oturum sekmeleri | Aynı oturum iki arayüzden de tutarlı açılır | Başlanmadı |
 | **7. Çoklu model ve alt ajanlar** | Başka sağlayıcılar, yedek zincirler, ayrı worktree'lerde alt ajanlar, model yönlendirme tablosu, bütçeler, çekirdeği başka makinede çalıştırma | Güçlü model planlar, ucuz model uygular, maliyet dökümü görünür | Başlanmadı |

@@ -20,7 +20,7 @@ use yular_providers::openai::chatgpt::{
     BrowserPages, ChatGptSession, CredentialStore, Endpoints, SignInAttempt, SignInError,
     SignInOutcome, SignInState, SignOutOutcome, sign_out,
 };
-use yular_providers::{OpenAiProvider, Provider, ProviderError, Request, StreamEvent};
+use yular_providers::{OpenAiProvider, Provider, ProviderError, Request, StreamEvent, Timeouts};
 
 const SUCCESS_PAGE: &str = "signed in";
 const FAILURE_PAGE: &str = "sign-in failed";
@@ -1601,6 +1601,30 @@ async fn a_refresh_that_hangs_fails_instead_of_holding_the_lock() {
         saved(&store)["openai_chatgpt"]["tokens"]["refresh_token"],
         "refresh-old"
     );
+}
+
+#[tokio::test]
+async fn a_responses_endpoint_that_stays_silent_fails_with_a_network_error() {
+    let mock = MockSignIn::start().await;
+    let (_dir, store) = new_store();
+    write_credentials(&store, &mock, now());
+    mount_responses(&mock, completed_hello().set_delay(Duration::from_secs(300))).await;
+    let provider = provider(session(&store, &mock)).with_timeouts(Timeouts {
+        connect: Duration::from_secs(5),
+        idle: Duration::from_millis(500),
+    });
+
+    let outcome = tokio::time::timeout(Duration::from_secs(30), run(&provider))
+        .await
+        .expect("the client gives up on a silent server by itself");
+
+    match outcome {
+        Err(ProviderError::Network(message)) => assert!(
+            message.contains("no data from the provider for 0.5 seconds"),
+            "{message}"
+        ),
+        other => panic!("expected an idle-timeout network error, got {other:?}"),
+    }
 }
 
 #[tokio::test]

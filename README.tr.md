@@ -39,10 +39,15 @@ odaklı tutar.
 - **Proje talimatları:** kullanıcı ve proje `AGENTS.md` dosyaları sistem
   istemine eklenir; proje dizinlerinde bu dosya yoksa `CLAUDE.md` okunur.
 - **Kesme:** Ctrl-C turu durdurur ve geride geçerli bir kayıtlı geçmiş bırakır.
-- **Tek seferlik ve etkileşimli kullanım:** komuta bir istem verirseniz o işi
-  yapıp çıkar; istemsiz başlatırsanız istemleri satır satır yazarsınız.
+- **Etkileşimli terminal arayüzü:** terminalde yalın `yular` yazmak; girdi
+  kutusu, durum çubuğu, slash komutları, onay diyalogları ve oturum seçicisi
+  olan, satır içi çalışan bir arayüz açar; arayüz İngilizce ya da Türkçedir
+  ([ayrıntılar ve doğrulama durumu aşağıda](#etkileşimli-arayüz)).
+- **Tek seferlik, satır ve betik kipleri:** komuta bir istem verirseniz o işi
+  yapıp çıkar; girdiyi pipe ile verirseniz her satırı bir istem olarak okur;
+  `--json` eklerseniz makine tarafından okunabilir çıktı üretir.
 
-Tam ekran terminal arayüzü, masaüstü uygulaması, sandbox ve bağlam sıkıştırma
+Masaüstü uygulaması, sandbox ve bağlam sıkıştırma
 [yol haritasının](docs/ROADMAP.tr.md) sonraki aşamalarında.
 
 ## Derleme ve çalıştırma
@@ -70,7 +75,8 @@ cargo install --path crates/yular-cli
 Bu komut programı sürüm modunda derler ve Cargo'nun bin dizinine koyar
 (`~/.cargo/bin`, Windows'ta `%USERPROFILE%\.cargo\bin`); rustup bu dizini
 `PATH`'inize ekler. `git pull` sonrasında güncellemek için aynı komutu
-yeniden çalıştırın.
+yeniden çalıştırın. Bundan sonra terminalde `yular` yazmak
+[etkileşimli arayüzü](#etkileşimli-arayüz) açar.
 
 ### Ortam değişkenleri
 
@@ -87,11 +93,102 @@ kullanır. Sağlayıcı açıkça seçildiğinde o sağlayıcının API anahtar�
 önceliklidir. yular anahtarı yazdırmaz; sunucunun hata mesajında geri
 vermesi halinde de mesajdan çıkarır.
 
+### Etkileşimli arayüz
+
+**Ne zaman açılır.** Yalın `yular`, şunların hepsi doğruysa arayüzü açar: alt
+komut yok, istem verilmemiş (ne argüman ne `-p`), `--json` yok ve hem standart
+girdi hem standart çıktı bir terminal. Aksi hâlde satır kipi ve betik kipi eskisi
+gibi çalışır: `yular "…"`, `-p`, pipe ile verilen girdi ve `--json` değişmedi.
+Kayıtlı kimlik bilgisi yokken de açılır; içeriden `/login` ile giriş yapılır.
+
+**Düzen.** Arayüz satır içi çalışır: alternatif ekranı kullanmaz, bu yüzden
+biten çıktı terminalin normal kaydırma geçmişinde kalır. Açılışta maskotlu
+(yularlı küçük bir at kafası) ve sürüm numaralı bir afiş basılır. Çıktının
+altında girdi kutusu bulunur; tur sürerken bir de döndürücü, geçen süre ve
+`esc to interrupt` ipucu olan bir durum satırı çıkar. En alt satır durum
+çubuğudur: solda model, kimlik bilgisi ve dizin (oturum yoksa `no session` ve
+dizin), sağda `-y` açıksa `auto-approve`, dil kodu, oturumun token sayıları ve son
+bağlam boyutu. Dar terminallerde sağ taraftan önce bağlam boyutu, sonra
+token'lar, sonra dil düşer.
+
+`--provider`, `--model`, `-y`, `--continue`, `--resume`, `--ephemeral`, `-C` ve
+`--max-steps` komut satırı seçenekleri arayüzün başlangıç oturumuna da uygulanır.
+
+**Slash komutları.** `/` yazmak eşleşen komutların menüsünü açar; bilinmeyen
+komutlar bildirilir, ama `/usr/bin/env` gibi bir yolla başlayan metin sıradan
+mesaj olarak gönderilir. Oturumu değiştiren komutlar, tur sürerken (önce Esc'e
+basın) ya da bir giriş veya başka bir işlem sürerken reddedilir.
+
+| Komut | Takma ad | Ne yapar |
+|---|---|---|
+| `/help` | | Komutları ve tuşları gösterir |
+| `/login [anthropic\|openai]` | | Bir sağlayıcıya giriş yapar; ad verilmezse seçici sorar |
+| `/logout [anthropic\|openai] [--forget]` | | Bir sağlayıcıdan çıkış yapar |
+| `/status` | | Oturum ve giriş durumunu gösterir |
+| `/model [id]` | | Modeli gösterir ya da değiştirir |
+| `/provider <anthropic\|openai> [model]` | | Oturumu başka bir sağlayıcıya geçirir |
+| `/resume [id]` | `/sessions` | Kayıtlı bir oturuma devam eder; id yoksa seçici açılır (`a` tuşu bu dizin ile tüm dizinler arasında geçiş yapar) |
+| `/new` | `/clear` | Yeni bir oturum başlatır |
+| `/language [en\|tr]` | `/lang` | Arayüz dilini değiştirir |
+| `/exit` | `/quit` | yular'dan çıkar |
+
+`/model` ve `/provider`, çalışan oturumu kapatıp aynı oturumu yeni model ya da
+sağlayıcıyla yeniden açar; geçmiş korunur. Model kataloğu yoktur: model kimliğini
+elle yazarsınız. Arayüz içinde `/login anthropic` yalnızca tarayıcı yolunu
+kullanır; `--paste-code` yolu için arayüzün dışında
+`yular login anthropic --paste-code` çalıştırın.
+
+**Tuşlar.**
+
+| Tuş | Ne yapar |
+|---|---|
+| Enter | Mesajı gönderir. Tur sürerken mesaj kuyruğa alınır ve tur bitince gönderilir |
+| Shift+Enter, Alt+Enter, Ctrl+J ya da `\` ve ardından Enter | Yeni satır |
+| ↑ / ↓ | Çok satırlı girdide satırlar arasında gezer; en üst ya da en alt satırdayken önceki mesajlara bakar. Slash menüsü açıkken komut seçer |
+| Tab | Seçili slash komutunu tamamlar |
+| Esc | Süren turu keser; slash menüsünü kapatır; süren giriş ya da çıkışı iptal eder; seçiciden ya da gerekçe kutusundan geri döner |
+| Ctrl+C | Girdide metin varsa temizler; yoksa süren turu keser ya da girişi iptal eder. Boşta ve girdi boşken, çıkmak için iki saniye içinde iki kez basılır |
+| Ctrl+D | Girdi boşken çıkar; doluyken imlecin üzerindeki karakteri siler |
+| Ctrl+L | Ekranı temizleyip yeniden çizer |
+| ← → , Home, End, Backspace, Delete | Gezinme ve silme |
+| Ctrl+A / Ctrl+E | Satır başı / satır sonu |
+| Ctrl+U / Ctrl+K | Satır başına / sonuna kadar siler |
+| Ctrl+W | İmlecin solundaki kelimeyi siler |
+| Ctrl+← / Ctrl+→ ya da Alt+B / Alt+F | Kelime kelime gezer |
+
+Alışılmış Ctrl+B, Ctrl+F, Ctrl+P, Ctrl+N ve Ctrl+H de çalışır. Bir tur başarısız
+olursa ya da kesilirse, kuyrukta bekleyen mesajlar girdi kutusuna geri konur.
+
+**Onay diyaloğu.** Bir araç çağrısı onay istediğinde diyalog girdi kutusunun
+yerine geçer; neyin istendiğini, bir önizleme ya da farkı ve şu seçenekleri
+gösterir: **Evet** (bir kez), neyin ve hangi kapsamda (bu oturum ya da bu proje)
+hatırlanacağını gösteren bir ya da birkaç **Evet, ve hatırla** seçeneği,
+**Hayır** ve gerekçenizi yazacağınız bir kutu açan **Hayır, ve yular'a ne
+yapacağını söyle** (Enter gönderir, Esc geri döner). Tuşlar: seçmek için ↑ ↓ ya da
+Tab, onaylamak için Enter, evet için `y`, hayır için `n`, numaralı seçeneği
+seçmek için bir rakam, reddetmek için Esc. Ctrl+C turu keser.
+
+**Dil.** Arayüzün kendi metinleri İngilizce ya da Türkçedir ve İngilizce
+başlar. `/language tr` (ya da `/lang tr`; argümansız seçici açılır) dili hemen
+değiştirir ve seçimi, yular'ın yapılandırma dizinindeki (`credentials.json` ile
+aynı yer) `settings.toml` dosyasına `language = "en"` ya da `language = "tr"`
+olarak kaydeder. Satır kipi, `--help` ve sağlayıcı ya da çekirdek kaynaklı hata
+metinleri İngilizce kalır.
+
+**Neler doğrulandı.** Arayüzün mantığı ve boyayıcısı birim testleriyle ve teste
+özel bir sanal terminalle sınanıyor. Gerçek terminallerde (Windows Terminal,
+Warp, macOS ve Linux terminalleri) elle kullanımı henüz doğrulanmadı; canlı bir
+modelle arayüz üzerinden çalıştırma da henüz yapılmadı. Bilinen sınırlar: Windows
+konsolu yapıştırmayı tuş tuş ilettiği için hızlı tuş patlaması bir sezgiyle ele
+alınıyor; pencere genişliği değişince ekranı `Ctrl+L` ile tazeleyin; `│ ─ • …`
+gibi karakterleri çift genişlikte çizen terminallerde (bazı CJK yerel ayarları)
+alt bölge kayabilir.
+
 ### Seçenekler
 
 | Seçenek | Anlamı |
 |---|---|
-| `PROMPT` ya da `-p, --prompt PROMPT` | Yalnızca bu istemi çalıştırıp çıkar. Verilmezse yular, `/exit` yazılana ya da girdi bitene kadar istemleri satır satır okur |
+| `PROMPT` ya da `-p, --prompt PROMPT` | Yalnızca bu istemi çalıştırıp çıkar. Verilmezse yular terminalde [etkileşimli arayüzü](#etkileşimli-arayüz) açar; girdi pipe ile verilmişse istemleri satır satır okur |
 | `--provider anthropic\|openai` | Kullanılacak sağlayıcı |
 | `--model ID` | Kullanılacak model. Varsayılanlar: Anthropic için `claude-opus-5-5`, API anahtarıyla OpenAI için `gpt-6.2-astra`, ChatGPT girişiyle OpenAI için `gpt-6.2-sol` |
 | `-y, --yes` | Ret kuralları ve korunan yollar dışında sormadan izin verir |
@@ -100,6 +197,7 @@ vermesi halinde de mesajdan çıkarır.
 | `--ephemeral` | Oturumu yalnızca bellekte tutar; devam etme seçenekleriyle birlikte kullanılmaz |
 | `--max-steps N` | Tek bir istemin yol açabileceği en fazla model çağrısı (varsayılan 50) |
 | `-C, --cwd DIR` | Çalışılacak dizin (varsayılan: bulunduğunuz dizin) |
+| `--json` | Standart çıktıya metin yerine JSON Lines yazar; bkz. [Betikler için JSON çıktısı](#betikler-için-json-çıktısı) |
 
 Modelin yanıtı standart çıktıya; ilerleme satırları, sorular, token sayısı ve
 hatalar standart hataya yazılır. Son istem yanıtlandıysa çıkış kodu 0'dır;
@@ -211,9 +309,59 @@ Tur sürerken Ctrl-C onu iptal eder. Modelin yarım yanıtı atılır; çalışa
 iptal temizliğini tamamlar ve bekleyen çağrılara iptal sonucu yazılır.
 Etkileşimli kullanımda sonra yeni bir mesaj girebilirsiniz. Tur bitmeden
 ikinci Ctrl-C temizliğin bitmesini en fazla bir saniye bekleyip 130 koduyla
-çıkar; boşta istem beklerken Ctrl-C de çıkar.
+çıkar; boşta istem beklerken Ctrl-C de çıkar. (Bu, satır kipini anlatır;
+[etkileşimli arayüzde](#etkileşimli-arayüz) Ctrl+C ve Esc turu keser, boşta ve
+girdi boşken Ctrl+C'ye iki kez basmak gerekir.)
 Zorla çıkış, çalışan aracın temizliği bitirdiğini garanti edemez. Başarılı,
 başarısız ve kesilmiş turların hepsinde kullanım özeti yazdırılır.
+
+### Betikler için JSON çıktısı
+
+`--json` verildiğinde standart çıktıya metin yerine satır başına bir JSON
+nesnesi yazılır; böylece başka programlar yular'ı yönetebilir. Tek istemle
+(`yular --json "İSTEM"` ya da `yular --json -p İSTEM`) ve istemsiz, standart
+girdinin her satırı bir istem olacak şekilde çalışır. Komutlarla birlikte
+kullanılamaz.
+
+İlk satır oturumu tanıtır: `type` değeri `"session"`, ardından
+`protocol_version`, `session_id`, `provider`, `model`, `cwd`, `resumed`,
+`message_count` ve `warnings` (kurulum uyarıları, yoksa boş liste). Bu satır
+her çalıştırmada bir kez yazılır. Sonraki her satır, oturum protokolünün bir
+olayıdır ve olduğu gibi aktarılır: `session_id`, `seq` (1'den başlar, her
+olayda tam 1 artar) ve `event`. `event` içindeki `type` şunlardan biridir:
+`turn_started`, `text_delta`, `reasoning_delta`, `tool_call_requested`,
+`approval_requested`, `approval_resolved`, `tool_call_started`,
+`tool_call_finished`, `step_finished`, `turn_finished`, `turn_failed`,
+`turn_interrupted`, `command_rejected` ve `warning`. Hiçbir olay atlanmaz. Bir
+tur `turn_finished`, `turn_failed` ya da `turn_interrupted` ile biter.
+
+Standart girdiden iki istem verilen bir çalıştırma, uçtan uca testlerden
+(`cwd` kısaltıldı):
+
+```
+{"type":"session","protocol_version":1,"session_id":"01a26ac1-0f81-7153-8d5c-48f377c3e0e2","provider":"anthropic","model":"claude-opus-5-5","cwd":"/home/me/project","resumed":false,"message_count":0,"warnings":[]}
+{"session_id":"01a26ac1-0f81-7153-8d5c-48f377c3e0e2","seq":1,"event":{"type":"turn_started","turn":1}}
+{"session_id":"01a26ac1-0f81-7153-8d5c-48f377c3e0e2","seq":2,"event":{"type":"text_delta","text":"first answer"}}
+{"session_id":"01a26ac1-0f81-7153-8d5c-48f377c3e0e2","seq":3,"event":{"type":"step_finished","usage":{"input_tokens":1,"output_tokens":1,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}
+{"session_id":"01a26ac1-0f81-7153-8d5c-48f377c3e0e2","seq":4,"event":{"type":"turn_finished","turn":1,"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1,"cache_read_input_tokens":0,"cache_creation_input_tokens":0},"steps":1}}
+{"session_id":"01a26ac1-0f81-7153-8d5c-48f377c3e0e2","seq":5,"event":{"type":"turn_started","turn":2}}
+{"session_id":"01a26ac1-0f81-7153-8d5c-48f377c3e0e2","seq":6,"event":{"type":"text_delta","text":"second answer"}}
+...
+```
+
+İnsanlar için yazılan ilerleme satırları (araç çağrıları, token sayıları,
+yüklenen talimatlar, karşılama satırı ve `> ` istemi) yazdırılmaz; aynı
+bilgiler olaylarda vardır. Standart hata yalnızca hiçbir olayın taşımadığı
+hatalar için kullanılır; örneğin oturum açılmadan önce eksik API anahtarı ya da
+hatalı izin dosyası. Çıkış kodları ve Ctrl-C davranışı metin çıktısındakiyle
+aynıdır.
+
+JSON çıktısı, standart girdi terminal olsa bile hiçbir şey sormaz: onay
+gerektiren çağrı reddedilir ve modele, kullanıcının `--yes` ile yeniden
+çalıştırması gerektiği bildirilir. Bunu `approval_requested`,
+`approval_resolved` ve `denied` durumlu `tool_call_finished` olayları
+gösterir. Çağrılara `--yes` ile ya da yular'ın yapılandırma dizinindeki
+`permissions.toml` dosyasına yazılan izin kurallarıyla izin verilir.
 
 ### API anahtarı yerine ChatGPT aboneliği
 
@@ -372,7 +520,7 @@ tokens: 230 input, 300 cached, 62 output
 ```
 
 Bu örnek, olaylarla çalışan satır arayüzünü gösterir; metin ve sayılar modelin
-yanıtına göre değişir. Arayüz şimdilik yalnızca İngilizcedir.
+yanıtına göre değişir. Satır kipi çıktısı İngilizcedir.
 
 ## Güvenlik notları
 
@@ -410,8 +558,8 @@ Yapım sırası için [yol haritasına](docs/ROADMAP.tr.md) bakın.
 | `yular-permissions` | İzin kararları ve hatırlanan seçimler (sandbox yok) |
 | `yular-store` | SQLite ve bellek içi oturum deposu |
 | `yular-core` | Ajan döngüsü, oturum durumu, bağlam yönetimi |
-| `yular-tui` | Tam ekran terminal arayüzü (başlanmadı) |
-| `yular-cli` | Satır tabanlı sade arayüzüyle `yular` komutu |
+| `yular-tui` | Satır içi etkileşimli terminal arayüzü (girdi kutusu, slash komutları, onay diyalogları, oturum seçicisi, İngilizce ve Türkçe); CLI onu başlatır |
+| `yular-cli` | `yular` komutu: terminalde arayüzü başlatır; istem, pipe ve betikler için satır kipini ve `--json`'u korur |
 
 ## Lisans
 

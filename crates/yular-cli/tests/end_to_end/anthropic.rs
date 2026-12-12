@@ -6,6 +6,7 @@
 
 use serde_json::{Value, json};
 use wiremock::ResponseTemplate;
+use yular_protocol::{ApprovalDecision, Event, EventEnvelope, ToolStatus};
 
 use crate::support::*;
 
@@ -239,9 +240,15 @@ async fn fixes_the_bug_with_the_real_tools() {
         shell["content"].as_str().unwrap().contains("return a + b"),
         "{shell:#}"
     );
-    // ...and still the earlier results, in order.
+    // ...and still the earlier results, in order. Only the prompt cache
+    // breakpoint, which moves to the newest block, has left it.
     assert_eq!(bodies[3]["messages"].as_array().unwrap().len(), 7);
-    assert_eq!(tool_result(&bodies[3], "toolu_read"), read);
+    let mut earlier_read = read.clone();
+    earlier_read
+        .as_object_mut()
+        .unwrap()
+        .remove("cache_control");
+    assert_eq!(tool_result(&bodies[3], "toolu_read"), &earlier_read);
 }
 
 #[tokio::test]
@@ -422,7 +429,7 @@ async fn input_after_a_failed_turn_joins_the_pending_tool_results() {
     assert_eq!(last[0]["tool_use_id"], "toolu_read");
     assert_eq!(
         last[1],
-        json!({ "type": "text", "text": "please continue" })
+        json!({ "type": "text", "text": "please continue", "cache_control": { "type": "ephemeral" } })
     );
 }
 
@@ -465,7 +472,7 @@ async fn an_empty_answer_leaves_a_valid_history() {
         bodies[1]["messages"],
         json!([{ "role": "user", "content": [
             { "type": "text", "text": "hi" },
-            { "type": "text", "text": "hello?" },
+            { "type": "text", "text": "hello?", "cache_control": { "type": "ephemeral" } },
         ] }])
     );
 }
@@ -784,4 +791,247 @@ async fn the_two_tool_readme_example_has_matching_usage() {
         }
     }
     assert_eq!(api.request_bodies().await.len(), 3);
+}
+
+// ----- JSON output -----------------------------------------------------------
+
+/// The model's text as text output shows it: each model call's text on its
+/// own lines, because a progress line on stderr ends an unfinished line.
+fn text_by_step(events: &[EventEnvelope]) -> String {
+    let mut shown = String::new();
+    let mut step = String::new();
+    for envelope in events {
+        match &envelope.event {
+            Event::TextDelta { text } => step.push_str(text),
+            Event::StepFinished { .. } if !step.is_empty() => {
+                shown.push_str(&step);
+                if !step.ends_with('\n') {
+                    shown.push('\n');
+                }
+                step.clear();
+            }
+            _ => {}
+        }
+    }
+    shown
+}
+
+/// The events of one kind, for counting or inspecting them.
+fn events_of<'a>(events: &'a [EventEnvelope], kind: &str) -> Vec<&'a Event> {
+    events
+        .iter()
+        .map(|envelope| &envelope.event)
+        .filter(|event| serde_json::to_value(event).unwrap()["type"] == kind)
+        .collect()
+}
+
+#[tokio::test]
+async fn json_output_is_a_session_header_then_every_event_in_order() {
+    let api = FakeApi::start(Provider::Anthropic, fix_the_bug_script()).await;
+    let project = Project::new();
+
+    let run = run_one_shot(&api, &project, &["--json", "--yes"]).await;
+
+    assert_success(&run);
+    assert_eq!(project.source(), FIXED_SOURCE);
+    // No progress lines for people: the events say it all.
+    assert_eq!(run.stderr, "");
+    let (header, events) = json_lines(&run.stdout);
+    assert_eq!(header["protocol_version"], 1);
+    assert_eq!(header["provider"], "anthropic");
+    assert!(
+        header["model"]
+            .as_str()
+            .is_some_and(|model| !model.is_empty())
+    );
+    assert_eq!(header["resumed"], false);
+    assert_eq!(header["message_count"], 0);
+    assert_eq!(header["warnings"], json!([]));
+    let cwd = yular_core::normalise_canonical_path(&project.path().canonicalize().unwrap());
+    assert_eq!(header["cwd"], cwd.display().to_string());
+
+    for (envelope, seq) in events.iter().zip(1..) {
+        assert_eq!(header["session_id"], envelope.session_id.as_str());
+        assert_eq!(envelope.seq, seq, "{}", run.stdout);
+    }
+    assert!(matches!(events[0].event, Event::TurnStarted { .. }));
+    assert!(matches!(
+        events.last().unwrap().event,
+        Event::TurnFinished { steps: 4, .. }
+    ));
+    assert_eq!(events_of(&events, "turn_finished").len(), 1);
+    assert_eq!(events_of(&events, "step_finished").len(), 4);
+    for id in ["toolu_read", "toolu_edit", "toolu_shell"] {
+        let position = |wanted: &dyn Fn(&Event) -> bool| {
+            events
+                .iter()
+                .position(|envelope| wanted(&envelope.event))
+                .unwrap_or_else(|| panic!("an event missing for {id}: {}", run.stdout))
+        };
+        let requested =
+            position(&|event| matches!(event, Event::ToolCallRequested { call } if call.id == id));
+        let started = position(
+            &|event| matches!(event, Event::ToolCallStarted { id: started } if started == id),
+        );
+        let finished = position(
+            &|event| matches!(event, Event::ToolCallFinished { id: finished, status: ToolStatus::Ok, .. } if finished == id),
+        );
+        assert!(requested < started && started < finished);
+    }
+
+    // The same script as text: the text deltas are exactly what text output
+    // prints on stdout.
+    let text_api = FakeApi::start(Provider::Anthropic, fix_the_bug_script()).await;
+    let text_project = Project::new();
+    let text_run = run_one_shot(&text_api, &text_project, &["--yes"]).await;
+    assert_success(&text_run);
+    assert_eq!(text_by_step(&events), text_run.stdout);
+}
+
+#[tokio::test]
+async fn json_output_runs_one_turn_per_line_of_input_after_one_header() {
+    let api = FakeApi::start(
+        Provider::Anthropic,
+        vec![
+            simple_answer("first answer"),
+            simple_answer("second answer"),
+        ],
+    )
+    .await;
+    let project = Project::new();
+
+    let run = run_yular(Invocation {
+        api: &api,
+        project: &project,
+        args: &["--json"],
+        stdin: Some("first question\n\nsecond question\n"),
+        output: Output::Separate,
+    })
+    .await;
+
+    assert_success(&run);
+    assert_eq!(run.stderr, "");
+    // `json_lines` accepts only event envelopes after the first line, so the
+    // header is there exactly once.
+    let (_header, events) = json_lines(&run.stdout);
+    for (envelope, seq) in events.iter().zip(1..) {
+        assert_eq!(envelope.seq, seq, "{}", run.stdout);
+    }
+    let turns: Vec<u64> = events
+        .iter()
+        .filter_map(|envelope| match envelope.event {
+            Event::TurnFinished { turn, .. } => Some(turn),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(turns.len(), 2, "{}", run.stdout);
+    assert!(turns[0] < turns[1]);
+    assert!(matches!(
+        events.last().unwrap().event,
+        Event::TurnFinished { .. }
+    ));
+    assert_eq!(text_by_step(&events), "first answer\nsecond answer\n");
+    assert_eq!(api.request_bodies().await.len(), 2);
+}
+
+#[tokio::test]
+async fn json_output_denies_approvals_without_yes_and_shows_them_as_events() {
+    let api = FakeApi::start(Provider::Anthropic, fix_the_bug_script()).await;
+    let project = Project::new();
+
+    let run = run_yular(Invocation {
+        api: &api,
+        project: &project,
+        args: &["--json", "-p", "fix the bug in math_utils.py"],
+        stdin: None,
+        output: Output::Separate,
+    })
+    .await;
+
+    assert_success(&run);
+    assert_eq!(project.source(), BUGGY_SOURCE);
+    assert_eq!(run.stderr, "");
+    let (_header, events) = json_lines(&run.stdout);
+    let asked: Vec<(String, String)> = events_of(&events, "approval_requested")
+        .into_iter()
+        .map(|event| match event {
+            Event::ApprovalRequested { request } => {
+                (request.request_id.clone(), request.tool_use_id.clone())
+            }
+            _ => unreachable!(),
+        })
+        .collect();
+    let asked_calls: Vec<&str> = asked.iter().map(|(_, call)| call.as_str()).collect();
+    assert_eq!(asked_calls, ["toolu_edit", "toolu_shell"]);
+    let answers = events_of(&events, "approval_resolved");
+    assert_eq!(answers.len(), 2);
+    for ((request_id, _), answer) in asked.iter().zip(answers) {
+        let Event::ApprovalResolved {
+            request_id: answered,
+            decision: ApprovalDecision::Deny {
+                reason: Some(reason),
+            },
+        } = answer
+        else {
+            panic!("not a denial: {answer:?}");
+        };
+        assert_eq!(answered, request_id);
+        assert!(reason.contains("--yes"), "{reason}");
+    }
+    for id in ["toolu_edit", "toolu_shell"] {
+        assert!(events.iter().any(|envelope| matches!(
+            &envelope.event,
+            Event::ToolCallFinished { id: finished, status: ToolStatus::Denied, .. } if finished == id
+        )));
+        assert!(!events.iter().any(|envelope| matches!(
+            &envelope.event,
+            Event::ToolCallStarted { id: started } if started == id
+        )));
+    }
+    assert!(matches!(
+        events.last().unwrap().event,
+        Event::TurnFinished { .. }
+    ));
+}
+
+#[tokio::test]
+async fn json_output_reports_errors_before_the_session_opens_as_text() {
+    let api = FakeApi::start(Provider::Anthropic, vec![]).await;
+    let project = Project::new();
+    std::fs::create_dir(project.path().join(".yular")).unwrap();
+    std::fs::write(
+        project.path().join(".yular/permissions.toml"),
+        "[[rule]]\neffect = \"typo\"\n",
+    )
+    .unwrap();
+
+    let run = run_one_shot(&api, &project, &["--json", "--yes"]).await;
+
+    assert!(!run.status.success());
+    assert_eq!(run.stdout, "");
+    assert!(run.stderr.contains("permissions.toml"), "{}", run.stderr);
+    assert!(api.request_bodies().await.is_empty());
+}
+
+#[tokio::test]
+async fn without_a_terminal_a_plain_yular_keeps_the_line_mode() {
+    let api = FakeApi::start(Provider::Anthropic, vec![simple_answer("Hello there.")]).await;
+    let project = Project::new();
+
+    let run = run_yular(Invocation {
+        api: &api,
+        project: &project,
+        args: &[],
+        stdin: Some("hi\n"),
+        output: Output::Separate,
+    })
+    .await;
+
+    assert_success(&run);
+    // The answer as plain text, not painted by the terminal interface: no
+    // escape sequences, no banner, no input box.
+    assert_eq!(run.stdout, "Hello there.\n");
+    assert!(!run.stderr.contains('\x1b'), "{:?}", run.stderr);
+    assert!(!run.stderr.contains("yular v"), "{}", run.stderr);
+    assert_eq!(api.request_bodies().await.len(), 1);
 }

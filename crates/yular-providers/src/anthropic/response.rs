@@ -25,15 +25,19 @@ use yular_protocol::{ContentBlock, Message, Reasoning, Role, StopReason, ToolUse
 
 use super::PROVIDER_ID;
 use super::errors::{self, ApiErrorDetail};
-use crate::{Completion, EventStream, ProviderError, StreamEvent};
+use crate::{Completion, EventStream, ProviderError, StreamEvent, Timeouts};
 
 /// Turns a successful HTTP response into the stream of [`StreamEvent`]s.
-pub(super) fn into_event_stream(response: reqwest::Response) -> EventStream {
+///
+/// `timeouts` are those of the client that sent the request; they are only
+/// used to describe a timeout that ends the stream.
+pub(super) fn into_event_stream(response: reqwest::Response, timeouts: Timeouts) -> EventStream {
     let sse_events = response.bytes_stream().eventsource();
     let state = StreamState {
         sse_events: Box::pin(sse_events),
         assembler: MessageAssembler::default(),
         finished: false,
+        timeouts,
     };
 
     // `unfold` calls the closure once per item the consumer asks for, handing
@@ -59,6 +63,7 @@ struct StreamState {
     /// Set once the final item (a `Completed` or an `Err`) has been produced,
     /// so that nothing ever follows it.
     finished: bool,
+    timeouts: Timeouts,
 }
 
 impl StreamState {
@@ -73,7 +78,7 @@ impl StreamState {
                 Some(Ok(event)) => event,
                 Some(Err(error)) => {
                     self.finished = true;
-                    return Some(Err(map_sse_error(error)));
+                    return Some(Err(map_sse_error(error, self.timeouts)));
                 }
                 None => {
                     self.finished = true;
@@ -99,9 +104,9 @@ impl StreamState {
     }
 }
 
-fn map_sse_error(error: EventStreamError<reqwest::Error>) -> ProviderError {
+fn map_sse_error(error: EventStreamError<reqwest::Error>, timeouts: Timeouts) -> ProviderError {
     match error {
-        EventStreamError::Transport(error) => errors::from_transport_error(error),
+        EventStreamError::Transport(error) => errors::from_transport_error(error, timeouts),
         EventStreamError::Utf8(error) => {
             ProviderError::Protocol(format!("the stream is not valid UTF-8: {error}"))
         }

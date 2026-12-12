@@ -1,8 +1,10 @@
 //! A turn advances only between valid, durably saved histories.
 
+use std::any::Any;
 use std::collections::HashSet;
+use std::panic::AssertUnwindSafe;
 
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use yular_protocol::{
     ContentBlock, ErrorInfo, ErrorKind, Event, Message, Role, StopReason, ToolCall, ToolResult,
     ToolStatus, ToolUse, Usage, validate_history,
@@ -31,7 +33,7 @@ impl Actor {
         // once, before any model call.
         self.control.hub.emit(Event::TurnStarted { turn });
         let mut ending = match saved {
-            Ok(()) => self.steps(&mut usage, &mut steps).await,
+            Ok(()) => self.guarded_steps(&mut usage, &mut steps).await,
             Err(error) => Ending::Failed(error),
         };
         let record = TurnRecord {
@@ -143,6 +145,34 @@ impl Actor {
         Ok(())
     }
 
+    /// A panic in a provider or in response handling costs the turn, not the
+    /// session: unwinding the actor task would close every subscriber without
+    /// a terminal event and lose the session until it is reopened.
+    async fn guarded_steps(&mut self, usage: &mut Usage, steps: &mut u32) -> Ending {
+        // Asserting unwind safety is sound here because the steps only replace
+        // history and revision together, after a store write has committed,
+        // and the reload below re-reads both from the store anyway. Hub state
+        // recovers from mutex poisoning, and tool panics are caught earlier.
+        let outcome = AssertUnwindSafe(self.steps(usage, steps))
+            .catch_unwind()
+            .await;
+        match outcome {
+            Ok(ending) => ending,
+            Err(payload) => {
+                // Following the store-failure rule: continue only from the
+                // saved history, or refuse further turns when it is unknown.
+                self.reload().await;
+                Ending::Failed(error_info(
+                    ErrorKind::Internal,
+                    format!(
+                        "the turn stopped because of an internal error (a panic): {}",
+                        panic_message(&*payload)
+                    ),
+                ))
+            }
+        }
+    }
+
     async fn steps(&mut self, usage: &mut Usage, steps: &mut u32) -> Ending {
         loop {
             if self.control.cancel.is_cancelled() {
@@ -194,9 +224,16 @@ impl Actor {
                         .zip(&self.specs)
                         .find(|(_, spec)| spec.name == call.name)
                         .map(|(tool, _)| tool.clone());
-                    let summary = tool
-                        .as_ref()
-                        .map_or_else(|| call.name.clone(), |tool| tool.summarize(&call.input));
+                    // A tool's own code may panic; the call then fails alone.
+                    // The tool sits behind an Arc, so a broken internal state
+                    // can only affect that tool's later calls, never ours.
+                    let (summary, crash) = match tool.as_ref().map(|tool| {
+                        std::panic::catch_unwind(AssertUnwindSafe(|| tool.summarize(&call.input)))
+                    }) {
+                        None => (call.name.clone(), None),
+                        Some(Ok(summary)) => (summary, None),
+                        Some(Err(payload)) => (call.name.clone(), Some(payload)),
+                    };
                     self.control.hub.emit(Event::ToolCallRequested {
                         call: ToolCall {
                             id: call.id.clone(),
@@ -219,6 +256,8 @@ impl Actor {
                                 "This tool call was not run because the response was cut off ({stop_reason:?}). Make the call again if it is still needed."
                             ),
                         )
+                    } else if let Some(payload) = crash {
+                        tool_crashed(call, &*payload, false)
                     } else {
                         self.tool_call(call, tool, summary).await
                     };
@@ -361,6 +400,46 @@ pub(crate) fn result(call: &ToolUse, status: ToolStatus, content: impl Into<Stri
         status,
         content: content.into(),
     }
+}
+
+/// A panic message longer than this many characters is cut.
+const MAX_PANIC_CHARS: usize = 200;
+
+/// The answer to a call whose tool panicked, so the model can move on.
+pub(crate) fn tool_crashed(call: &ToolUse, payload: &(dyn Any + Send), ran: bool) -> ToolResult {
+    let message = panic_message(payload);
+    result(
+        call,
+        ToolStatus::Error,
+        if ran {
+            format!(
+                "The {} tool crashed while running (it panicked: {message}); its effects may be partial.",
+                call.name
+            )
+        } else {
+            format!(
+                "The {} tool crashed before running (it panicked: {message}), so the call did not run.",
+                call.name
+            )
+        },
+    )
+}
+
+/// The first line of a panic's message, shortened. Panic messages often
+/// quote paths or values; one short line keeps them from flooding the
+/// conversation. The panic's source location is never part of the payload.
+pub(crate) fn panic_message(payload: &(dyn Any + Send)) -> String {
+    let text = payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("no message");
+    let first_line = text.lines().next().unwrap_or("").trim();
+    let mut shortened: String = first_line.chars().take(MAX_PANIC_CHARS).collect();
+    if shortened.len() < text.trim().len() {
+        shortened.push('…');
+    }
+    shortened
 }
 
 pub(crate) fn error_info(kind: ErrorKind, message: impl Into<String>) -> ErrorInfo {

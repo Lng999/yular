@@ -15,7 +15,7 @@ use std::time::Duration;
 use reqwest::StatusCode;
 use serde::Deserialize;
 
-use crate::ProviderError;
+use crate::{ProviderError, Timeouts};
 
 /// The longest piece of a non-JSON error body copied into an error message.
 /// Proxies sometimes answer with whole HTML pages, which are useless to show.
@@ -38,8 +38,15 @@ struct ApiErrorBody {
 }
 
 /// Maps a failure to send the request or to read the response.
-pub(super) fn from_transport_error(error: reqwest::Error) -> ProviderError {
-    ProviderError::Network(describe_with_causes(&error))
+///
+/// `timeouts` are those of the client that failed, so that a timeout can say
+/// which limit was hit.
+pub(super) fn from_transport_error(error: reqwest::Error, timeouts: Timeouts) -> ProviderError {
+    ProviderError::Network(
+        timeouts
+            .describe(&error)
+            .unwrap_or_else(|| describe_with_causes(&error)),
+    )
 }
 
 /// Maps an HTTP response with a non-success status.

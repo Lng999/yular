@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use std::time::Duration;
 use support::*;
 use wiremock::{MockServer, ResponseTemplate};
-use yular_protocol::{ContentBlock, Message, Role, ToolSpec, ToolUse};
+use yular_protocol::{ContentBlock, Message, Role, ToolResult, ToolSpec, ToolStatus, ToolUse};
 use yular_providers::anthropic::subscription::{SubscriptionSession, sign_out};
 use yular_providers::{AnthropicProvider, Provider, ProviderError, Request, StreamEvent};
 
@@ -106,7 +106,8 @@ async fn requests_have_exact_headers_and_preserve_instructions_and_tool_history(
     let body: Value = sent.body_json().unwrap();
     assert_eq!(
         body["system"],
-        json!([{"type":"text","text":PREFIX},{"type":"text","text":original}])
+        json!([{"type":"text","text":PREFIX},
+            {"type":"text","text":original,"cache_control":{"type":"ephemeral"}}])
     );
     assert_eq!(
         body["tools"][0],
@@ -123,14 +124,14 @@ async fn requests_have_exact_headers_and_preserve_instructions_and_tool_history(
 }
 
 #[tokio::test]
-async fn api_key_wire_bytes_and_headers_stay_unchanged() {
+async fn api_key_wire_bytes_and_headers_are_exact() {
     let server = MockServer::start().await;
     answer_messages(&server, text_response()).await;
     let provider = AnthropicProvider::new("api-key-secret").with_base_url(server.uri());
     drain(&provider).await;
     let requests = server.received_requests().await.unwrap();
     let sent = &requests[0];
-    let golden = br#"{"max_tokens":64,"messages":[{"content":[{"text":"Hello","type":"text"}],"role":"user"}],"model":"claude-opus-5-5","stream":true,"system":"original","tools":[{"description":"Read a file","input_schema":{"type":"object"},"name":"read"}]}"#;
+    let golden = br#"{"max_tokens":64,"messages":[{"content":[{"cache_control":{"type":"ephemeral"},"text":"Hello","type":"text"}],"role":"user"}],"model":"claude-opus-5-5","stream":true,"system":[{"cache_control":{"type":"ephemeral"},"text":"original","type":"text"}],"tools":[{"description":"Read a file","input_schema":{"type":"object"},"name":"read"}]}"#;
     assert_eq!(sent.body, golden);
     assert_eq!(sent.headers["x-api-key"], "api-key-secret");
     assert_eq!(sent.headers["anthropic-version"], "2026-10-21");
@@ -472,8 +473,126 @@ async fn absent_or_empty_system_prompts_still_have_exactly_the_required_prefix()
     }
     for sent in server.received_requests().await.unwrap() {
         let body: Value = sent.body_json().unwrap();
-        assert_eq!(body["system"], json!([{"type":"text","text":PREFIX}]));
+        // The prefix alone is then the last system block, so it carries the
+        // breakpoint that ends the cached prefix.
+        assert_eq!(
+            body["system"],
+            json!([{"type":"text","text":PREFIX,"cache_control":{"type":"ephemeral"}}])
+        );
     }
+}
+
+/// Every place in `value` that carries a `cache_control` marker, as a JSON
+/// pointer, after checking that each marker has the expected form.
+fn breakpoints(value: &Value) -> Vec<String> {
+    fn walk(value: &Value, at: String, found: &mut Vec<String>) {
+        match value {
+            Value::Object(map) => {
+                if let Some(marker) = map.get("cache_control") {
+                    assert_eq!(marker, &json!({"type":"ephemeral"}), "at {at}");
+                    found.push(at.clone());
+                }
+                for (key, child) in map {
+                    walk(child, format!("{at}/{key}"), found);
+                }
+            }
+            Value::Array(items) => {
+                for (index, child) in items.iter().enumerate() {
+                    walk(child, format!("{at}/{index}"), found);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    walk(value, String::new(), &mut found);
+    found
+}
+
+/// The prompt in the order the API renders it for caching (tools, system,
+/// then each conversation block with its role), without the `cache_control`
+/// markers. The API's prefix match ignores the markers, which is what lets
+/// the moving conversation breakpoint of one call be read by the next (see
+/// the module docs of `anthropic::request`).
+fn rendered_prompt(body: &Value) -> Vec<String> {
+    let strip = |block: &Value| {
+        let mut block = block.clone();
+        block.as_object_mut().unwrap().remove("cache_control");
+        block.to_string()
+    };
+    let mut items = Vec::new();
+    for tool in body["tools"].as_array().into_iter().flatten() {
+        items.push(format!("tool {}", strip(tool)));
+    }
+    for block in body["system"].as_array().into_iter().flatten() {
+        items.push(format!("system {}", strip(block)));
+    }
+    for message in body["messages"].as_array().into_iter().flatten() {
+        for block in message["content"].as_array().into_iter().flatten() {
+            items.push(format!("{} {}", message["role"], strip(block)));
+        }
+    }
+    items
+}
+
+#[tokio::test]
+async fn subscription_bodies_cache_the_fixed_prefix_and_each_call_reads_the_previous_one() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = write_credentials(dir.path(), now());
+    answer_messages(&server, text_response()).await;
+    let provider = provider(&server, &store);
+
+    let first = request();
+    let mut second = first.clone();
+    second.messages.push(Message {
+        role: Role::Assistant,
+        content: vec![
+            ContentBlock::text("Reading."),
+            ContentBlock::ToolUse(ToolUse {
+                id: "call-1".into(),
+                name: "read".into(),
+                input: json!({"path":"a"}),
+            }),
+        ],
+    });
+    second.messages.push(Message {
+        role: Role::User,
+        content: vec![ContentBlock::ToolResult(ToolResult {
+            tool_use_id: "call-1".into(),
+            content: "contents".into(),
+            status: ToolStatus::Ok,
+        })],
+    });
+    for request in [first, second] {
+        let _: Vec<_> = provider.stream(request).await.unwrap().collect().await;
+    }
+    let bodies: Vec<Value> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|sent| sent.body_json().unwrap())
+        .collect();
+
+    // The breakpoint after the last system block covers the tools and the
+    // whole system prompt; the other one moves with the conversation.
+    assert_eq!(
+        breakpoints(&bodies[0]),
+        ["/messages/0/content/0", "/system/1"]
+    );
+    assert_eq!(
+        breakpoints(&bodies[1]),
+        ["/messages/2/content/0", "/system/1"]
+    );
+    // The route's own rules still apply around the markers.
+    assert_eq!(bodies[1]["system"][0], json!({"type":"text","text":PREFIX}));
+    assert_eq!(bodies[1]["tools"][0]["name"], "mcp__read");
+    assert_eq!(bodies[1]["messages"][1]["content"][1]["name"], "mcp__read");
+    // Everything the first call cached is the start of the second call.
+    let cached = rendered_prompt(&bodies[0]);
+    let next = rendered_prompt(&bodies[1]);
+    assert!(next.starts_with(&cached), "{cached:#?}\n{next:#?}");
 }
 
 #[tokio::test]

@@ -20,8 +20,9 @@ use crate::setup::{CredentialKind, ProviderKind, SetupError};
 /// The one-line description in `--help`.
 pub const ABOUT: &str = "A coding agent that works in your terminal.";
 /// Help for the prompt argument.
-pub const HELP_PROMPT: &str =
-    "Run this one prompt and exit. Without it, yular reads prompts line by line until /exit";
+pub const HELP_PROMPT: &str = "Run this one prompt and exit. Without it, yular opens the \
+interactive interface in a terminal, or reads prompts line by line until /exit when input is \
+piped";
 /// Help for `--provider`.
 pub const HELP_PROVIDER: &str = "The model provider to use [default: Anthropic if \
 ANTHROPIC_API_KEY, then OPENAI_API_KEY, then a ChatGPT sign-in, then a Claude subscription sign-in]";
@@ -34,6 +35,10 @@ pub const HELP_YES: &str = "Allow tool calls without asking, except deny rules a
 pub const HELP_MAX_STEPS: &str = "The most model calls one turn may make";
 /// Help for `--cwd`.
 pub const HELP_CWD: &str = "The directory to work in [default: the current directory]";
+/// Help for `--json`.
+pub const HELP_JSON: &str = "Print JSON Lines on stdout instead of text: a session header, then \
+every session event. Nothing is asked; calls that need approval are denied unless --yes or a \
+rule allows them";
 /// Help for `yular login`.
 pub const HELP_LOGIN: &str = "Sign in with a plan: openai for ChatGPT, anthropic for unsanctioned Claude subscription access";
 /// Manual subscription sign-in uses a console redirect and hidden pasted input.
@@ -122,6 +127,31 @@ pub fn using_chatgpt_plan(email: Option<&str>) -> String {
         ),
         None => format!("Using ChatGPT plan. Manage usage: {USAGE_SETTINGS_URL}"),
     }
+}
+
+// --- Terminal interface ------------------------------------------------------
+
+/// The credentials of a session as the interface shows them, in the status
+/// bar and the banner. `account` is the ChatGPT account, already masked.
+pub fn credential_label(kind: CredentialKind, account: Option<&str>) -> String {
+    match (kind, account) {
+        (CredentialKind::ApiKey(_), _) => "API key".to_owned(),
+        (CredentialKind::ChatGptSignIn, Some(account)) => format!("ChatGPT plan ({account})"),
+        (CredentialKind::ChatGptSignIn, None) => "ChatGPT plan".to_owned(),
+        (CredentialKind::ClaudeSignIn, _) => "Claude subscription".to_owned(),
+    }
+}
+
+/// Why a sign-in failed when it printed no error line of its own.
+pub const SIGN_IN_INCOMPLETE: &str = "the sign-in did not complete.";
+
+/// Why a sign-out failed when it printed no error line of its own.
+pub const SIGN_OUT_INCOMPLETE: &str = "the sign-out did not complete.";
+
+/// The terminal interface stopped because the terminal failed, printed once
+/// the terminal is back to normal.
+pub fn interface_error(error: &std::io::Error) -> String {
+    format!("error: the terminal interface stopped: {error}")
 }
 
 // --- Signing in and out -----------------------------------------------------
@@ -796,6 +826,43 @@ pub fn session_row(record: &yular_store::SessionRecord, now_ms: i64, all: bool) 
         record.message_count,
         title,
         directory
+    )
+}
+
+// --- Settings ------------------------------------------------------------------
+
+/// The settings file exists but could not be read or parsed.
+pub fn settings_unreadable(path: &Path, reason: &str) -> String {
+    format!(
+        "warning: {} could not be read, so the default settings are used: {}",
+        display_path(path),
+        reason.trim()
+    )
+}
+
+/// The settings file names a language this build cannot show.
+pub fn settings_unknown_language(path: &Path, language: &str) -> String {
+    format!(
+        "warning: {} sets the language to {language:?}, which this build does not know, so \
+         the default language is used.",
+        display_path(path)
+    )
+}
+
+/// Saving a setting failed.
+pub fn settings_save_error(path: &Path, reason: &str) -> String {
+    format!(
+        "error: could not save the settings to {}: {}",
+        display_path(path),
+        reason.trim()
+    )
+}
+
+/// A language code that is not one of the supported ones.
+pub fn unknown_language(code: &str, known: &[&str]) -> String {
+    format!(
+        "error: unknown language {code:?}; choose one of {}.",
+        known.join(", ")
     )
 }
 

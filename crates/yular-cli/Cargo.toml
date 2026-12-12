@@ -13,20 +13,23 @@ async-trait.workspace = true
 clap.workspace = true
 dirs.workspace = true
 rpassword.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
+toml.workspace = true
 webbrowser.workspace = true
 yular-core.workspace = true
 yular-store.workspace = true
 yular-protocol.workspace = true
 yular-providers.workspace = true
 yular-tools.workspace = true
+yular-tui.workspace = true
 
 [dev-dependencies]
 base64.workspace = true
 futures.workspace = true
 jsonwebtoken.workspace = true
 reqwest.workspace = true
-serde_json.workspace = true
 tempfile.workspace = true
 wiremock.workspace = true
 
