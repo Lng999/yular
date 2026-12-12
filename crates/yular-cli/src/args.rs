@@ -68,6 +68,9 @@ pub struct Args {
 
     #[arg(short = 'C', long, value_name = "DIR", help = text::HELP_CWD)]
     pub cwd: Option<PathBuf>,
+
+    #[arg(long, help = text::HELP_JSON)]
+    pub json: bool,
 }
 
 /// The commands besides running the agent.
@@ -311,6 +314,55 @@ mod session_tests {
             &["-r", "abcd", "--ephemeral"],
         ] {
             assert!(parse(args).is_err());
+        }
+    }
+}
+
+#[cfg(test)]
+mod json_tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Args, clap::Error> {
+        Args::try_parse_from(std::iter::once("yular").chain(args.iter().copied()))
+    }
+
+    #[test]
+    fn json_output_is_off_unless_asked_for() {
+        assert!(!parse(&[]).unwrap().json);
+        assert!(!parse(&["fix it"]).unwrap().json);
+    }
+
+    #[test]
+    fn json_output_works_with_every_way_of_giving_prompts() {
+        let args = parse(&["--json"]).unwrap();
+        assert!(args.json);
+        assert_eq!(args.prompt(), None);
+        let args = parse(&["--json", "fix it"]).unwrap();
+        assert!(args.json);
+        assert_eq!(args.prompt(), Some("fix it"));
+        let args = parse(&["--json", "-p", "fix it", "--yes"]).unwrap();
+        assert!(args.json && args.yes);
+        assert_eq!(args.prompt(), Some("fix it"));
+    }
+
+    #[test]
+    fn json_output_cannot_be_combined_with_a_command() {
+        for args in [
+            &["--json", "login", "openai"][..],
+            &["--json", "logout", "anthropic"],
+            &["--json", "sessions", "--all"],
+            &["sessions", "--json"],
+            &["auth", "--json"],
+            &["login", "openai", "--json"],
+        ] {
+            assert!(parse(args).is_err(), "{args:?} was accepted");
+        }
+        // After an option, a lone command name is a prompt, as with any other
+        // option; it never runs the command.
+        for name in ["sessions", "auth"] {
+            let args = parse(&["--json", name]).unwrap();
+            assert_eq!(args.command, None);
+            assert_eq!(args.prompt(), Some(name));
         }
     }
 }

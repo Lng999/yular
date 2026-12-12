@@ -4,19 +4,51 @@
 //! Both streams usually end up in the same terminal window, so the order of
 //! writes matters. All writes go through one [`Printer`], which flushes after
 //! every write so nothing sits in a buffer while something else is printed.
+//!
+//! With `--json` the printer writes for programs instead: stdout carries one
+//! JSON object per line, and the progress lines meant for people are left
+//! out, because the same facts are in those objects.
 
 use std::io::Write;
 use std::sync::{Mutex, MutexGuard};
 
-use yular_protocol::{Event, ToolStatus};
+use serde::Serialize;
+use yular_core::SessionInfo;
+use yular_protocol::{Event, EventEnvelope, PROTOCOL_VERSION, SessionId, ToolStatus};
 
 use crate::text;
 
+/// How a session's progress is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    /// For people: the model's text on stdout, progress lines on stderr.
+    Text,
+    /// For programs: JSON Lines on stdout, a session header and then every
+    /// event; stderr only for errors that no event carries.
+    Json,
+}
+
 /// The single place where the command line writes output.
 pub struct Printer {
+    format: Format,
     // One lock around both streams, so a write to one can never interleave
     // with a write to the other.
     state: Mutex<PrinterState>,
+}
+
+/// The first JSON line: which session the events that follow belong to.
+#[derive(Serialize)]
+struct SessionHeader<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    protocol_version: u32,
+    session_id: &'a SessionId,
+    provider: &'a str,
+    model: &'a str,
+    cwd: String,
+    resumed: bool,
+    message_count: u64,
+    warnings: &'a [String],
 }
 
 struct PrinterState {
@@ -36,6 +68,7 @@ impl Printer {
     /// A printer for any two writers, so tests can capture what is printed.
     pub fn new(stdout: Box<dyn Write + Send>, stderr: Box<dyn Write + Send>) -> Self {
         Self {
+            format: Format::Text,
             state: Mutex::new(PrinterState {
                 stdout,
                 stderr,
@@ -43,6 +76,11 @@ impl Printer {
                 summaries: std::collections::HashMap::new(),
             }),
         }
+    }
+
+    /// The same printer, writing a session's progress in `format`.
+    pub fn with_format(self, format: Format) -> Self {
+        Self { format, ..self }
     }
 
     /// Writes a piece of the model's answer to stdout, as it arrives.
@@ -64,6 +102,15 @@ impl Printer {
         state.end_stdout_line();
         let _ = writeln!(state.stderr, "{line}");
         let _ = state.stderr.flush();
+    }
+
+    /// Writes a progress line for people to stderr; JSON output leaves it out,
+    /// because the events already carry what it says.
+    pub fn progress(&self, line: &str) {
+        match self.format {
+            Format::Text => self.line(line),
+            Format::Json => {}
+        }
     }
 
     /// Writes a question to stderr, leaving the cursor after it for the answer.
@@ -96,6 +143,57 @@ impl PrinterState {
 }
 
 impl Printer {
+    /// Announces an opened session: its setup notes as progress lines, or the
+    /// JSON header line.
+    pub fn session(&self, info: &SessionInfo) {
+        match self.format {
+            Format::Text => {
+                for warning in &info.warnings {
+                    self.line(&text::warning(warning));
+                }
+                if !info.instruction_files.is_empty() {
+                    self.line(&text::instructions(&info.instruction_files));
+                }
+                if info.resumed {
+                    self.line(&text::resumed(info));
+                }
+            }
+            Format::Json => self.json_line(&SessionHeader {
+                kind: "session",
+                protocol_version: PROTOCOL_VERSION,
+                session_id: &info.id,
+                provider: &info.provider,
+                model: &info.model,
+                cwd: yular_core::normalise_canonical_path(&info.cwd)
+                    .display()
+                    .to_string(),
+                resumed: info.resumed,
+                message_count: info.message_count,
+                warnings: &info.warnings,
+            }),
+        }
+    }
+
+    /// Writes one event from the session, as text or as a JSON line.
+    pub fn envelope(&self, envelope: EventEnvelope) {
+        match self.format {
+            Format::Text => self.event(envelope.event),
+            Format::Json => self.json_line(&envelope),
+        }
+    }
+
+    /// Writes `value` as one line of JSON to stdout.
+    fn json_line(&self, value: &impl Serialize) {
+        // Serialising these plain data types cannot fail; if it ever did, a
+        // missing line is better than a broken one.
+        let Ok(json) = serde_json::to_string(value) else {
+            return;
+        };
+        let mut state = self.lock();
+        let _ = writeln!(state.stdout, "{json}");
+        let _ = state.stdout.flush();
+    }
+
     /// Render progress in event order; terminal errors are worded by the client.
     pub fn event(&self, event: Event) {
         match event {
@@ -294,5 +392,60 @@ mod tests {
             status: ToolStatus::Error,
         });
         assert_eq!(capture.stream("err"), "  error: No such file\n");
+    }
+
+    #[test]
+    fn json_output_writes_each_event_as_one_line_and_no_progress() {
+        let capture = Capture::default();
+        let printer = capture.printer().with_format(Format::Json);
+        let id = SessionId::generate();
+        let events = [
+            Event::TextDelta {
+                text: "Let me\nlook".into(),
+            },
+            Event::ReasoningDelta {
+                text: "hidden".into(),
+            },
+            Event::ToolCallStarted { id: "1".into() },
+            Event::Warning {
+                message: "careful".into(),
+            },
+        ];
+        for (seq, event) in (1..).zip(events.clone()) {
+            printer.envelope(EventEnvelope {
+                session_id: id.clone(),
+                seq,
+                event,
+            });
+        }
+        printer.progress("interrupted");
+
+        assert_eq!(capture.stream("err"), "");
+        let out = capture.stream("out");
+        let lines: Vec<EventEnvelope> = out
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(out.ends_with('\n'));
+        assert_eq!(lines.len(), events.len());
+        for ((line, event), seq) in lines.iter().zip(events).zip(1..) {
+            assert_eq!(line.session_id, id);
+            assert_eq!(line.seq, seq);
+            assert_eq!(line.event, event);
+        }
+    }
+
+    #[test]
+    fn errors_still_go_to_stderr_as_text_in_json_output() {
+        let capture = Capture::default();
+        let printer = capture.printer().with_format(Format::Json);
+        printer.line("error: the session closed before the turn ended.");
+        assert_eq!(
+            capture.writes(),
+            vec![(
+                "err",
+                "error: the session closed before the turn ended.\n".to_owned()
+            )]
+        );
     }
 }

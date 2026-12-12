@@ -94,7 +94,7 @@ impl TerminalApprover {
     pub async fn approve(&self, request: &ApprovalRequest) -> ApprovalDecision {
         if !self.can_ask {
             self.printer
-                .line(&text::denied_without_terminal(&request.summary));
+                .progress(&text::denied_without_terminal(&request.summary));
             return ApprovalDecision::Deny {
                 reason: Some(text::NO_ONE_TO_APPROVE.to_owned()),
             };

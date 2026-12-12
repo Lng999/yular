@@ -34,6 +34,10 @@ pub const HELP_YES: &str = "Allow tool calls without asking, except deny rules a
 pub const HELP_MAX_STEPS: &str = "The most model calls one turn may make";
 /// Help for `--cwd`.
 pub const HELP_CWD: &str = "The directory to work in [default: the current directory]";
+/// Help for `--json`.
+pub const HELP_JSON: &str = "Print JSON Lines on stdout instead of text: a session header, then \
+every session event. Nothing is asked; calls that need approval are denied unless --yes or a \
+rule allows them";
 /// Help for `yular login`.
 pub const HELP_LOGIN: &str = "Sign in with a plan: openai for ChatGPT, anthropic for unsanctioned Claude subscription access";
 /// Manual subscription sign-in uses a console redirect and hidden pasted input.

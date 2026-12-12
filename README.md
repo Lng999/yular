@@ -95,6 +95,7 @@ server echoes it in.
 | `--ephemeral` | Keep the session in memory only; cannot be combined with resume flags |
 | `--max-steps N` | The most model calls one prompt may lead to (default 50) |
 | `-C, --cwd DIR` | The directory to work in (default: the current directory) |
+| `--json` | Print JSON Lines on standard output instead of text; see [JSON output for scripts](#json-output-for-scripts) |
 
 The model's answer goes to standard output; progress lines, questions, the
 token count and errors go to standard error. The exit code is 0 when the last
@@ -203,6 +204,53 @@ The interactive prompt then accepts another message. A second Ctrl-C before
 the turn ends waits up to one second for cleanup, then exits with code 130.
 Ctrl-C at an idle prompt exits. A forced exit cannot guarantee that a running tool has finished cleanup. The CLI prints
 usage after successful, failed and interrupted turns.
+
+### JSON output for scripts
+
+With `--json`, standard output carries one JSON object per line instead of
+text, so other programs can drive yular. It works with a single prompt
+(`yular --json "PROMPT"` or `yular --json -p PROMPT`) and without one, when
+every line of standard input is one prompt. It cannot be combined with the
+commands.
+
+The first line describes the session: `type` is `"session"`, then
+`protocol_version`, `session_id`, `provider`, `model`, `cwd`, `resumed`,
+`message_count` and `warnings` (setup warnings, otherwise an empty list). It
+is written once per run. Every following line is one event of the session
+protocol, unchanged: `session_id`, `seq` (from 1, increasing by exactly 1) and
+`event`, whose `type` is one of `turn_started`, `text_delta`,
+`reasoning_delta`, `tool_call_requested`, `approval_requested`,
+`approval_resolved`, `tool_call_started`, `tool_call_finished`,
+`step_finished`, `turn_finished`, `turn_failed`, `turn_interrupted`,
+`command_rejected` and `warning`. No event is left out. A turn ends with
+`turn_finished`, `turn_failed` or `turn_interrupted`.
+
+A run with two prompts on standard input, from the end-to-end tests (`cwd`
+shortened):
+
+```
+{"type":"session","protocol_version":1,"session_id":"01a26ac1-0f81-7153-8d5c-48f377c3e0e2","provider":"anthropic","model":"claude-opus-5-5","cwd":"/home/me/project","resumed":false,"message_count":0,"warnings":[]}
+{"session_id":"01a26ac1-0f81-7153-8d5c-48f377c3e0e2","seq":1,"event":{"type":"turn_started","turn":1}}
+{"session_id":"01a26ac1-0f81-7153-8d5c-48f377c3e0e2","seq":2,"event":{"type":"text_delta","text":"first answer"}}
+{"session_id":"01a26ac1-0f81-7153-8d5c-48f377c3e0e2","seq":3,"event":{"type":"step_finished","usage":{"input_tokens":1,"output_tokens":1,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}
+{"session_id":"01a26ac1-0f81-7153-8d5c-48f377c3e0e2","seq":4,"event":{"type":"turn_finished","turn":1,"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1,"cache_read_input_tokens":0,"cache_creation_input_tokens":0},"steps":1}}
+{"session_id":"01a26ac1-0f81-7153-8d5c-48f377c3e0e2","seq":5,"event":{"type":"turn_started","turn":2}}
+{"session_id":"01a26ac1-0f81-7153-8d5c-48f377c3e0e2","seq":6,"event":{"type":"text_delta","text":"second answer"}}
+...
+```
+
+The progress lines for people (tool calls, token counts, loaded instructions,
+the banner and the `> ` prompt) are not printed; the events carry the same
+facts. Standard error is used only for errors that no event carries, such as a
+missing API key or an invalid permission file before the session opens. Exit
+codes and Ctrl-C behave as with text output.
+
+JSON output never asks a question, even when standard input is a terminal: a
+call that needs approval is denied, and the model is told to ask for a rerun
+with `--yes`. The `approval_requested`, `approval_resolved` and
+`tool_call_finished` (with status `denied`) events show it. Allow calls with
+`--yes` or with allow rules in the `permissions.toml` of yular's configuration
+directory.
 
 ### Using a ChatGPT plan instead of an API key
 

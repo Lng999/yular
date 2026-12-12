@@ -329,6 +329,24 @@ pub fn assert_success(run: &Run) {
     );
 }
 
+/// The stdout of a `--json` run, split into its session header and the events
+/// after it. Fails unless every line is one JSON object ending in `\n`, the
+/// first is the header and every other one is an event envelope.
+pub fn json_lines(stdout: &str) -> (Value, Vec<yular_protocol::EventEnvelope>) {
+    assert!(stdout.ends_with('\n'), "{stdout}");
+    let mut lines = stdout.lines();
+    let header: Value =
+        serde_json::from_str(lines.next().expect("a session header")).expect("the header is JSON");
+    assert_eq!(header["type"], "session", "{header}");
+    let events = lines
+        .map(|line| {
+            serde_json::from_str(line)
+                .unwrap_or_else(|error| panic!("not an event envelope ({error}): {line}"))
+        })
+        .collect();
+    (header, events)
+}
+
 /// The arguments of the scripted call to `read`.
 pub fn read_arguments() -> Value {
     serde_json::json!({ "path": BUGGY_FILE })

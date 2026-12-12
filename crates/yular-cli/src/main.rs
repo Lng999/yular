@@ -22,7 +22,7 @@ use yular_tools::builtin_tools;
 
 use crate::approval::{LineSource, StdinLines, TerminalApprover};
 use crate::args::{Args, Command, SignInProvider};
-use crate::output::Printer;
+use crate::output::{Format, Printer};
 use crate::setup::{
     CredentialKind, Credentials, Environment, ProviderKind, StoredSignIn, build_provider,
     choose_provider, credential_store, resolve_cwd, sign_in_endpoints,
@@ -32,7 +32,13 @@ const MAX_OUTPUT_TOKENS: u32 = 32_000;
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    run(Args::parse(), Arc::new(Printer::stdio())).await
+    let args = Args::parse();
+    let format = if args.json {
+        Format::Json
+    } else {
+        Format::Text
+    };
+    run(args, Arc::new(Printer::stdio().with_format(format))).await
 }
 
 async fn run(args: Args, printer: Arc<Printer>) -> ExitCode {
@@ -148,23 +154,17 @@ async fn run(args: Args, printer: Arc<Printer>) -> ExitCode {
         Err(error) => return fail(&printer, &text::start_error(error)),
     };
     let mut events = session.subscribe();
-    for warning in &session.info().warnings {
-        printer.line(&text::warning(warning));
-    }
-    if !session.info().instruction_files.is_empty() {
-        printer.line(&text::instructions(&session.info().instruction_files));
-    }
-    if session.info().resumed {
-        printer.line(&text::resumed(session.info()));
-    }
+    printer.session(session.info());
     if let Credentials::ChatGptSignIn(sign_in) = &choice.credentials {
-        printer.line(&text::using_chatgpt_plan(sign_in.email()));
+        printer.progress(&text::using_chatgpt_plan(sign_in.email()));
     }
 
     if let Credentials::ClaudeSignIn(_) = &choice.credentials {
-        printer.line(text::USING_CLAUDE_SUBSCRIPTION);
+        printer.progress(text::USING_CLAUDE_SUBSCRIPTION);
     }
-    let terminal = std::io::stdin().is_terminal();
+    // Whether a person is there to be asked. JSON output is for scripts, so it
+    // never asks, shows a banner or prompts, even when stdin is a terminal.
+    let terminal = !args.json && std::io::stdin().is_terminal();
     let input: Arc<dyn LineSource> = Arc::new(StdinLines::new());
     let client = Client {
         session: &session,
@@ -234,7 +234,7 @@ impl Client<'_> {
                         | Event::TurnFailed { .. }
                         | Event::TurnInterrupted { .. }
                 );
-                self.printer.event(envelope.event);
+                self.printer.envelope(envelope);
                 if terminal {
                     break;
                 }
@@ -284,9 +284,10 @@ impl Client<'_> {
                         self.printer.line(text::SESSION_CLOSED);
                         return false;
                     };
-                    let event = envelope.event;
-                    match &event {
-                        Event::TurnStarted { .. } => started = true,
+                    // Every event is printed once, after any line that
+                    // explains it; `ended` says whether it ends the wait.
+                    let ended = match &envelope.event {
+                        Event::TurnStarted { .. } => { started = true; None }
                         Event::ApprovalRequested { request } if !interrupted => {
                             let approver = self.approver.clone();
                             let request = request.clone();
@@ -294,23 +295,23 @@ impl Client<'_> {
                                 let decision = approver.approve(&request).await;
                                 (request.request_id, decision)
                             }));
+                            None
                         }
-                        Event::TurnFinished { .. } => { self.printer.event(event); return true; }
+                        Event::TurnFinished { .. } => Some(true),
                         Event::TurnFailed { error, .. } => {
-                            self.printer.line(&text::agent_error(error, self.credentials));
-                            self.printer.event(event);
-                            return false;
+                            self.printer.progress(&text::agent_error(error, self.credentials));
+                            Some(false)
                         }
                         Event::TurnInterrupted { .. } => {
-                            self.printer.line(text::INTERRUPTED);
-                            self.printer.event(event);
-                            return false;
+                            self.printer.progress(text::INTERRUPTED);
+                            Some(false)
                         }
-                        Event::CommandRejected { .. } => {
-                            self.printer.event(event);
-                            if !started { return false; }
-                        }
-                        _ => self.printer.event(event),
+                        Event::CommandRejected { .. } if !started => Some(false),
+                        _ => None,
+                    };
+                    self.printer.envelope(envelope);
+                    if let Some(succeeded) = ended {
+                        return succeeded;
                     }
                 }
             }

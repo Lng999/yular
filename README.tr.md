@@ -100,6 +100,7 @@ vermesi halinde de mesajdan çıkarır.
 | `--ephemeral` | Oturumu yalnızca bellekte tutar; devam etme seçenekleriyle birlikte kullanılmaz |
 | `--max-steps N` | Tek bir istemin yol açabileceği en fazla model çağrısı (varsayılan 50) |
 | `-C, --cwd DIR` | Çalışılacak dizin (varsayılan: bulunduğunuz dizin) |
+| `--json` | Standart çıktıya metin yerine JSON Lines yazar; bkz. [Betikler için JSON çıktısı](#betikler-için-json-çıktısı) |
 
 Modelin yanıtı standart çıktıya; ilerleme satırları, sorular, token sayısı ve
 hatalar standart hataya yazılır. Son istem yanıtlandıysa çıkış kodu 0'dır;
@@ -214,6 +215,54 @@ ikinci Ctrl-C temizliğin bitmesini en fazla bir saniye bekleyip 130 koduyla
 çıkar; boşta istem beklerken Ctrl-C de çıkar.
 Zorla çıkış, çalışan aracın temizliği bitirdiğini garanti edemez. Başarılı,
 başarısız ve kesilmiş turların hepsinde kullanım özeti yazdırılır.
+
+### Betikler için JSON çıktısı
+
+`--json` verildiğinde standart çıktıya metin yerine satır başına bir JSON
+nesnesi yazılır; böylece başka programlar yular'ı yönetebilir. Tek istemle
+(`yular --json "İSTEM"` ya da `yular --json -p İSTEM`) ve istemsiz, standart
+girdinin her satırı bir istem olacak şekilde çalışır. Komutlarla birlikte
+kullanılamaz.
+
+İlk satır oturumu tanıtır: `type` değeri `"session"`, ardından
+`protocol_version`, `session_id`, `provider`, `model`, `cwd`, `resumed`,
+`message_count` ve `warnings` (kurulum uyarıları, yoksa boş liste). Bu satır
+her çalıştırmada bir kez yazılır. Sonraki her satır, oturum protokolünün bir
+olayıdır ve olduğu gibi aktarılır: `session_id`, `seq` (1'den başlar, her
+olayda tam 1 artar) ve `event`. `event` içindeki `type` şunlardan biridir:
+`turn_started`, `text_delta`, `reasoning_delta`, `tool_call_requested`,
+`approval_requested`, `approval_resolved`, `tool_call_started`,
+`tool_call_finished`, `step_finished`, `turn_finished`, `turn_failed`,
+`turn_interrupted`, `command_rejected` ve `warning`. Hiçbir olay atlanmaz. Bir
+tur `turn_finished`, `turn_failed` ya da `turn_interrupted` ile biter.
+
+Standart girdiden iki istem verilen bir çalıştırma, uçtan uca testlerden
+(`cwd` kısaltıldı):
+
+```
+{"type":"session","protocol_version":1,"session_id":"01a26ac1-0f81-7153-8d5c-48f377c3e0e2","provider":"anthropic","model":"claude-opus-5-5","cwd":"/home/me/project","resumed":false,"message_count":0,"warnings":[]}
+{"session_id":"01a26ac1-0f81-7153-8d5c-48f377c3e0e2","seq":1,"event":{"type":"turn_started","turn":1}}
+{"session_id":"01a26ac1-0f81-7153-8d5c-48f377c3e0e2","seq":2,"event":{"type":"text_delta","text":"first answer"}}
+{"session_id":"01a26ac1-0f81-7153-8d5c-48f377c3e0e2","seq":3,"event":{"type":"step_finished","usage":{"input_tokens":1,"output_tokens":1,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}
+{"session_id":"01a26ac1-0f81-7153-8d5c-48f377c3e0e2","seq":4,"event":{"type":"turn_finished","turn":1,"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1,"cache_read_input_tokens":0,"cache_creation_input_tokens":0},"steps":1}}
+{"session_id":"01a26ac1-0f81-7153-8d5c-48f377c3e0e2","seq":5,"event":{"type":"turn_started","turn":2}}
+{"session_id":"01a26ac1-0f81-7153-8d5c-48f377c3e0e2","seq":6,"event":{"type":"text_delta","text":"second answer"}}
+...
+```
+
+İnsanlar için yazılan ilerleme satırları (araç çağrıları, token sayıları,
+yüklenen talimatlar, karşılama satırı ve `> ` istemi) yazdırılmaz; aynı
+bilgiler olaylarda vardır. Standart hata yalnızca hiçbir olayın taşımadığı
+hatalar için kullanılır; örneğin oturum açılmadan önce eksik API anahtarı ya da
+hatalı izin dosyası. Çıkış kodları ve Ctrl-C davranışı metin çıktısındakiyle
+aynıdır.
+
+JSON çıktısı, standart girdi terminal olsa bile hiçbir şey sormaz: onay
+gerektiren çağrı reddedilir ve modele, kullanıcının `--yes` ile yeniden
+çalıştırması gerektiği bildirilir. Bunu `approval_requested`,
+`approval_resolved` ve `denied` durumlu `tool_call_finished` olayları
+gösterir. Çağrılara `--yes` ile ya da yular'ın yapılandırma dizinindeki
+`permissions.toml` dosyasına yazılan izin kurallarıyla izin verilir.
 
 ### API anahtarı yerine ChatGPT aboneliği
 
