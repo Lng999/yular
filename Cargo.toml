@@ -35,6 +35,9 @@ getrandom = "0.4"
 jsonwebtoken = { version = "10.3", default-features = false, features = ["rust_crypto"] }
 # Unix only: lets the shell tool kill a timed-out command's whole process group.
 nix = { version = "0.32", default-features = false, features = ["signal"] }
+# Parses Markdown in model replies for the terminal interface. Only the parser
+# is needed: the HTML renderer and the command-line tool are left out.
+pulldown-cmark = { version = "0.13", default-features = false }
 # Read pasted OAuth codes without terminal echo on Unix and Windows.
 rpassword = "7.5"
 reqwest = { version = "0.13", features = ["form", "json", "stream"] }
@@ -64,6 +67,12 @@ tokio = { version = "1", features = [
 ] }
 # `CancellationToken`, which tells a running tool call to stop.
 tokio-util = "0.7"
+# Splits text into user-perceived characters, so the cursor and line wrapping
+# never cut an accented letter or an emoji in half.
+unicode-segmentation = "1.13"
+# How many terminal columns a piece of text takes (wide CJK, emoji, combining
+# marks), so the interface knows exactly how many rows it draws.
+unicode-width = "0.2"
 # Session ids: UUID version 7, which sort by creation time.
 uuid = { version = "1.18", features = ["v7"] }
 # Opens the user's browser on the ChatGPT sign-in page.
