@@ -3058,6 +3058,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "yular-mcp"
+version = "0.0.1"
+dependencies = [
+ "async-trait",
+ "futures",
+ "nix",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "toml",
+ "yular-protocol",
+ "yular-tools",
+]
+
+[[package]]
 name = "yular-permissions"
 version = "0.0.1"
 dependencies = [
