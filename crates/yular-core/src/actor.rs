@@ -299,6 +299,15 @@ impl Actor {
         let conflict = matches!(error, StoreError::Conflict { .. });
         // Normal writes are atomic, so our old history is still correct on
         // failure. Reload additionally handles another writer's conflict.
+        self.reload().await;
+        self.unavailable |= conflict;
+        crate::turn::error_info(yular_protocol::ErrorKind::Store, error.to_string())
+    }
+
+    /// Adopt the saved session as the in-memory snapshot. When the saved
+    /// state cannot be loaded or is invalid, further turns are refused rather
+    /// than run on a history that might differ from what is stored.
+    pub(crate) async fn reload(&mut self) {
         match self.store(|store, id| store.load_session(&id)).await {
             Ok(stored)
                 if stored.messages.is_empty() || validate_history(&stored.messages).is_ok() =>
@@ -310,8 +319,6 @@ impl Actor {
             }
             _ => self.unavailable = true,
         }
-        self.unavailable |= conflict;
-        crate::turn::error_info(yular_protocol::ErrorKind::Store, error.to_string())
     }
 }
 

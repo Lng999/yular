@@ -1,10 +1,17 @@
 //! Permission checks, approval settlement and cooperative tool execution.
 
+use std::panic::AssertUnwindSafe;
+
+use futures::FutureExt;
 use yular_permissions::{Request as PermissionRequest, Verdict};
 use yular_protocol::{ApprovalDecision, ApprovalRequest, Event, ToolResult, ToolStatus, ToolUse};
 use yular_tools::ToolContext;
 
-use crate::{actor::Actor, permissions, turn::result};
+use crate::{
+    actor::Actor,
+    permissions,
+    turn::{result, tool_crashed},
+};
 
 impl Actor {
     pub(crate) async fn tool_call(
@@ -33,7 +40,13 @@ impl Actor {
             cwd: self.record.cwd.clone(),
             cancel: self.control.cancel.clone(),
         };
-        let (access, access_info) = permissions::access(tool.access(&call.input, &context));
+        let access =
+            match std::panic::catch_unwind(AssertUnwindSafe(|| tool.access(&call.input, &context)))
+            {
+                Ok(access) => access,
+                Err(payload) => return tool_crashed(call, &*payload, false),
+            };
+        let (access, access_info) = permissions::access(access);
         // Engine checks resolve paths; perform this filesystem work off the
         // runtime while leaving command processing with the actor.
         let engine = self.engine.clone();
@@ -142,9 +155,15 @@ impl Actor {
         self.control.hub.emit(Event::ToolCallStarted {
             id: call.id.clone(),
         });
+        // A panicking tool becomes a failed call instead of unwinding the
+        // actor. The tool's future and its guards are still dropped normally,
+        // so cleanup such as killing a child process happens as usual.
         let output = self
             .control
-            .wait(tool.call(call.input.clone(), &context), false)
+            .wait(
+                AssertUnwindSafe(tool.call(call.input.clone(), &context)).catch_unwind(),
+                false,
+            )
             .await
             .expect("tool cleanup completes");
         if self.control.cancel.is_cancelled() {
@@ -154,15 +173,18 @@ impl Actor {
                 "The tool call was cancelled before it finished; its effects may be partial.",
             )
         } else {
-            result(
-                call,
-                if output.is_error {
-                    ToolStatus::Error
-                } else {
-                    ToolStatus::Ok
-                },
-                output.content,
-            )
+            match output {
+                Ok(output) => result(
+                    call,
+                    if output.is_error {
+                        ToolStatus::Error
+                    } else {
+                        ToolStatus::Ok
+                    },
+                    output.content,
+                ),
+                Err(payload) => tool_crashed(call, &*payload, true),
+            }
         }
     }
 }

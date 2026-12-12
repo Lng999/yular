@@ -20,6 +20,8 @@ pub enum Script {
     Fail(ProviderError),
     StallStart,
     StallStream,
+    /// Streams some text, then panics with this message on the next poll.
+    Panic(String),
 }
 
 pub struct FakeProvider {
@@ -75,6 +77,15 @@ impl Provider for FakeProvider {
             Script::StallStream => Ok(Box::pin(
                 futures::stream::iter([Ok(StreamEvent::TextDelta("partial".into()))])
                     .chain(futures::stream::pending()),
+            )),
+            Script::Panic(message) => Ok(Box::pin(
+                futures::stream::iter([Ok(StreamEvent::TextDelta("partial".into()))]).chain(
+                    futures::stream::poll_fn(
+                        move |_| -> std::task::Poll<Option<Result<StreamEvent, ProviderError>>> {
+                            panic!("{message}")
+                        },
+                    ),
+                ),
             )),
         }
     }
