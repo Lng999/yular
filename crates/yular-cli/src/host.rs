@@ -268,6 +268,7 @@ impl CliHost {
             max_output_tokens: MAX_OUTPUT_TOKENS,
             max_steps: self.setup.max_steps,
             allow_all: self.setup.allow_all,
+            retry: crate::setup::retry_policy(&self.setup.env),
             open,
         })
         .await

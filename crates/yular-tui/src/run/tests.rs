@@ -245,6 +245,7 @@ impl Host for FakeHost {
             max_output_tokens: 1000,
             max_steps: 5,
             allow_all: false,
+            retry: yular_core::RetryPolicy::disabled(),
             open,
         })
         .await

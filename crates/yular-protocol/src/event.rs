@@ -5,8 +5,12 @@ use serde_json::Value;
 
 use crate::{ApprovalDecision, SessionId, StopReason, ToolStatus, Usage};
 
-/// The first version of the command/event wire protocol.
-pub const PROTOCOL_VERSION: u32 = 1;
+/// The version of the command/event wire protocol.
+///
+/// Version 2 added [`Event::Retrying`]. Events have no catch-all variant, so
+/// a client built for version 1 cannot read that event; the version tells it
+/// so before the first one arrives.
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// An event and its identity within one actor's lifetime.
 ///
@@ -32,6 +36,9 @@ pub struct EventEnvelope {
 /// was denied, was not run, or was cancelled. `ToolCallStarted` is emitted
 /// only for calls that actually run. An invalid provider response (including
 /// duplicate tool ids) is rejected as a whole before accepting its calls.
+/// `Retrying` never ends a turn: the same turn goes on with another attempt
+/// of the model call, or ends with `TurnInterrupted` if it is interrupted
+/// while waiting, or with `TurnFailed` if the attempts run out.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
@@ -82,6 +89,25 @@ pub enum Event {
         /// The complete result content.
         content: String,
     },
+    /// A model call failed for a temporary reason (rate limit, overload,
+    /// network, a temporary server error) and will be made again after
+    /// `delay_ms`. Emitted before the wait starts.
+    ///
+    /// Only an attempt that failed before any `TextDelta`, `ReasoningDelta`
+    /// or tool request of its own was emitted is retried, so nothing a front
+    /// end has shown ever needs to be taken back. Retries belong to the same
+    /// step: they do not count as further steps.
+    Retrying {
+        /// The attempt that just failed, counting from 1; the next one is
+        /// `attempt + 1`.
+        attempt: u32,
+        /// The most attempts this call gets, the first included.
+        max_attempts: u32,
+        /// How long the core waits before the next attempt, in milliseconds.
+        delay_ms: u64,
+        /// Why the attempt failed.
+        error: ErrorInfo,
+    },
     /// A model response completed, before its content is processed or saved.
     StepFinished {
         /// Usage for this model call alone.
@@ -95,7 +121,8 @@ pub enum Event {
         stop_reason: StopReason,
         /// Usage summed over completed steps.
         usage: Usage,
-        /// Model calls attempted, including failed or interrupted calls.
+        /// Model calls attempted, including failed or interrupted calls. A
+        /// call that was retried counts once.
         steps: u32,
     },
     /// A turn failed.
@@ -331,6 +358,16 @@ mod tests {
                 status: ToolStatus::Denied,
                 content: "no".into(),
             },
+            Event::Retrying {
+                attempt: 1,
+                max_attempts: 5,
+                delay_ms: 1000,
+                error: ErrorInfo {
+                    kind: ErrorKind::Overloaded,
+                    message: "busy".into(),
+                    retry_after_ms: None,
+                },
+            },
             Event::StepFinished { usage },
             Event::TurnFinished {
                 turn: 1,
@@ -373,6 +410,34 @@ mod tests {
                 envelope
             );
         }
-        assert_eq!(PROTOCOL_VERSION, 1);
+        assert_eq!(PROTOCOL_VERSION, 2);
+    }
+
+    #[test]
+    fn a_retrying_event_has_a_stable_wire_shape() {
+        let event = Event::Retrying {
+            attempt: 2,
+            max_attempts: 5,
+            delay_ms: 2000,
+            error: ErrorInfo {
+                kind: ErrorKind::RateLimited,
+                message: "slow down".into(),
+                retry_after_ms: Some(2000),
+            },
+        };
+        assert_eq!(
+            serde_json::to_value(&event).unwrap(),
+            json!({
+                "type": "retrying",
+                "attempt": 2,
+                "max_attempts": 5,
+                "delay_ms": 2000,
+                "error": {
+                    "kind": {"type": "rate_limited"},
+                    "message": "slow down",
+                    "retry_after_ms": 2000,
+                },
+            })
+        );
     }
 }

@@ -224,6 +224,15 @@ fn short_id(id: &SessionId) -> &str {
 enum Phase {
     Thinking,
     Working,
+    /// A model call failed for a temporary reason; the core makes it again
+    /// at `until`. Once that time has passed the next attempt is under way,
+    /// which reads as thinking until its first delta arrives.
+    Retrying {
+        until: Instant,
+        /// The attempt that comes next, counting from 1.
+        attempt: u32,
+        max_attempts: u32,
+    },
 }
 
 /// A turn that was started and has not ended.
@@ -1301,6 +1310,31 @@ impl App {
                 };
                 self.entries.push(Entry::Tool(entry));
             }
+            Event::Retrying {
+                attempt,
+                max_attempts,
+                delay_ms,
+                error,
+            } => {
+                // The failed attempt streamed nothing (the core retries only
+                // those), so there is no partial reply to take back.
+                self.flush_reply();
+                let next = attempt.saturating_add(1);
+                let text = self.language.fill(
+                    Text::RetryNote,
+                    &[
+                        ("message", error.message.lines().next().unwrap_or("")),
+                        ("attempt", &next.to_string()),
+                        ("max", &max_attempts.to_string()),
+                    ],
+                );
+                self.note_text(text, Tone::Muted);
+                self.set_phase(Phase::Retrying {
+                    until: self.now + Duration::from_millis(delay_ms),
+                    attempt: next,
+                    max_attempts,
+                });
+            }
             Event::StepFinished { usage } => {
                 self.usage.add(&usage);
                 self.context = Some(total_input(&usage) + usage.output_tokens);
@@ -1748,9 +1782,36 @@ impl App {
         let language = self.language;
         let spin = view::spinner(self.now.saturating_duration_since(self.epoch));
         if let Some(turn) = &self.turn {
+            if let (
+                false,
+                Phase::Retrying {
+                    until,
+                    attempt,
+                    max_attempts,
+                },
+            ) = (turn.interrupting, turn.phase)
+            {
+                let left = until.saturating_duration_since(self.now);
+                if !left.is_zero() {
+                    // Rounded up, so the countdown never shows 0 while waiting.
+                    let seconds = left.as_millis().div_ceil(1000).to_string();
+                    let label = language.fill(Text::RetryingIn, &[("seconds", &seconds)]);
+                    let details = [
+                        language.fill(
+                            Text::RetryAttempt,
+                            &[
+                                ("attempt", &attempt.to_string()),
+                                ("max", &max_attempts.to_string()),
+                            ],
+                        ),
+                        language.text(Text::EscToInterrupt).to_owned(),
+                    ];
+                    return Some(view::status_line(spin, &label, &details, width, WARNING));
+                }
+            }
             let label = match (turn.interrupting, turn.phase) {
                 (true, _) => Text::Interrupting,
-                (false, Phase::Thinking) => Text::Thinking,
+                (false, Phase::Thinking | Phase::Retrying { .. }) => Text::Thinking,
                 (false, Phase::Working) => Text::Working,
             };
             let mut details = vec![view::elapsed(

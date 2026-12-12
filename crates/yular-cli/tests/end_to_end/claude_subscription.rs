@@ -23,6 +23,7 @@ fn command(server: &MockServer, config: &Path, cwd: &Path) -> tokio::process::Co
         .env("YULAR_TEST_DATA_DIR", config.join("data"))
         .env("YULAR_TEST_ANTHROPIC_OAUTH_BASE", server.uri())
         .env("YULAR_TEST_NO_BROWSER", "1")
+        .env("YULAR_TEST_RETRY_DELAY_MS", "0")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

@@ -384,23 +384,20 @@ async fn input_after_a_failed_turn_joins_the_pending_tool_results() {
         "type": "error",
         "error": { "type": "overloaded_error", "message": "Overloaded" },
     }));
-    let api = FakeApi::start(
-        Provider::Anthropic,
-        vec![
-            response(
-                message_start(10, 0, 0),
-                vec![tool_block(0, "toolu_read", "read", &read_arguments())],
-                message_end("tool_use", 5),
-            ),
-            overloaded,
-            response(
-                message_start(10, 0, 0),
-                vec![text_block(0, &["Done."])],
-                message_end("end_turn", 5),
-            ),
-        ],
-    )
-    .await;
+    // The first turn fails only once every attempt of its second call has
+    // been refused.
+    let mut script = vec![response(
+        message_start(10, 0, 0),
+        vec![tool_block(0, "toolu_read", "read", &read_arguments())],
+        message_end("tool_use", 5),
+    )];
+    script.extend(std::iter::repeat_n(overloaded, 5));
+    script.push(response(
+        message_start(10, 0, 0),
+        vec![text_block(0, &["Done."])],
+        message_end("end_turn", 5),
+    ));
+    let api = FakeApi::start(Provider::Anthropic, script).await;
     let project = Project::new();
 
     let run = run_yular(Invocation {
@@ -415,14 +412,25 @@ async fn input_after_a_failed_turn_joins_the_pending_tool_results() {
     // The last turn succeeded, so the session as a whole did.
     assert_success(&run);
     assert!(run.stderr.contains("overloaded"), "{}", run.stderr);
+    assert_eq!(
+        run.stderr.matches("retrying in 0s").count(),
+        4,
+        "{}",
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains("gave up after 5 attempts"),
+        "{}",
+        run.stderr
+    );
     assert_eq!(run.stdout, "Done.\n");
 
     let bodies = api.request_bodies().await;
-    assert_eq!(bodies.len(), 3);
-    assert_valid_history(&bodies[2]);
+    assert_eq!(bodies.len(), 7);
+    assert_valid_history(&bodies[6]);
     // The new input sits in the same user message as the tool result,
     // after it, as the API requires.
-    let messages = bodies[2]["messages"].as_array().unwrap();
+    let messages = bodies[6]["messages"].as_array().unwrap();
     assert_eq!(messages.len(), 3);
     let last = &messages[2]["content"];
     assert_eq!(last[0]["type"], "tool_result");
@@ -837,7 +845,7 @@ async fn json_output_is_a_session_header_then_every_event_in_order() {
     // No progress lines for people: the events say it all.
     assert_eq!(run.stderr, "");
     let (header, events) = json_lines(&run.stdout);
-    assert_eq!(header["protocol_version"], 1);
+    assert_eq!(header["protocol_version"], 2);
     assert_eq!(header["provider"], "anthropic");
     assert!(
         header["model"]
@@ -886,6 +894,89 @@ async fn json_output_is_a_session_header_then_every_event_in_order() {
     let text_run = run_one_shot(&text_api, &text_project, &["--yes"]).await;
     assert_success(&text_run);
     assert_eq!(text_by_step(&events), text_run.stdout);
+}
+
+#[tokio::test]
+async fn an_overloaded_provider_is_retried_with_a_progress_line_and_a_json_event() {
+    let overloaded = || {
+        ResponseTemplate::new(529).set_body_json(json!({
+            "type": "error",
+            "error": { "type": "overloaded_error", "message": "Overloaded" },
+        }))
+    };
+    let api = FakeApi::start(
+        Provider::Anthropic,
+        vec![overloaded(), simple_answer("Recovered.")],
+    )
+    .await;
+    let project = Project::new();
+    let run = run_yular(Invocation {
+        api: &api,
+        project: &project,
+        args: &["hello"],
+        stdin: None,
+        output: Output::Separate,
+    })
+    .await;
+    assert_success(&run);
+    assert_eq!(run.stdout, "Recovered.\n");
+    assert_eq!(
+        run.stderr,
+        "retrying in 0s (attempt 2 of 5): provider overloaded: Overloaded\n\
+         tokens: 1 input, 0 cached, 1 output\n"
+    );
+    assert_eq!(api.request_bodies().await.len(), 2);
+
+    let api = FakeApi::start(
+        Provider::Anthropic,
+        vec![overloaded(), simple_answer("Recovered.")],
+    )
+    .await;
+    let project = Project::new();
+    let run = run_yular(Invocation {
+        api: &api,
+        project: &project,
+        args: &["--json", "hello"],
+        stdin: None,
+        output: Output::Separate,
+    })
+    .await;
+    assert_success(&run);
+    assert_eq!(run.stderr, "");
+    let (header, events) = json_lines(&run.stdout);
+    assert_eq!(header["protocol_version"], 2);
+    let kinds: Vec<_> = events
+        .iter()
+        .map(|envelope| serde_json::to_value(&envelope.event).unwrap()["type"].clone())
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "turn_started",
+            "retrying",
+            "text_delta",
+            "step_finished",
+            "turn_finished"
+        ]
+    );
+    assert_eq!(
+        serde_json::to_value(&events[1].event).unwrap(),
+        json!({
+            "type": "retrying",
+            "attempt": 1,
+            "max_attempts": 5,
+            "delay_ms": 0,
+            "error": {
+                "kind": { "type": "overloaded" },
+                "message": "provider overloaded: Overloaded",
+                "retry_after_ms": null,
+            },
+        })
+    );
+    assert!(matches!(
+        events.last().unwrap().event,
+        Event::TurnFinished { steps: 1, .. }
+    ));
 }
 
 #[tokio::test]

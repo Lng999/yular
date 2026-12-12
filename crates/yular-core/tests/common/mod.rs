@@ -9,7 +9,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
-use yular_core::{OpenMode, SessionHandle, SessionSetup, YularDirs, start_session};
+use yular_core::{OpenMode, RetryPolicy, SessionHandle, SessionSetup, YularDirs, start_session};
 use yular_protocol::*;
 use yular_providers::{Completion, EventStream, Provider, ProviderError, Request, StreamEvent};
 use yular_store::{MemoryStore, SessionStore};
@@ -252,6 +252,9 @@ impl Fixture {
             max_output_tokens: 100,
             max_steps: 5,
             allow_all: false,
+            // Most tests script one failure per call; the retry tests set
+            // their own policy.
+            retry: RetryPolicy::disabled(),
             open,
         }
     }

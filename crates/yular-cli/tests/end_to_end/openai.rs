@@ -315,28 +315,66 @@ async fn text_and_progress_lines_come_out_in_order() {
 }
 
 #[tokio::test]
-async fn input_after_a_failed_turn_joins_the_pending_tool_results() {
-    let overloaded = ResponseTemplate::new(503).set_body_json(json!({
+async fn an_unavailable_provider_is_retried_and_the_turn_succeeds() {
+    let unavailable = ResponseTemplate::new(503).set_body_json(json!({
         "error": { "message": "The server is overloaded.", "type": "server_error",
                    "param": null, "code": null }
     }));
     let api = FakeApi::start(
         Provider::OpenAi,
         vec![
-            sse_response(&[completed(
-                vec![function_call_item("call_read", "read", &read_arguments())],
-                10,
-                0,
-                5,
-            )]),
-            overloaded,
+            unavailable,
             sse_response(&[
-                text_delta("Done."),
-                completed(vec![message_item("Done.")], 10, 0, 5),
+                text_delta("Recovered."),
+                completed(vec![message_item("Recovered.")], 10, 0, 5),
             ]),
         ],
     )
     .await;
+    let project = Project::new();
+    let run = run_yular(Invocation {
+        api: &api,
+        project: &project,
+        args: &["hello"],
+        stdin: None,
+        output: Output::Separate,
+    })
+    .await;
+    assert_success(&run);
+    assert_eq!(run.stdout, "Recovered.\n");
+    assert!(
+        run.stderr.starts_with(
+            "retrying in 0s (attempt 2 of 5): provider overloaded: The server is overloaded.\n"
+        ),
+        "{}",
+        run.stderr
+    );
+    assert_eq!(run.stderr.matches("retrying").count(), 1, "{}", run.stderr);
+    let bodies = api.request_bodies().await;
+    assert_eq!(bodies.len(), 2);
+    assert_eq!(bodies[0], bodies[1]);
+}
+
+#[tokio::test]
+async fn input_after_a_failed_turn_joins_the_pending_tool_results() {
+    let overloaded = ResponseTemplate::new(503).set_body_json(json!({
+        "error": { "message": "The server is overloaded.", "type": "server_error",
+                   "param": null, "code": null }
+    }));
+    // The first turn fails only once every attempt of its second call has
+    // been refused.
+    let mut script = vec![sse_response(&[completed(
+        vec![function_call_item("call_read", "read", &read_arguments())],
+        10,
+        0,
+        5,
+    )])];
+    script.extend(std::iter::repeat_n(overloaded, 5));
+    script.push(sse_response(&[
+        text_delta("Done."),
+        completed(vec![message_item("Done.")], 10, 0, 5),
+    ]));
+    let api = FakeApi::start(Provider::OpenAi, script).await;
     let project = Project::new();
 
     let run = run_yular(Invocation {
@@ -350,12 +388,18 @@ async fn input_after_a_failed_turn_joins_the_pending_tool_results() {
 
     assert_success(&run);
     assert!(run.stderr.contains("overloaded"), "{}", run.stderr);
+    assert_eq!(
+        run.stderr.matches("retrying in 0s").count(),
+        4,
+        "{}",
+        run.stderr
+    );
     assert_eq!(run.stdout, "Done.\n");
 
     let bodies = api.request_bodies().await;
-    assert_eq!(bodies.len(), 3);
-    assert_valid_input(&bodies[2]);
-    let input = bodies[2]["input"].as_array().unwrap();
+    assert_eq!(bodies.len(), 7);
+    assert_valid_input(&bodies[6]);
+    let input = bodies[6]["input"].as_array().unwrap();
     assert_eq!(input.len(), 4);
     assert_eq!(input[1]["type"], "function_call");
     assert_eq!(input[2]["type"], "function_call_output");

@@ -741,6 +741,86 @@ fn esc_and_ctrl_c_interrupt_a_running_turn_once() {
     );
 }
 
+fn retrying(attempt: u32, delay_ms: u64) -> Event {
+    Event::Retrying {
+        attempt,
+        max_attempts: 5,
+        delay_ms,
+        error: ErrorInfo {
+            kind: ErrorKind::Overloaded,
+            message: "provider overloaded: Overloaded\nmore detail".into(),
+            retry_after_ms: None,
+        },
+    }
+}
+
+#[test]
+fn a_retry_counts_down_in_the_status_line_and_leaves_a_muted_note() {
+    let mut harness = Harness::session();
+    harness.start_turn("hello");
+    harness.event(retrying(1, 2_000));
+    let live = harness.live_text();
+    assert!(live.contains("Retrying in 2s…"), "{live}");
+    assert!(live.contains("attempt 2/5"), "{live}");
+    assert!(live.contains("esc to interrupt"), "{live}");
+    let committed = harness.committed_text();
+    assert!(
+        committed.contains(
+            "Temporary error: provider overloaded: Overloaded — retrying (attempt 2 of 5)"
+        ),
+        "{committed}"
+    );
+    assert!(!committed.contains("more detail"), "{committed}");
+
+    harness.advance(Duration::from_millis(1_200));
+    assert!(harness.live_text().contains("Retrying in 1s…"));
+    // Once the wait is over the next attempt is running.
+    harness.advance(Duration::from_secs(1));
+    let live = harness.live_text();
+    assert!(live.contains("Thinking…"), "{live}");
+    assert!(!live.contains("Retrying"), "{live}");
+
+    // A second retry, then the answer streams normally.
+    harness.event(retrying(2, 4_000));
+    assert!(harness.live_text().contains("attempt 3/5"));
+    harness.event(Event::TextDelta { text: "Hi".into() });
+    let live = harness.live_text();
+    assert!(live.contains("Working…"), "{live}");
+    assert!(!live.contains("Retrying"), "{live}");
+    harness.finish_turn();
+    assert!(!harness.app.is_busy());
+}
+
+#[test]
+fn a_retry_wait_can_be_interrupted_with_esc() {
+    let mut harness = Harness::session();
+    harness.start_turn("hello");
+    harness.event(retrying(1, 8_000));
+    assert_eq!(harness.key(esc()), [Effect::Send(Command::Interrupt)]);
+    let live = harness.live_text();
+    assert!(live.contains("Interrupting…"), "{live}");
+    assert!(!live.contains("Retrying"), "{live}");
+}
+
+#[test]
+fn a_retry_is_shown_in_turkish_too() {
+    let mut harness = Harness::with(StartupView {
+        language: Language::Tr,
+        ..startup(Ok(view(1)))
+    });
+    harness.start_turn("merhaba");
+    harness.event(retrying(1, 1_000));
+    let live = harness.live_text();
+    assert!(live.contains("1 sn sonra yeniden denenecek…"), "{live}");
+    assert!(live.contains("deneme 2/5"), "{live}");
+    assert!(live.contains("kesmek için esc"), "{live}");
+    assert!(
+        harness.committed_text().contains(
+            "Geçici hata: provider overloaded: Overloaded — yeniden denenecek (deneme 2/5)"
+        )
+    );
+}
+
 #[test]
 fn ctrl_c_clears_the_input_before_anything_else() {
     let mut harness = Harness::session();

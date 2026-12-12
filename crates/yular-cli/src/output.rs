@@ -218,6 +218,17 @@ impl Printer {
             | Event::TurnInterrupted { usage, .. } => self.line(&text::turn_usage(&usage)),
             Event::Warning { message } => self.line(&text::warning(&message)),
             Event::CommandRejected { reason } => self.line(&text::rejected(&reason)),
+            Event::Retrying {
+                attempt,
+                max_attempts,
+                delay_ms,
+                error,
+            } => self.line(&text::retrying(
+                attempt,
+                max_attempts,
+                delay_ms,
+                &error.message,
+            )),
             _ => {}
         }
     }
@@ -433,6 +444,35 @@ mod tests {
             assert_eq!(line.seq, seq);
             assert_eq!(line.event, event);
         }
+    }
+
+    #[test]
+    fn a_retry_is_one_progress_line_after_the_text_before_it() {
+        let capture = Capture::default();
+        let printer = capture.printer();
+        printer.event(Event::TextDelta {
+            text: "Reading".into(),
+        });
+        printer.event(Event::Retrying {
+            attempt: 1,
+            max_attempts: 5,
+            delay_ms: 1000,
+            error: yular_protocol::ErrorInfo {
+                kind: yular_protocol::ErrorKind::Overloaded,
+                message: "provider overloaded: Overloaded".into(),
+                retry_after_ms: None,
+            },
+        });
+        assert_eq!(
+            capture.writes(),
+            vec![
+                ("out", "Reading\n".to_owned()),
+                (
+                    "err",
+                    "retrying in 1s (attempt 2 of 5): provider overloaded: Overloaded\n".to_owned()
+                ),
+            ]
+        );
     }
 
     #[test]

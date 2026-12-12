@@ -85,7 +85,8 @@ pub trait Provider: Send + Sync {
 /// Why a model call failed.
 ///
 /// The variants are the distinctions the core needs to decide what to do next:
-/// tell the user to fix something, or (in a later stage) wait and retry.
+/// tell the user to fix something, or wait and retry (see
+/// [`ProviderError::is_retryable`]).
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum ProviderError {
     /// The credentials are missing, wrong, or not allowed to use the model.
@@ -121,6 +122,47 @@ pub enum ProviderError {
     /// The provider's response did not have the expected shape.
     #[error("malformed response from provider: {0}")]
     Protocol(String),
+}
+
+/// The HTTP statuses that mean the provider could not serve the request
+/// right now, not that the request is wrong: an internal error (500), a
+/// gateway that could not reach the model (502, 504), "temporarily
+/// unavailable" (503) and Anthropic's own "overloaded" (529).
+const TEMPORARY_STATUSES: [u16; 5] = [500, 502, 503, 504, 529];
+
+impl ProviderError {
+    /// Whether sending the same request again a little later can succeed.
+    ///
+    /// True for rate limits, overload, network failures (timeouts included)
+    /// and the temporary server statuses 500, 502, 503, 504 and 529. The
+    /// providers sort those statuses into different variants (Anthropic
+    /// reports 502 and 504 as [`ProviderError::Api`], OpenAI as
+    /// [`ProviderError::Overloaded`]; a stream's `server_error` or
+    /// `api_error` arrives as `Api` with status 500), so the decision looks
+    /// at the status rather than the variant and comes out the same for
+    /// every provider. Rejected credentials, a rejected request, a response
+    /// yular cannot read and any other status fail the same way every time,
+    /// so they are never retried.
+    pub fn is_retryable(&self) -> bool {
+        match self {
+            ProviderError::RateLimited { .. }
+            | ProviderError::Overloaded(_)
+            | ProviderError::Network(_) => true,
+            ProviderError::Api { status, .. } => TEMPORARY_STATUSES.contains(status),
+            ProviderError::Auth(_)
+            | ProviderError::InvalidRequest(_)
+            | ProviderError::Protocol(_) => false,
+        }
+    }
+
+    /// How long the provider asked to wait before the next request, if it
+    /// said (a `retry-after` header on a rate-limit response).
+    pub fn retry_after(&self) -> Option<Duration> {
+        match self {
+            ProviderError::RateLimited { retry_after, .. } => *retry_after,
+            _ => None,
+        }
+    }
 }
 
 /// How long a model call may wait on the network before it fails.

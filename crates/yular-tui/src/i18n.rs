@@ -176,6 +176,8 @@ catalog! {
     OpeningSession { en: "Opening the session…", tr: "Oturum açılıyor…" }
     LoadingSessions { en: "Loading sessions…", tr: "Oturumlar yükleniyor…" }
     Queued { en: "queued", tr: "sırada" }
+    RetryingIn { en: "Retrying in {seconds}s…", tr: "{seconds} sn sonra yeniden denenecek…" }
+    RetryAttempt { en: "attempt {attempt}/{max}", tr: "deneme {attempt}/{max}" }
 
     // --- Hint line -----------------------------------------------------------
     HintIdle {
@@ -204,6 +206,10 @@ catalog! {
     ErrorLine { en: "Error: {message}", tr: "Hata: {message}" }
     WarningLine { en: "Warning: {message}", tr: "Uyarı: {message}" }
     RejectedLine { en: "Not accepted: {reason}", tr: "Kabul edilmedi: {reason}" }
+    RetryNote {
+        en: "Temporary error: {message} — retrying (attempt {attempt} of {max})",
+        tr: "Geçici hata: {message} — yeniden denenecek (deneme {attempt}/{max})"
+    }
     HintAuth { en: "Sign in again with /login.", tr: "/login ile yeniden giriş yapın." }
     HintRateLimitedAfter {
         en: "The provider is limiting requests; try again in {seconds}s.",

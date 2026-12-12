@@ -18,6 +18,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use yular_protocol::{HistoryError, SessionId};
 use yular_providers::Provider;
@@ -64,8 +65,74 @@ pub struct SessionSetup {
     pub max_steps: u32,
     /// Allow calls without asking, except protected paths and deny rules.
     pub allow_all: bool,
+    /// How model calls that fail for a temporary reason are retried.
+    pub retry: RetryPolicy,
     /// Create or resume a session.
     pub open: OpenMode,
+}
+
+/// How a model call that failed for a temporary reason is made again.
+///
+/// Rate limits, overload, network failures and the provider's temporary 5xx
+/// statuses ([`yular_providers::ProviderError::is_retryable`]) usually pass
+/// within seconds, so ending the turn at once would make the user repeat
+/// work by hand. Every wait is announced with `Event::Retrying` and can be
+/// interrupted. Only a call that failed before any of its text or reasoning
+/// reached the front ends is made again: front ends cannot take back text
+/// they have shown, so a stream that breaks halfway still ends the turn.
+/// Retries are part of one model call and do not count against
+/// [`SessionSetup::max_steps`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetryPolicy {
+    /// The most attempts of one model call, the first included. `1` turns
+    /// retrying off.
+    pub max_attempts: u32,
+    /// The wait before the first retry. It doubles for every further one, up
+    /// to [`RetryPolicy::max_delay`], plus up to a tenth on top so that many
+    /// clients failing together do not all come back at the same moment.
+    pub base_delay: Duration,
+    /// The longest wait that doubling may reach.
+    pub max_delay: Duration,
+    /// The longest wait a provider may ask for (`retry-after`). A longer one
+    /// is not waited for: the turn fails at once with the provider's delay
+    /// in the error, rather than leaving the user waiting silently.
+    pub max_retry_after: Duration,
+}
+
+impl RetryPolicy {
+    /// The default [`RetryPolicy::max_attempts`]: the first attempt and four
+    /// retries, about 15 seconds of waiting in total, which outlasts the
+    /// short overload spikes providers report without stalling a turn for
+    /// minutes.
+    pub const DEFAULT_MAX_ATTEMPTS: u32 = 5;
+    /// The default [`RetryPolicy::base_delay`]; the waits are then about 1,
+    /// 2, 4 and 8 seconds.
+    pub const DEFAULT_BASE_DELAY: Duration = Duration::from_secs(1);
+    /// The default [`RetryPolicy::max_delay`].
+    pub const DEFAULT_MAX_DELAY: Duration = Duration::from_secs(30);
+    /// The default [`RetryPolicy::max_retry_after`].
+    pub const DEFAULT_MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
+
+    /// A policy that never retries: every failure ends the turn at once.
+    pub const fn disabled() -> Self {
+        Self {
+            max_attempts: 1,
+            ..Self::DEFAULT
+        }
+    }
+
+    const DEFAULT: Self = Self {
+        max_attempts: Self::DEFAULT_MAX_ATTEMPTS,
+        base_delay: Self::DEFAULT_BASE_DELAY,
+        max_delay: Self::DEFAULT_MAX_DELAY,
+        max_retry_after: Self::DEFAULT_MAX_RETRY_AFTER,
+    };
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
 }
 
 /// Which history to open.

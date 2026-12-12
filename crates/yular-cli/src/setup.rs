@@ -42,15 +42,19 @@ pub mod test_overrides {
     pub const ANTHROPIC_OAUTH_BASE: &str = "YULAR_TEST_ANTHROPIC_OAUTH_BASE";
     /// When set, `yular login` does not open a browser.
     pub const NO_BROWSER: &str = "YULAR_TEST_NO_BROWSER";
+    /// Replaces the first wait before retrying a failed model call, in
+    /// milliseconds, so tests of temporary errors do not wait for seconds.
+    pub const RETRY_DELAY_MS: &str = "YULAR_TEST_RETRY_DELAY_MS";
 
     /// All of them.
-    pub const ALL: [&str; 6] = [
+    pub const ALL: [&str; 7] = [
         CONFIG_DIR,
         DATA_DIR,
         ANTHROPIC_OAUTH_BASE,
         OPENAI_ISSUER,
         OPENAI_API_BASE,
         NO_BROWSER,
+        RETRY_DELAY_MS,
     ];
 }
 
@@ -207,6 +211,26 @@ impl StoredSubscription {
             Err(error) => Self::Unreadable(text::subscription_store_error(&error)),
         }
     }
+}
+
+/// How model calls are retried: the core's defaults, except that the
+/// end-to-end tests of a debug build shorten the waits.
+pub fn retry_policy(env: &Environment) -> yular_core::RetryPolicy {
+    #[cfg(debug_assertions)]
+    if let Some(millis) = env
+        .get(test_overrides::RETRY_DELAY_MS)
+        .and_then(|value| value.parse::<u64>().ok())
+    {
+        let delay = std::time::Duration::from_millis(millis);
+        return yular_core::RetryPolicy {
+            base_delay: delay,
+            max_delay: delay,
+            ..yular_core::RetryPolicy::default()
+        };
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = env;
+    yular_core::RetryPolicy::default()
 }
 
 /// Whether `yular login` should open the browser. Always, except in the
@@ -852,6 +876,24 @@ mod tests {
                 .credentials_path()
                 .ends_with(Path::new("yular").join("credentials.json"))
         );
+    }
+
+    #[test]
+    fn retries_use_the_core_defaults_unless_a_debug_test_shortens_the_wait() {
+        let env = Environment::from_pairs(&[]);
+        assert_eq!(retry_policy(&env), yular_core::RetryPolicy::default());
+        let env = Environment::from_pairs(&[("YULAR_TEST_RETRY_DELAY_MS", "0")]);
+        let policy = retry_policy(&env);
+        assert_eq!(
+            policy.max_attempts,
+            yular_core::RetryPolicy::DEFAULT_MAX_ATTEMPTS
+        );
+        if cfg!(debug_assertions) {
+            assert_eq!(policy.base_delay, std::time::Duration::ZERO);
+            assert_eq!(policy.max_delay, std::time::Duration::ZERO);
+        } else {
+            assert_eq!(policy, yular_core::RetryPolicy::default());
+        }
     }
 
     #[test]

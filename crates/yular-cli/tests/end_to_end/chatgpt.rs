@@ -35,6 +35,7 @@ fn yular(mock: &MockSignIn, config_dir: &Path, cwd: &Path) -> tokio::process::Co
         .env("YULAR_TEST_OPENAI_ISSUER", mock.issuer())
         .env("YULAR_TEST_OPENAI_API_BASE", mock.api_base())
         .env("YULAR_TEST_NO_BROWSER", "1")
+        .env("YULAR_TEST_RETRY_DELAY_MS", "0")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

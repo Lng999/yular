@@ -449,6 +449,7 @@ mod turn_tests {
             max_output_tokens: 100,
             max_steps: 5,
             allow_all: true,
+            retry: yular_core::RetryPolicy::disabled(),
             open: OpenMode::New,
         })
         .await

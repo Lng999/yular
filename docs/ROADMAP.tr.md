@@ -57,8 +57,12 @@ aşama başlamaz.
 - **4. aşamaya başlandı (12.12.2026 itibarıyla).** Şimdiye kadar yapılanlar:
   iki istek yolunda da Anthropic prompt cache kesme noktaları (canlı hizmette
   önbellek isabeti doğrulanmadı); tüm model istemcilerinde bağlantı (30 sn) ve
-  boşta kalma (5 dk) zaman aşımı. Sürüyor: panik yalıtımı ve `read` aracına
-  toplam boyut sınırı. Yapılmayanlar: geçici hatalarda yeniden deneme, bağlam
+  boşta kalma (5 dk) zaman aşımı; bir model çağrısı çıktısından hiçbir şey
+  gösterilmeden geçici bir nedenle (istek sınırı, aşırı yük, ağ, geçici 5xx)
+  başarısız olduğunda kesilebilir, üstel geri çekilmeli yeniden deneme; yeni
+  `retrying` protokol olayıyla duyuruluyor (protokol sürümü 2; yalnız sahte
+  sunuculara karşı sınandı). Sürüyor: panik yalıtımı ve `read` aracına
+  toplam boyut sınırı. Yapılmayanlar: bağlam
   sıkıştırma (bugün bağlamı taşan oturum kilitleniyor), canlı maliyet göstergesi,
   arka plan süreçleri, sandbox ve MCP istemcisi.
 

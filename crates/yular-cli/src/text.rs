@@ -524,6 +524,38 @@ pub fn turn_usage(usage: &Usage) -> String {
     )
 }
 
+/// The longest error shown in a retry line; the whole error comes with the
+/// turn's failure if the retries do not help.
+const MAX_RETRY_ERROR_CHARS: usize = 160;
+
+/// The progress line shown before a failed model call is made again.
+///
+/// `attempt` is the attempt that failed, as the `retrying` event counts it;
+/// the line names the attempt that comes next, such as "retrying in 2s
+/// (attempt 3 of 5)", because that is the one the user is waiting for.
+pub fn retrying(attempt: u32, max_attempts: u32, delay_ms: u64, error: &str) -> String {
+    let first_line = error.lines().next().unwrap_or("").trim();
+    let mut short: String = first_line.chars().take(MAX_RETRY_ERROR_CHARS).collect();
+    if short.len() < error.trim().len() {
+        short.push('…');
+    }
+    format!(
+        "retrying in {} (attempt {} of {max_attempts}): {short}",
+        short_delay(delay_ms),
+        attempt.saturating_add(1)
+    )
+}
+
+/// A wait of a few seconds as a short, exact-enough figure: `2s`, `1.5s`,
+/// `17s`.
+fn short_delay(millis: u64) -> String {
+    if millis % 1000 == 0 || millis >= 10_000 {
+        format!("{}s", (millis + 500) / 1000)
+    } else {
+        format!("{:.1}s", millis as f64 / 1000.0)
+    }
+}
+
 // --- Approval ----------------------------------------------------------------
 
 /// The question asked before a tool call that changes something.
@@ -921,6 +953,27 @@ mod tests {
             turn_usage(&usage),
             "tokens: 150 input, 3000 cached, 20 output"
         );
+    }
+
+    #[test]
+    fn the_retry_line_names_the_wait_the_next_attempt_and_the_error() {
+        assert_eq!(
+            retrying(1, 5, 2000, "provider overloaded: Overloaded"),
+            "retrying in 2s (attempt 2 of 5): provider overloaded: Overloaded"
+        );
+        assert_eq!(
+            retrying(3, 5, 4400, "x"),
+            "retrying in 4.4s (attempt 4 of 5): x"
+        );
+        assert_eq!(
+            retrying(4, 5, 17_600, "x"),
+            "retrying in 18s (attempt 5 of 5): x"
+        );
+        assert_eq!(retrying(1, 5, 0, "x"), "retrying in 0s (attempt 2 of 5): x");
+        let long = format!("{}\nsecond line", "e".repeat(300));
+        let line = retrying(1, 5, 1000, &long);
+        assert!(line.ends_with(&format!("{}…", "e".repeat(160))), "{line}");
+        assert!(!line.contains("second line"));
     }
 
     #[test]

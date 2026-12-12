@@ -309,6 +309,31 @@ Ctrl-C at an idle prompt exits. (This describes line mode; in the
 turn, and Ctrl+C at an empty idle prompt must be pressed twice.) A forced exit cannot guarantee that a running tool has finished cleanup. The CLI prints
 usage after successful, failed and interrupted turns.
 
+### Temporary errors
+
+When a model call fails for a reason that usually passes on its own (a rate
+limit with HTTP 429; an overloaded or temporarily unavailable provider with
+HTTP 500, 502, 503, 504 or 529; a broken connection or a network timeout),
+yular waits and makes the same call again, up to 5 attempts in all. The waits double from
+about one second (1, 2, 4 and 8 seconds, plus up to a tenth more so that
+clients do not all come back at once; never more than 30 seconds). When the
+provider says how long to wait (`retry-after`), that wait is used instead; if
+it asks for more than 60 seconds, yular does not wait and the turn fails with
+the requested delay in its message. Every wait is announced: line mode prints
+`retrying in 2s (attempt 3 of 5): <error>` on standard error, the interactive
+interface counts down in its status line and leaves a dim note in the
+transcript, and `--json` emits a `retrying` event. Ctrl-C (or Esc in the
+interactive interface) during a wait interrupts the turn as usual. Retries are
+part of one model call and do not count against `--max-steps`.
+
+Only a call that failed before any of its text or reasoning was shown is
+retried. If a connection breaks in the middle of an answer, the turn fails as
+before and the partial answer is discarded, because text already on the
+screen cannot be taken back. Rejected credentials (401, 403), an invalid
+request (400, 404, 413, 422, a context that is too long) and a response yular
+cannot read are never retried. When every attempt fails, the turn fails with
+the last error and says how many attempts were made.
+
 ### JSON output for scripts
 
 With `--json`, standard output carries one JSON object per line instead of
@@ -318,22 +343,33 @@ every line of standard input is one prompt. It cannot be combined with the
 commands.
 
 The first line describes the session: `type` is `"session"`, then
-`protocol_version`, `session_id`, `provider`, `model`, `cwd`, `resumed`,
-`message_count` and `warnings` (setup warnings, otherwise an empty list). It
-is written once per run. Every following line is one event of the session
-protocol, unchanged: `session_id`, `seq` (from 1, increasing by exactly 1) and
-`event`, whose `type` is one of `turn_started`, `text_delta`,
+`protocol_version` (now `2`), `session_id`, `provider`, `model`, `cwd`,
+`resumed`, `message_count` and `warnings` (setup warnings, otherwise an empty
+list). It is written once per run. Every following line is one event of the
+session protocol, unchanged: `session_id`, `seq` (from 1, increasing by
+exactly 1) and `event`, whose `type` is one of `turn_started`, `text_delta`,
 `reasoning_delta`, `tool_call_requested`, `approval_requested`,
-`approval_resolved`, `tool_call_started`, `tool_call_finished`,
+`approval_resolved`, `tool_call_started`, `tool_call_finished`, `retrying`,
 `step_finished`, `turn_finished`, `turn_failed`, `turn_interrupted`,
 `command_rejected` and `warning`. No event is left out. A turn ends with
-`turn_finished`, `turn_failed` or `turn_interrupted`.
+`turn_finished`, `turn_failed` or `turn_interrupted`; `retrying` never ends
+one.
+
+Version 2 of the protocol added `retrying`, sent before each wait described in
+[Temporary errors](#temporary-errors): `attempt` is the attempt that just
+failed (from 1), `max_attempts` the most the call gets, `delay_ms` the wait
+before the next one and `error` why it failed, in the same shape as the error
+of `turn_failed`:
+
+```
+{"session_id":"01a26ac1-0f81-7153-8d5c-48f377c3e0e2","seq":2,"event":{"type":"retrying","attempt":1,"max_attempts":5,"delay_ms":1042,"error":{"kind":{"type":"overloaded"},"message":"provider overloaded: Overloaded","retry_after_ms":null}}}
+```
 
 A run with two prompts on standard input, from the end-to-end tests (`cwd`
 shortened):
 
 ```
-{"type":"session","protocol_version":1,"session_id":"01a26ac1-0f81-7153-8d5c-48f377c3e0e2","provider":"anthropic","model":"claude-opus-5-5","cwd":"/home/me/project","resumed":false,"message_count":0,"warnings":[]}
+{"type":"session","protocol_version":2,"session_id":"01a26ac1-0f81-7153-8d5c-48f377c3e0e2","provider":"anthropic","model":"claude-opus-5-5","cwd":"/home/me/project","resumed":false,"message_count":0,"warnings":[]}
 {"session_id":"01a26ac1-0f81-7153-8d5c-48f377c3e0e2","seq":1,"event":{"type":"turn_started","turn":1}}
 {"session_id":"01a26ac1-0f81-7153-8d5c-48f377c3e0e2","seq":2,"event":{"type":"text_delta","text":"first answer"}}
 {"session_id":"01a26ac1-0f81-7153-8d5c-48f377c3e0e2","seq":3,"event":{"type":"step_finished","usage":{"input_tokens":1,"output_tokens":1,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}

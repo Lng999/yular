@@ -315,6 +315,32 @@ girdi boşken Ctrl+C'ye iki kez basmak gerekir.)
 Zorla çıkış, çalışan aracın temizliği bitirdiğini garanti edemez. Başarılı,
 başarısız ve kesilmiş turların hepsinde kullanım özeti yazdırılır.
 
+### Geçici hatalar
+
+Bir model çağrısı genellikle kendiliğinden geçen bir nedenle başarısız olursa
+(HTTP 429 ile istek sınırı; HTTP 500, 502, 503, 504 ya da 529 ile aşırı yüklü
+ya da geçici olarak hizmet veremeyen sağlayıcı; kopan bağlantı ya da ağ zaman
+aşımı) yular bekleyip aynı çağrıyı yeniden yapar; toplamda en çok 5 deneme.
+Beklemeler yaklaşık bir saniyeden başlayıp ikiye katlanır (1, 2, 4 ve 8
+saniye; istemciler aynı anda geri dönmesin diye en fazla onda biri kadar
+ekleme; hiçbir zaman 30 saniyeden uzun değil). Sağlayıcı ne kadar
+beklenmesini istediğini söylerse (`retry-after`) onun yerine o süre kullanılır;
+60 saniyeden uzun bir bekleme isterse yular beklemez ve tur, istenen süreyi
+mesajında belirterek başarısız olur. Her bekleme duyurulur: satır kipi
+standart hataya `retrying in 2s (attempt 3 of 5): <hata>` yazar, etkileşimli
+arayüz durum satırında geri sayım gösterir ve dökümde soluk bir not bırakır,
+`--json` ise bir `retrying` olayı gönderir. Bekleme sırasında Ctrl-C (ya da
+etkileşimli arayüzde Esc) turu her zamanki gibi keser. Yeniden denemeler tek
+bir model çağrısının parçasıdır ve `--max-steps` sınırından düşmez.
+
+Yalnız, metninden ya da akıl yürütmesinden hiçbir şey gösterilmeden başarısız
+olan çağrı yeniden denenir. Bağlantı bir yanıtın ortasında koparsa tur eskisi
+gibi başarısız olur ve yarım yanıt atılır, çünkü ekrana yazılmış metin geri
+alınamaz. Reddedilen kimlik bilgileri (401, 403), geçersiz istek (400, 404,
+413, 422, fazla uzun bağlam) ve yular'ın okuyamadığı yanıtlar hiçbir zaman
+yeniden denenmez. Tüm denemeler başarısız olursa tur son hatayla biter ve kaç
+deneme yapıldığını söyler.
+
 ### Betikler için JSON çıktısı
 
 `--json` verildiğinde standart çıktıya metin yerine satır başına bir JSON
@@ -324,22 +350,34 @@ girdinin her satırı bir istem olacak şekilde çalışır. Komutlarla birlikte
 kullanılamaz.
 
 İlk satır oturumu tanıtır: `type` değeri `"session"`, ardından
-`protocol_version`, `session_id`, `provider`, `model`, `cwd`, `resumed`,
-`message_count` ve `warnings` (kurulum uyarıları, yoksa boş liste). Bu satır
-her çalıştırmada bir kez yazılır. Sonraki her satır, oturum protokolünün bir
-olayıdır ve olduğu gibi aktarılır: `session_id`, `seq` (1'den başlar, her
-olayda tam 1 artar) ve `event`. `event` içindeki `type` şunlardan biridir:
-`turn_started`, `text_delta`, `reasoning_delta`, `tool_call_requested`,
-`approval_requested`, `approval_resolved`, `tool_call_started`,
-`tool_call_finished`, `step_finished`, `turn_finished`, `turn_failed`,
-`turn_interrupted`, `command_rejected` ve `warning`. Hiçbir olay atlanmaz. Bir
-tur `turn_finished`, `turn_failed` ya da `turn_interrupted` ile biter.
+`protocol_version` (şu an `2`), `session_id`, `provider`, `model`, `cwd`,
+`resumed`, `message_count` ve `warnings` (kurulum uyarıları, yoksa boş liste).
+Bu satır her çalıştırmada bir kez yazılır. Sonraki her satır, oturum
+protokolünün bir olayıdır ve olduğu gibi aktarılır: `session_id`, `seq` (1'den
+başlar, her olayda tam 1 artar) ve `event`. `event` içindeki `type` şunlardan
+biridir: `turn_started`, `text_delta`, `reasoning_delta`,
+`tool_call_requested`, `approval_requested`, `approval_resolved`,
+`tool_call_started`, `tool_call_finished`, `retrying`, `step_finished`,
+`turn_finished`, `turn_failed`, `turn_interrupted`, `command_rejected` ve
+`warning`. Hiçbir olay atlanmaz. Bir tur `turn_finished`, `turn_failed` ya da
+`turn_interrupted` ile biter; `retrying` hiçbir zaman turu bitirmez.
+
+Protokolün 2. sürümü `retrying` olayını ekledi; bu olay
+[Geçici hatalar](#geçici-hatalar) bölümünde anlatılan her beklemeden önce
+gönderilir: `attempt` az önce başarısız olan deneme (1'den başlar),
+`max_attempts` çağrının alabileceği en çok deneme, `delay_ms` sonraki
+denemeden önceki bekleme, `error` ise başarısızlığın nedenidir ve
+`turn_failed` olayındaki hatayla aynı biçimdedir:
+
+```
+{"session_id":"01a26ac1-0f81-7153-8d5c-48f377c3e0e2","seq":2,"event":{"type":"retrying","attempt":1,"max_attempts":5,"delay_ms":1042,"error":{"kind":{"type":"overloaded"},"message":"provider overloaded: Overloaded","retry_after_ms":null}}}
+```
 
 Standart girdiden iki istem verilen bir çalıştırma, uçtan uca testlerden
 (`cwd` kısaltıldı):
 
 ```
-{"type":"session","protocol_version":1,"session_id":"01a26ac1-0f81-7153-8d5c-48f377c3e0e2","provider":"anthropic","model":"claude-opus-5-5","cwd":"/home/me/project","resumed":false,"message_count":0,"warnings":[]}
+{"type":"session","protocol_version":2,"session_id":"01a26ac1-0f81-7153-8d5c-48f377c3e0e2","provider":"anthropic","model":"claude-opus-5-5","cwd":"/home/me/project","resumed":false,"message_count":0,"warnings":[]}
 {"session_id":"01a26ac1-0f81-7153-8d5c-48f377c3e0e2","seq":1,"event":{"type":"turn_started","turn":1}}
 {"session_id":"01a26ac1-0f81-7153-8d5c-48f377c3e0e2","seq":2,"event":{"type":"text_delta","text":"first answer"}}
 {"session_id":"01a26ac1-0f81-7153-8d5c-48f377c3e0e2","seq":3,"event":{"type":"step_finished","usage":{"input_tokens":1,"output_tokens":1,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}

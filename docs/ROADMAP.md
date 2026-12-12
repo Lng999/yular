@@ -55,8 +55,12 @@ The first public release, v0.1, covers stages 0 to 5.
 - **Stage 4 has started (as of 2026-12-12).** Done so far: Anthropic prompt
   cache breakpoints on both request paths (a cache hit has not been confirmed
   against the live service); connect (30 s) and idle (5 min) timeouts in every
-  model client. In progress: panic isolation and a total size limit for the
-  `read` tool. Not done: retries on transient errors, context compaction (a
+  model client; retries with interruptible exponential backoff when a model
+  call fails for a temporary reason (rate limit, overload, network, temporary
+  5xx) before any of its output was shown, announced by a new `retrying`
+  protocol event (protocol version 2; tested against mock servers only). In
+  progress: panic isolation and a total size limit for the
+  `read` tool. Not done: context compaction (a
   session whose context overflows gets stuck today), a live cost display,
   background processes, sandboxing and the MCP client.
 
