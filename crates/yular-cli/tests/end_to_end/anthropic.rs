@@ -240,9 +240,15 @@ async fn fixes_the_bug_with_the_real_tools() {
         shell["content"].as_str().unwrap().contains("return a + b"),
         "{shell:#}"
     );
-    // ...and still the earlier results, in order.
+    // ...and still the earlier results, in order. Only the prompt cache
+    // breakpoint, which moves to the newest block, has left it.
     assert_eq!(bodies[3]["messages"].as_array().unwrap().len(), 7);
-    assert_eq!(tool_result(&bodies[3], "toolu_read"), read);
+    let mut earlier_read = read.clone();
+    earlier_read
+        .as_object_mut()
+        .unwrap()
+        .remove("cache_control");
+    assert_eq!(tool_result(&bodies[3], "toolu_read"), &earlier_read);
 }
 
 #[tokio::test]
@@ -423,7 +429,7 @@ async fn input_after_a_failed_turn_joins_the_pending_tool_results() {
     assert_eq!(last[0]["tool_use_id"], "toolu_read");
     assert_eq!(
         last[1],
-        json!({ "type": "text", "text": "please continue" })
+        json!({ "type": "text", "text": "please continue", "cache_control": { "type": "ephemeral" } })
     );
 }
 
@@ -466,7 +472,7 @@ async fn an_empty_answer_leaves_a_valid_history() {
         bodies[1]["messages"],
         json!([{ "role": "user", "content": [
             { "type": "text", "text": "hi" },
-            { "type": "text", "text": "hello?" },
+            { "type": "text", "text": "hello?", "cache_control": { "type": "ephemeral" } },
         ] }])
     );
 }

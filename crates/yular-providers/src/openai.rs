@@ -19,7 +19,7 @@ use async_trait::async_trait;
 use reqwest::StatusCode;
 use reqwest::header::{ACCEPT, HeaderMap, RETRY_AFTER};
 
-use crate::{EventStream, Provider, ProviderError, Request};
+use crate::{EventStream, Provider, ProviderError, Request, Timeouts};
 
 pub use chatgpt::ChatGptSession;
 
@@ -59,7 +59,11 @@ impl fmt::Debug for OpenAiCredentials {
 pub struct OpenAiProvider {
     credentials: OpenAiCredentials,
     base_url: String,
-    client: reqwest::Client,
+    timeouts: Timeouts,
+    /// Built once and shared by every call (and every clone), so that calls
+    /// reuse open connections. A failure to build it is reported by the
+    /// first call instead of panicking here.
+    client: Result<reqwest::Client, ProviderError>,
 }
 
 impl fmt::Debug for OpenAiProvider {
@@ -67,6 +71,7 @@ impl fmt::Debug for OpenAiProvider {
         f.debug_struct("OpenAiProvider")
             .field("credentials", &self.credentials)
             .field("base_url", &self.base_url)
+            .field("timeouts", &self.timeouts)
             .finish_non_exhaustive()
     }
 }
@@ -79,11 +84,21 @@ impl OpenAiProvider {
 
     /// Creates a client with the given credentials.
     pub fn with_credentials(credentials: OpenAiCredentials) -> Self {
+        let timeouts = Timeouts::default();
         Self {
             credentials,
             base_url: DEFAULT_BASE_URL.to_owned(),
-            client: reqwest::Client::new(),
+            timeouts,
+            client: crate::build_client(timeouts.client_builder()),
         }
+    }
+
+    /// Replaces the default network [`Timeouts`] of model calls, for both
+    /// API keys and ChatGPT sign-ins.
+    pub fn with_timeouts(mut self, timeouts: Timeouts) -> Self {
+        self.timeouts = timeouts;
+        self.client = crate::build_client(timeouts.client_builder());
+        self
     }
 
     /// Points the client at another server, such as a proxy or a test double.
@@ -122,6 +137,7 @@ impl Provider for OpenAiProvider {
     }
 
     async fn stream(&self, request: Request) -> Result<EventStream, ProviderError> {
+        let client = self.client.as_ref().map_err(Clone::clone)?;
         // Everything that depends on how the request is authenticated is
         // decided here; the rest is the same for both.
         let (url, token, body) = match &self.credentials {
@@ -136,15 +152,20 @@ impl Provider for OpenAiProvider {
                 chatgpt::request::build_body(&request),
             ),
         };
-        let response = self
-            .client
+        let response = client
             .post(url)
             .bearer_auth(&token)
             .header(ACCEPT, "text/event-stream")
             .json(&body)
             .send()
             .await
-            .map_err(|err| ProviderError::Network(redact(err.to_string(), &token)))?;
+            .map_err(|err| {
+                let message = self
+                    .timeouts
+                    .describe(&err)
+                    .unwrap_or_else(|| err.to_string());
+                ProviderError::Network(redact(message, &token))
+            })?;
 
         let status = response.status();
         if !status.is_success() {
@@ -160,7 +181,7 @@ impl Provider for OpenAiProvider {
             };
             return Err(http_error(status, retry_after, redact(message, &token)));
         }
-        Ok(stream::event_stream(response))
+        Ok(stream::event_stream(response, self.timeouts))
     }
 }
 

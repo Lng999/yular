@@ -18,7 +18,7 @@ use std::fmt;
 use async_trait::async_trait;
 use reqwest::header::HeaderValue;
 
-use crate::{EventStream, Provider, ProviderError, Request};
+use crate::{EventStream, Provider, ProviderError, Request, Timeouts};
 
 /// The public Anthropic API endpoint.
 pub const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
@@ -39,27 +39,44 @@ pub struct AnthropicProvider {
     api_key: String,
     subscription: Option<subscription::SubscriptionSession>,
     base_url: String,
-    client: reqwest::Client,
+    timeouts: Timeouts,
+    /// Built once and shared by every call (and every clone), so that calls
+    /// reuse open connections. A failure to build it is reported by the
+    /// first call instead of panicking here.
+    client: Result<reqwest::Client, ProviderError>,
 }
 
 impl AnthropicProvider {
     /// Creates a client that talks to the public Anthropic API.
     pub fn new(api_key: impl Into<String>) -> Self {
+        let timeouts = Timeouts::default();
         Self {
             api_key: api_key.into(),
             subscription: None,
             base_url: DEFAULT_BASE_URL.to_owned(),
-            client: reqwest::Client::new(),
+            timeouts,
+            client: http_client(false, timeouts),
         }
     }
 
     /// Creates a client using yular's own Claude subscription sign-in.
     /// This unsanctioned route always uses the session's pinned endpoints.
     pub fn with_subscription(session: subscription::SubscriptionSession) -> Self {
+        let timeouts = Timeouts::default();
         Self {
+            api_key: String::new(),
             subscription: Some(session),
-            ..Self::new("")
+            base_url: DEFAULT_BASE_URL.to_owned(),
+            timeouts,
+            client: http_client(true, timeouts),
         }
+    }
+
+    /// Replaces the default network [`Timeouts`] of model calls.
+    pub fn with_timeouts(mut self, timeouts: Timeouts) -> Self {
+        self.timeouts = timeouts;
+        self.client = http_client(self.subscription.is_some(), timeouts);
+        self
     }
 
     /// Points the client at another server, such as a proxy or a test double.
@@ -92,8 +109,22 @@ impl fmt::Debug for AnthropicProvider {
         f.debug_struct("AnthropicProvider")
             .field("api_key", &"<redacted>")
             .field("base_url", &self.base_url)
+            .field("timeouts", &self.timeouts)
             .finish_non_exhaustive()
     }
+}
+
+/// Builds the HTTP client for model calls.
+///
+/// The subscription route refuses redirects so that its bearer token never
+/// follows the request to an unexpected host. The API-key route keeps
+/// reqwest's default policy.
+fn http_client(subscription: bool, timeouts: Timeouts) -> Result<reqwest::Client, ProviderError> {
+    let mut builder = timeouts.client_builder();
+    if subscription {
+        builder = builder.redirect(reqwest::redirect::Policy::none());
+    }
+    crate::build_client(builder)
 }
 
 #[async_trait]
@@ -111,14 +142,14 @@ impl Provider for AnthropicProvider {
     }
 
     async fn stream(&self, request: Request) -> Result<EventStream, ProviderError> {
+        let client = self.client.as_ref().map_err(Clone::clone)?;
         if let Some(session) = &self.subscription {
-            return subscription::request::stream(session, request).await;
+            return subscription::request::stream(session, client, self.timeouts, request).await;
         }
         let body = request::build_body(&request);
         let url = format!("{}/v1/messages", self.base_url.trim_end_matches('/'));
 
-        let response = self
-            .client
+        let response = client
             .post(url)
             .header("x-api-key", self.api_key_header()?)
             .header("anthropic-version", API_VERSION)
@@ -126,13 +157,18 @@ impl Provider for AnthropicProvider {
             .json(&body)
             .send()
             .await
-            .map_err(|error| errors::redact(errors::from_transport_error(error), &self.api_key))?;
+            .map_err(|error| {
+                errors::redact(
+                    errors::from_transport_error(error, self.timeouts),
+                    &self.api_key,
+                )
+            })?;
 
         if !response.status().is_success() {
             let error = errors::from_error_response(response).await;
             return Err(errors::redact(error, &self.api_key));
         }
 
-        Ok(response::into_event_stream(response))
+        Ok(response::into_event_stream(response, self.timeouts))
     }
 }

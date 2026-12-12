@@ -15,7 +15,7 @@ use yular_protocol::{
     ContentBlock, Message, ProviderMeta, Reasoning, Role, StopReason, ToolUse, Usage,
 };
 
-use crate::{Completion, EventStream, ProviderError, StreamEvent};
+use crate::{Completion, EventStream, ProviderError, StreamEvent, Timeouts};
 
 /// One server-sent event, reduced to the event types this client acts on.
 ///
@@ -454,7 +454,10 @@ pub(crate) fn stream_error(code: Option<&str>, message: Option<String>) -> Provi
 }
 
 /// Wraps a successful HTTP response into yular's event stream.
-pub(crate) fn event_stream(response: reqwest::Response) -> EventStream {
+///
+/// `timeouts` are those of the client that sent the request; they are only
+/// used to describe a timeout that ends the stream.
+pub(crate) fn event_stream(response: reqwest::Response, timeouts: Timeouts) -> EventStream {
     struct State<S> {
         events: S,
         assembler: Assembler,
@@ -474,7 +477,7 @@ pub(crate) fn event_stream(response: reqwest::Response) -> EventStream {
 
     // `unfold` turns this loop into a stream: each call hands out one item
     // and passes the state on to the next call.
-    let stream = futures::stream::unfold(state, |mut state| async move {
+    let stream = futures::stream::unfold(state, move |mut state| async move {
         loop {
             if let Some(item) = state.pending.pop_front() {
                 return Some((item, state));
@@ -493,7 +496,7 @@ pub(crate) fn event_stream(response: reqwest::Response) -> EventStream {
                 }
                 Some(Err(err)) => {
                     state.ended = true;
-                    state.pending.push_back(Err(transport_error(err)));
+                    state.pending.push_back(Err(transport_error(err, timeouts)));
                 }
                 Some(Ok(event)) => match state.assembler.handle(&event.data) {
                     Ok(Step::Continue(items)) => state.pending.extend(items.into_iter().map(Ok)),
@@ -513,9 +516,11 @@ pub(crate) fn event_stream(response: reqwest::Response) -> EventStream {
 }
 
 /// Maps a failure to read or decode the event stream.
-fn transport_error(err: EventStreamError<reqwest::Error>) -> ProviderError {
+fn transport_error(err: EventStreamError<reqwest::Error>, timeouts: Timeouts) -> ProviderError {
     match err {
-        EventStreamError::Transport(err) => ProviderError::Network(err.to_string()),
+        EventStreamError::Transport(err) => {
+            ProviderError::Network(timeouts.describe(&err).unwrap_or_else(|| err.to_string()))
+        }
         EventStreamError::Utf8(err) => {
             ProviderError::Protocol(format!("stream is not valid UTF-8: {err}"))
         }
