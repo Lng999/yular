@@ -161,6 +161,10 @@ catalog! {
         tr: "komutlar ve tuşlar için /help"
     }
     NotSignedIn { en: "no session — sign in with /login", tr: "oturum yok — /login ile giriş yapın" }
+    NoSessionOpen {
+        en: "no session — /resume, /new or /login",
+        tr: "oturum yok — /resume, /new ya da /login"
+    }
 
     // --- Status line and live area -----------------------------------------
     Thinking { en: "Thinking…", tr: "Düşünüyor…" }
@@ -176,6 +180,9 @@ catalog! {
     OpeningSession { en: "Opening the session…", tr: "Oturum açılıyor…" }
     LoadingSessions { en: "Loading sessions…", tr: "Oturumlar yükleniyor…" }
     Queued { en: "queued", tr: "sırada" }
+    RetryingIn { en: "Retrying in {seconds}s…", tr: "{seconds} sn sonra yeniden denenecek…" }
+    RetryAttempt { en: "attempt {attempt}/{max}", tr: "deneme {attempt}/{max}" }
+    Compacting { en: "Compacting the conversation…", tr: "Konuşma sıkıştırılıyor…" }
 
     // --- Hint line -----------------------------------------------------------
     HintIdle {
@@ -204,6 +211,10 @@ catalog! {
     ErrorLine { en: "Error: {message}", tr: "Hata: {message}" }
     WarningLine { en: "Warning: {message}", tr: "Uyarı: {message}" }
     RejectedLine { en: "Not accepted: {reason}", tr: "Kabul edilmedi: {reason}" }
+    RetryNote {
+        en: "Temporary error: {message} — retrying (attempt {attempt} of {max})",
+        tr: "Geçici hata: {message} — yeniden denenecek (deneme {attempt}/{max})"
+    }
     HintAuth { en: "Sign in again with /login.", tr: "/login ile yeniden giriş yapın." }
     HintRateLimitedAfter {
         en: "The provider is limiting requests; try again in {seconds}s.",
@@ -224,6 +235,30 @@ catalog! {
     HintStepLimit {
         en: "The turn reached its step limit; send a message to continue.",
         tr: "Tur adım sınırına ulaştı; devam etmek için bir mesaj gönderin."
+    }
+    HintContextOverflow {
+        en: "The conversation is too long for the model. Summarize it with /compact, or start over with /new.",
+        tr: "Konuşma model için fazla uzun. /compact ile özetleyin ya da /new ile baştan başlayın."
+    }
+    CompactingAutomatic {
+        en: "The conversation is getting long; compacting it to make room.",
+        tr: "Konuşma uzuyor; yer açmak için sıkıştırılıyor."
+    }
+    CompactingRecovery {
+        en: "The conversation no longer fits in the model's context window; compacting it and trying again.",
+        tr: "Konuşma artık modelin bağlam penceresine sığmıyor; sıkıştırılıp yeniden deneniyor."
+    }
+    Compacted {
+        en: "Compacted: {before} → {after} messages",
+        tr: "Sıkıştırıldı: {before} → {after} mesaj"
+    }
+    CompactionFailed {
+        en: "Compacting failed, the conversation is unchanged: {message}",
+        tr: "Sıkıştırma başarısız, konuşma değişmedi: {message}"
+    }
+    CompactionCancelled {
+        en: "Compacting cancelled; the conversation is unchanged.",
+        tr: "Sıkıştırma iptal edildi; konuşma değişmedi."
     }
     ToolDenied { en: "Denied", tr: "Reddedildi" }
     ToolNotRun { en: "Not run", tr: "Çalıştırılmadı" }
@@ -299,9 +334,14 @@ catalog! {
     AboutLogin { en: "Sign in to a provider", tr: "Bir sağlayıcıya giriş yap" }
     AboutLogout { en: "Sign out of a provider", tr: "Bir sağlayıcıdan çıkış yap" }
     AboutStatus { en: "Show the session and sign-in status", tr: "Oturum ve giriş durumunu göster" }
+    AboutMcp { en: "Show the MCP servers and their tools", tr: "MCP sunucularını ve araçlarını göster" }
     AboutModel { en: "Show or change the model", tr: "Modeli göster ya da değiştir" }
     AboutProvider { en: "Switch the session to another provider", tr: "Oturumu başka bir sağlayıcıya geçir" }
     AboutResume { en: "Resume a saved session", tr: "Kayıtlı bir oturuma devam et" }
+    AboutCompact {
+        en: "Summarize the older part of the conversation to free up context",
+        tr: "Bağlamda yer açmak için konuşmanın eski kısmını özetle"
+    }
     AboutNew { en: "Start a new session", tr: "Yeni bir oturum başlat" }
     AboutLanguage { en: "Change the interface language", tr: "Arayüz dilini değiştir" }
     AboutExit { en: "Exit yular", tr: "yular'dan çık" }
@@ -320,9 +360,17 @@ catalog! {
         en: "Wait for the current operation to finish.",
         tr: "Süren işlemin bitmesini bekleyin."
     }
+    BusyCompacting {
+        en: "The conversation is being compacted; press esc to cancel it first.",
+        tr: "Konuşma sıkıştırılıyor; önce esc ile iptal edin."
+    }
     NoSessionPrompt {
         en: "No session is open. Sign in with /login first; your message is kept.",
         tr: "Açık oturum yok. Önce /login ile giriş yapın; mesajınız korunuyor."
+    }
+    NoSessionPromptOther {
+        en: "No session is open. Open one with /resume or /new, or sign in with /login; your message is kept.",
+        tr: "Açık oturum yok. /resume ya da /new ile bir oturum açın veya /login ile giriş yapın; mesajınız korunuyor."
     }
     StartHint { en: "Sign in with /login to start.", tr: "Başlamak için /login ile giriş yapın." }
 
@@ -354,6 +402,10 @@ catalog! {
     // --- /status -----------------------------------------------------------------
     StatusVersion { en: "Version: {version}", tr: "Sürüm: {version}" }
     StatusSession { en: "Session: {id}", tr: "Oturum: {id}" }
+    StatusSessionUnsaved {
+        en: "Session: {id} (not saved; it ends when yular exits)",
+        tr: "Oturum: {id} (kaydedilmiyor; yular kapanınca sona erer)"
+    }
     StatusNoSession { en: "Session: none", tr: "Oturum: yok" }
     StatusModel { en: "Model: {model}", tr: "Model: {model}" }
     StatusProvider { en: "Provider: {provider}", tr: "Sağlayıcı: {provider}" }
@@ -372,6 +424,30 @@ catalog! {
     StatusLanguage { en: "Language: {language}", tr: "Dil: {language}" }
     StatusSignIn { en: "Sign-in:", tr: "Giriş durumu:" }
 
+    // --- /mcp --------------------------------------------------------------------
+    McpHeading { en: "MCP servers (from {path}):", tr: "MCP sunucuları ({path} dosyasından):" }
+    McpConnected { en: "{name}: connected · {server} {version}", tr: "{name}: bağlı · {server} {version}" }
+    McpTools { en: "tools ({count}): {tools}", tr: "araçlar ({count}): {tools}" }
+    McpNoTools { en: "it offers no tools", tr: "hiç araç sunmuyor" }
+    McpFailed { en: "{name}: did not start: {reason}", tr: "{name}: başlatılamadı: {reason}" }
+    McpDisabled { en: "{name}: disabled (enabled = false)", tr: "{name}: devre dışı (enabled = false)" }
+    McpNotConfigured {
+        en: "No MCP servers are configured. yular reads them from {path}.",
+        tr: "Yapılandırılmış MCP sunucusu yok. yular onları {path} dosyasından okur."
+    }
+    McpNoServers {
+        en: "{path} configures no MCP servers.",
+        tr: "{path} hiçbir MCP sunucusu tanımlamıyor."
+    }
+    McpAddHint {
+        en: "To add one, write a [servers.<name>] table with command = \"…\" (and args = […]) there, then restart yular.",
+        tr: "Eklemek için oraya command = \"…\" (ve args = […]) içeren bir [servers.<name>] tablosu yazın, sonra yular'ı yeniden başlatın."
+    }
+    McpApproval {
+        en: "MCP tools ask before every call; allow one for good with a rule in permissions.toml: tool = \"<server>__<tool>\".",
+        tr: "MCP araçları her çağrıdan önce sorar; birine kalıcı izin için permissions.toml'a tool = \"<sunucu>__<araç>\" içeren bir kural yazın."
+    }
+
     // --- Sessions, sign-in, settings ----------------------------------------------
     ModelCurrent {
         en: "Model: {model}. Change it with /model <id>.",
@@ -387,6 +463,10 @@ catalog! {
         tr: "Oturum {id} yeniden açıldı · {model} · {credential}"
     }
     SessionAlreadyOpen { en: "That session is already open.", tr: "Bu oturum zaten açık." }
+    SessionStillClosing {
+        en: "it has not finished closing (a tool call may still be running). Try again in a moment.",
+        tr: "henüz kapanmadı (bir araç çağrısı hâlâ çalışıyor olabilir). Biraz sonra tekrar deneyin."
+    }
     OpenFailed { en: "Could not open the session: {message}", tr: "Oturum açılamadı: {message}" }
     PreviousSession {
         en: "The previous session is saved; return to it with /resume {id}.",

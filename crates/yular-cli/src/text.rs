@@ -7,7 +7,7 @@ use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use yular_protocol::Usage;
-use yular_protocol::{ErrorInfo, ErrorKind, RememberOption};
+use yular_protocol::{CompactionTrigger, ErrorInfo, ErrorKind, RememberOption};
 use yular_providers::ProviderError;
 use yular_providers::openai::chatgpt::{
     SignInError, SignInState, SignInSummary, SignOutOutcome, StoreError, USAGE_SETTINGS_URL,
@@ -524,6 +524,70 @@ pub fn turn_usage(usage: &Usage) -> String {
     )
 }
 
+/// Said when the core starts replacing the older part of the conversation
+/// with a summary, with why.
+pub fn compaction_started(trigger: CompactionTrigger, messages: u64) -> String {
+    let why = match trigger {
+        CompactionTrigger::Manual => "compacting the conversation",
+        CompactionTrigger::Automatic => "the conversation is getting long; compacting it",
+        CompactionTrigger::Recovery => {
+            "the conversation no longer fits in the model's context window; compacting it"
+        }
+    };
+    format!("{why} ({messages} messages)…")
+}
+
+/// Said when the conversation was compacted, with what the summary cost.
+pub fn compaction_finished(before: u64, after: u64, usage: &Usage) -> String {
+    format!(
+        "compacted: {before} → {after} messages ({})",
+        turn_usage(usage)
+    )
+}
+
+/// Said when compacting failed; the conversation is as it was.
+pub fn compaction_failed(error: &str) -> String {
+    format!(
+        "compacting failed, the conversation is unchanged: {}",
+        error.lines().next().unwrap_or("").trim()
+    )
+}
+
+/// Said when compacting was cancelled.
+pub const COMPACTION_INTERRUPTED: &str = "compacting cancelled, the conversation is unchanged";
+
+/// The longest error shown in a retry line; the whole error comes with the
+/// turn's failure if the retries do not help.
+const MAX_RETRY_ERROR_CHARS: usize = 160;
+
+/// The progress line shown before a failed model call is made again.
+///
+/// `attempt` is the attempt that failed, as the `retrying` event counts it;
+/// the line names the attempt that comes next, such as "retrying in 2s
+/// (attempt 3 of 5)", because that is the one the user is waiting for.
+pub fn retrying(attempt: u32, max_attempts: u32, delay_ms: u64, error: &str) -> String {
+    let first_line = error.lines().next().unwrap_or("").trim();
+    let mut short: String = first_line.chars().take(MAX_RETRY_ERROR_CHARS).collect();
+    if short.len() < error.trim().len() {
+        short.push('…');
+    }
+    format!(
+        "retrying in {} (attempt {} of {max_attempts}): {short}",
+        short_delay(delay_ms),
+        attempt.saturating_add(1)
+    )
+}
+
+/// A wait of a few seconds as a short, exact-enough figure: `2s`, `1.5s`,
+/// `17s`.
+fn short_delay(millis: u64) -> String {
+    if millis % 1000 == 0 || millis >= 10_000 {
+        format!("{}s", (millis + 500) / 1000)
+    } else {
+        format!("{:.1}s", millis as f64 / 1000.0)
+    }
+}
+
 // --- Approval ----------------------------------------------------------------
 
 /// The question asked before a tool call that changes something.
@@ -620,6 +684,9 @@ pub fn agent_error(error: &ErrorInfo, credentials: impl Into<CredentialKind>) ->
             "{}. Send another message to continue, or allow more with --max-steps.",
             error.message
         ),
+        // Before the sign-in wording below: the cure is the same for every
+        // provider and credential.
+        ErrorKind::ContextOverflow => context_overflow(&error.message),
         ErrorKind::Store | ErrorKind::Internal | ErrorKind::Provider => error.message.clone(),
         _ => {
             let provider_error = match error.kind {
@@ -645,7 +712,16 @@ pub fn agent_error(error: &ErrorInfo, credentials: impl Into<CredentialKind>) ->
     format!("error: {message}")
 }
 
-/// The same as [`provider_error`], for requests made with a ChatGPT
+/// A conversation too long for the model's context window, with the two
+/// ways out. The line mode has no `/compact`, so it names the interface.
+fn context_overflow(message: &str) -> String {
+    format!(
+        "{message}. Compact the conversation with /compact in the interactive interface \
+         (`yular --continue` opens it there), or start a new session with /new."
+    )
+}
+
+/// The same as [`provider_error_message`], for requests made with a ChatGPT
 /// sign-in. The differences: authentication means the sign-in, usage limits
 /// point to ChatGPT's usage settings, and there is no base URL to check.
 fn sign_in_provider_error(error: &ProviderError) -> String {
@@ -734,6 +810,7 @@ fn provider_error_message(error: &ProviderError, provider: ProviderKind) -> Stri
             "the provider rejected the request: {message}. Check the model name given with \
              --model."
         ),
+        ProviderError::ContextOverflow(message) => context_overflow(message),
         ProviderError::Api { status, message } => {
             format!("the provider returned an error (HTTP {status}): {message}")
         }
@@ -827,6 +904,77 @@ pub fn session_row(record: &yular_store::SessionRecord, now_ms: i64, all: bool) 
         title,
         directory
     )
+}
+
+// --- MCP servers -----------------------------------------------------------------
+
+/// Help for `yular mcp`.
+pub const HELP_MCP: &str = "Start the MCP servers configured in mcp.toml, list each with its \
+tools or why it did not start, and stop them again";
+
+/// Said before waiting for the MCP servers, which can take a while (a
+/// server run through `npx` may first be downloaded).
+pub fn mcp_starting(names: &[&str]) -> String {
+    let noun = if names.len() == 1 {
+        "server"
+    } else {
+        "servers"
+    };
+    format!("Starting MCP {noun}: {}", names.join(", "))
+}
+
+/// The MCP configuration exists but cannot be used at all.
+pub fn mcp_config_unusable(path: &Path, reason: &str) -> String {
+    format!(
+        "{} could not be used, so no MCP server was started: {}",
+        display_path(path),
+        reason.trim()
+    )
+}
+
+/// `yular mcp` without a configuration file.
+pub fn mcp_not_configured(path: &Path) -> String {
+    format!(
+        "No MCP servers are configured: {} does not exist.",
+        display_path(path)
+    )
+}
+
+/// `yular mcp` with a configuration file that names no server.
+pub fn mcp_no_servers(path: &Path) -> String {
+    format!("{} configures no MCP servers.", display_path(path))
+}
+
+/// How to add a server, after [`mcp_not_configured`] or [`mcp_no_servers`].
+pub const MCP_ADD_HINT: &str = "To add one, write a [servers.<name>] table with command = \"...\" \
+(and args = [...]) to that file; see \"MCP servers\" in the README.";
+
+/// The first line of `yular mcp`'s list.
+pub fn mcp_heading(path: &Path) -> String {
+    format!("MCP servers in {}:", display_path(path))
+}
+
+/// A server that started, with what it says it is. Its tools follow, one
+/// per line.
+pub fn mcp_connected(name: &str, info: Option<&yular_mcp::ServerInfo>, tools: usize) -> String {
+    let noun = if tools == 1 { "tool" } else { "tools" };
+    match info {
+        Some(info) => format!(
+            "{name}: connected to {} {} (MCP {}), {tools} {noun}",
+            info.name, info.version, info.protocol_version
+        ),
+        None => format!("{name}: connected, {tools} {noun}"),
+    }
+}
+
+/// A server that did not start. The reason may run over several lines.
+pub fn mcp_failed(name: &str, reason: &str) -> String {
+    format!("{name}: failed to start: {reason}")
+}
+
+/// A server the configuration turns off.
+pub fn mcp_disabled(name: &str) -> String {
+    format!("{name}: disabled (enabled = false)")
 }
 
 // --- Settings ------------------------------------------------------------------
@@ -924,6 +1072,27 @@ mod tests {
     }
 
     #[test]
+    fn the_retry_line_names_the_wait_the_next_attempt_and_the_error() {
+        assert_eq!(
+            retrying(1, 5, 2000, "provider overloaded: Overloaded"),
+            "retrying in 2s (attempt 2 of 5): provider overloaded: Overloaded"
+        );
+        assert_eq!(
+            retrying(3, 5, 4400, "x"),
+            "retrying in 4.4s (attempt 4 of 5): x"
+        );
+        assert_eq!(
+            retrying(4, 5, 17_600, "x"),
+            "retrying in 18s (attempt 5 of 5): x"
+        );
+        assert_eq!(retrying(1, 5, 0, "x"), "retrying in 0s (attempt 2 of 5): x");
+        let long = format!("{}\nsecond line", "e".repeat(300));
+        let line = retrying(1, 5, 1000, &long);
+        assert!(line.ends_with(&format!("{}…", "e".repeat(160))), "{line}");
+        assert!(!line.contains("second line"));
+    }
+
+    #[test]
     fn the_approval_prompt_shows_the_summary_and_the_choices() {
         assert_eq!(
             approval_prompt("edit src/main.rs", &[]),
@@ -969,6 +1138,31 @@ mod tests {
             message: "slow down".into(),
         });
         assert!(agent_error(&error, ProviderKind::Anthropic).contains("30 seconds"));
+    }
+
+    #[test]
+    fn a_conversation_too_long_for_the_model_points_to_compact_and_new_for_every_credential() {
+        let error = ErrorInfo {
+            kind: ErrorKind::ContextOverflow,
+            message: "the conversation does not fit in the model's context window: prompt is \
+                      too long"
+                .into(),
+            retry_after_ms: None,
+        };
+        for credentials in [
+            CredentialKind::ApiKey(ProviderKind::Anthropic),
+            CredentialKind::ChatGptSignIn,
+            CredentialKind::ClaudeSignIn,
+        ] {
+            let text = agent_error(&error, credentials);
+            assert!(
+                text.starts_with("error: the conversation does not fit"),
+                "{text}"
+            );
+            assert!(text.contains("/compact"), "{text}");
+            assert!(text.contains("/new"), "{text}");
+            assert!(!text.contains("--model"), "{text}");
+        }
     }
 
     #[test]

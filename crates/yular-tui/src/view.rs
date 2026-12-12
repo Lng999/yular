@@ -113,7 +113,8 @@ pub(crate) fn banner(banner: &transcript::Banner, language: Language, width: usi
     let mut text = vec![Line::new(), Line::styled(title, ACCENT.bold())];
     text.push(match &banner.session {
         Some(session) => Line::plain(session),
-        None => Line::styled(language.text(Text::NotSignedIn), WARNING),
+        None if banner.sign_in_needed => Line::styled(language.text(Text::NotSignedIn), WARNING),
+        None => Line::styled(language.text(Text::NoSessionOpen), WARNING),
     });
     text.push(Line::styled(&banner.cwd, MUTED));
     text.push(Line::styled(language.text(Text::BannerHint), MUTED));

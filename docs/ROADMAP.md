@@ -55,10 +55,31 @@ The first public release, v0.1, covers stages 0 to 5.
 - **Stage 4 has started (as of 2026-12-12).** Done so far: Anthropic prompt
   cache breakpoints on both request paths (a cache hit has not been confirmed
   against the live service); connect (30 s) and idle (5 min) timeouts in every
-  model client. In progress: panic isolation and a total size limit for the
-  `read` tool. Not done: retries on transient errors, context compaction (a
-  session whose context overflows gets stuck today), a live cost display,
-  background processes, sandboxing and the MCP client.
+  model client; retries with interruptible exponential backoff when a model
+  call fails for a temporary reason (rate limit, overload, network, temporary
+  5xx) before any of its output was shown, announced by a new `retrying`
+  protocol event (protocol version 2; tested against mock servers only); an
+  MCP client (`crates/yular-mcp`): the servers listed in the user's own
+  `mcp.toml` (never a project file) start once with yular, their tools are
+  offered next to the built-in ones, every call asks for approval unless a
+  user allow rule names the tool, and `/mcp` and `yular mcp` report on them.
+  Its limits: stdio servers only, tools only (no resources, prompts or
+  sampling), the revisions with the `initialize` handshake up to `2025-11-25`
+  (not `2026-07-28`), and a tool list read once at startup. It is tested
+  against in-memory and failing servers and was run by hand with `yular mcp`
+  on Windows; no live model has called an MCP tool yet. Context compaction:
+  the older part of a long conversation is replaced by a summary the same
+  model writes, while the most recent messages are kept word for word and the
+  replaced ones are archived in the session database (format version 3). It
+  happens with `/compact`, automatically before a model call once the last
+  call's input passed 150,000 tokens, and as a recovery when the provider
+  reports that a request does not fit, after which the same call is made once
+  more; a session whose context overflows is no longer stuck. New `compact`
+  command and compaction events (protocol version 3); tested against mock
+  providers only, and the providers' "too long" errors have not been seen
+  live. In progress: panic isolation and a total size limit for the
+  `read` tool. Not done: a live cost display, background processes and
+  sandboxing.
 
 | Stage | What gets built | Done when | Status |
 |---|---|---|---|

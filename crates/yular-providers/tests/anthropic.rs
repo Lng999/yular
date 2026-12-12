@@ -644,10 +644,8 @@ async fn every_stop_reason_is_mapped() {
         ("refusal", StopReason::Refusal),
         ("stop_sequence", StopReason::Other("stop_sequence".into())),
         ("pause_turn", StopReason::Other("pause_turn".into())),
-        (
-            "model_context_window_exceeded",
-            StopReason::Other("model_context_window_exceeded".into()),
-        ),
+        // `model_context_window_exceeded` is no stop reason but a context
+        // overflow; see `tests/context_overflow.rs`.
         (
             "brand_new_reason",
             StopReason::Other("brand_new_reason".into()),

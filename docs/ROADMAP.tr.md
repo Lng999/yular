@@ -57,10 +57,31 @@ aşama başlamaz.
 - **4. aşamaya başlandı (12.12.2026 itibarıyla).** Şimdiye kadar yapılanlar:
   iki istek yolunda da Anthropic prompt cache kesme noktaları (canlı hizmette
   önbellek isabeti doğrulanmadı); tüm model istemcilerinde bağlantı (30 sn) ve
-  boşta kalma (5 dk) zaman aşımı. Sürüyor: panik yalıtımı ve `read` aracına
-  toplam boyut sınırı. Yapılmayanlar: geçici hatalarda yeniden deneme, bağlam
-  sıkıştırma (bugün bağlamı taşan oturum kilitleniyor), canlı maliyet göstergesi,
-  arka plan süreçleri, sandbox ve MCP istemcisi.
+  boşta kalma (5 dk) zaman aşımı; bir model çağrısı çıktısından hiçbir şey
+  gösterilmeden geçici bir nedenle (istek sınırı, aşırı yük, ağ, geçici 5xx)
+  başarısız olduğunda kesilebilir, üstel geri çekilmeli yeniden deneme; yeni
+  `retrying` protokol olayıyla duyuruluyor (protokol sürümü 2; yalnız sahte
+  sunuculara karşı sınandı); bir MCP istemcisi (`crates/yular-mcp`):
+  kullanıcının kendi `mcp.toml` dosyasında (asla bir proje dosyasında değil)
+  listelenen sunucular yular'la birlikte bir kez başlar, araçları yerleşik
+  araçların yanında sunulur, kullanıcının o aracı adıyla anan bir izin kuralı
+  yoksa her çağrı onay ister, `/mcp` ve `yular mcp` sunucuları raporlar.
+  Sınırları: yalnız stdio sunucuları, yalnız araçlar (kaynak, istem ya da
+  örnekleme yok), `2025-11-25`'e kadar `initialize` el sıkışmalı revizyonlar
+  (`2026-07-28` değil) ve açılışta bir kez okunan araç listesi. Bellek içi ve
+  başlayamayan sunuculara karşı sınandı, Windows'ta `yular mcp` ile elle
+  çalıştırıldı; henüz canlı bir model MCP aracı çağırmadı. Bağlam sıkıştırma:
+  uzun bir konuşmanın eski kısmı aynı modelin yazdığı bir özetle değiştirilir;
+  en yeni mesajlar kelimesi kelimesine korunur, değiştirilenler oturum
+  veritabanında arşivlenir (biçim sürümü 3). Bu `/compact` ile, son çağrının
+  girdisi 150.000 tokeni aştıktan sonra bir model çağrısından önce
+  kendiliğinden ve sağlayıcı bir isteğin sığmadığını bildirdiğinde kurtarma
+  olarak olur; kurtarmadan sonra aynı çağrı bir kez daha yapılır. Bağlamı taşan
+  bir oturum artık kilitlenmiyor. Yeni `compact` komutu ve sıkıştırma olayları
+  (protokol sürümü 3); yalnız sahte sağlayıcılara karşı sınandı, sağlayıcıların
+  "fazla uzun" hataları canlıda görülmedi. Sürüyor: panik yalıtımı ve `read`
+  aracına toplam boyut sınırı. Yapılmayanlar: canlı maliyet göstergesi, arka
+  plan süreçleri ve sandbox.
 
 | Aşama | Ne yapılır | Bitti ölçütü | Durum |
 |---|---|---|---|

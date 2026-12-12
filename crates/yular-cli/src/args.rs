@@ -102,6 +102,9 @@ pub enum Command {
     // `yular auth`
     #[command(about = text::HELP_AUTH)]
     Auth,
+    // `yular mcp`
+    #[command(about = text::HELP_MCP)]
+    Mcp,
 }
 
 /// The providers with a browser sign-in route.
@@ -245,6 +248,8 @@ mod tests {
             })
         );
         assert_eq!(parse(&["auth"]).unwrap().command, Some(Command::Auth));
+        assert_eq!(parse(&["mcp"]).unwrap().command, Some(Command::Mcp));
+        assert!(parse(&["mcp", "--json"]).is_err());
     }
 
     #[test]

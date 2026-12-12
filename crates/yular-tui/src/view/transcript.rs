@@ -60,6 +60,10 @@ pub(crate) struct Banner {
     /// `model · credential`, or `None` without a session.
     pub session: Option<String>,
     pub cwd: String,
+    /// Without a session: whether signing in is the way to get one. When it
+    /// is not (no session matched, say), the banner does not send the user
+    /// to `/login` alone.
+    pub sign_in_needed: bool,
 }
 
 /// A finished tool call.

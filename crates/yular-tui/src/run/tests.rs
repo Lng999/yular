@@ -11,15 +11,16 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::FutureExt;
 use futures::channel::mpsc as channel;
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::task::JoinHandle;
 use yular_core::{OpenMode, SessionSetup, YularDirs, start_session};
-use yular_protocol::{ContentBlock, Message, Role, StopReason, ToolUse, Usage};
+use yular_protocol::{ContentBlock, Event, Message, Role, StopReason, ToolSpec, ToolUse, Usage};
 use yular_providers::{Completion, EventStream, Provider, ProviderError, Request, StreamEvent};
 use yular_store::{MemoryStore, SessionStore};
+use yular_tools::{Access, Tool, ToolContext, ToolOutput};
 
 use super::*;
-use crate::host::{AuthProvider, OpenRequest, OpenTarget};
+use crate::host::{AuthProvider, McpServerState, McpServerStatus, OpenRequest, OpenTarget};
 use crate::i18n::{Language, Text};
 use crate::input::Key;
 use crate::term::vt::Vt;
@@ -88,6 +89,52 @@ fn reply(pieces: &[&str]) -> Vec<StreamEvent> {
         usage: usage(),
     }));
     events
+}
+
+/// A call of the `stuck` tool.
+fn stuck_call() -> Vec<StreamEvent> {
+    vec![StreamEvent::Completed(Completion {
+        message: Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::ToolUse(ToolUse {
+                id: "call-1".into(),
+                name: "stuck".into(),
+                input: json!({}),
+            })],
+        },
+        stop_reason: StopReason::ToolUse,
+        usage: usage(),
+    })]
+}
+
+/// A tool that never returns, even when told to stop: what a call stuck in
+/// an uninterruptible wait looks like to the session. Reading in the project
+/// needs no approval, so it runs at once.
+struct Stuck;
+
+#[async_trait]
+impl Tool for Stuck {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "stuck".into(),
+            description: "Never returns.".into(),
+            input_schema: json!({ "type": "object" }),
+        }
+    }
+    fn is_read_only(&self) -> bool {
+        true
+    }
+    fn summarize(&self, _input: &Value) -> String {
+        "stuck".into()
+    }
+    fn access(&self, _input: &Value, ctx: &ToolContext) -> Access {
+        Access::Read {
+            path: ctx.cwd.join("stuck.txt"),
+        }
+    }
+    async fn call(&self, _input: Value, _ctx: &ToolContext) -> ToolOutput {
+        std::future::pending().await
+    }
 }
 
 /// A call of the `write` tool.
@@ -186,9 +233,11 @@ impl Host for FakeHost {
             ),
             OpenTarget::Current(id) => OpenMode::Resume(id),
         };
+        let mut tools = yular_tools::builtin_tools();
+        tools.push(Arc::new(Stuck));
         let session = start_session(SessionSetup {
             provider: self.provider.clone(),
-            tools: yular_tools::builtin_tools(),
+            tools,
             store: self.store.clone(),
             dirs: self.dirs.clone(),
             cwd: self.cwd.clone(),
@@ -196,6 +245,8 @@ impl Host for FakeHost {
             max_output_tokens: 1000,
             max_steps: 5,
             allow_all: false,
+            retry: yular_core::RetryPolicy::disabled(),
+            compaction: yular_core::CompactionPolicy::default(),
             open,
         })
         .await
@@ -207,6 +258,7 @@ impl Host for FakeHost {
             cwd: "~/project".into(),
             history: Vec::new(),
             notice: None,
+            resumable: true,
         })
     }
 
@@ -255,6 +307,22 @@ impl Host for FakeHost {
 
     async fn save_language(&self, _language: Language) -> Result<(), HostError> {
         Ok(())
+    }
+
+    async fn mcp_status(&self) -> McpStatus {
+        McpStatus {
+            config_path: "~/.config/yular/mcp.toml".into(),
+            config_found: true,
+            problems: Vec::new(),
+            servers: vec![McpServerStatus {
+                name: "docs".into(),
+                state: McpServerState::Connected {
+                    server: "docs-server".into(),
+                    version: "1.0.0".into(),
+                },
+                tools: vec!["docs__search".into()],
+            }],
+        }
     }
 }
 
@@ -317,6 +385,15 @@ impl Rig {
         initial: Option<HostError>,
         detect_paste: bool,
     ) -> Rig {
+        Rig::launch(host, initial, detect_paste, CLOSE_WAIT).await
+    }
+
+    async fn launch(
+        host: Arc<FakeHost>,
+        initial: Option<HostError>,
+        detect_paste: bool,
+        close_wait: Duration,
+    ) -> Rig {
         let initial = match initial {
             Some(error) => Err(error),
             None => Ok(host.open(new_session()).await.unwrap()),
@@ -337,6 +414,7 @@ impl Rig {
             colors: false,
             size: (WIDTH, HEIGHT),
             detect_paste,
+            close_wait,
         };
         let task = tokio::spawn(drive(host.clone(), startup, terminal));
         Rig {
@@ -515,13 +593,40 @@ async fn an_approved_tool_call_runs_and_the_turn_finishes() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_shows_the_hosts_report_on_the_mcp_servers() {
+    let host = FakeHost::new();
+    let mut rig = Rig::start(host, None).await;
+    rig.wait_for("the first frame", Rig::idle).await;
+
+    rig.submit("/mcp");
+    rig.wait_for("the MCP report", |rig| {
+        rig.all().contains("docs__search") && rig.idle()
+    })
+    .await;
+    let all = rig.all();
+    assert!(
+        all.contains("MCP servers (from ~/.config/yular/mcp.toml):"),
+        "{all}"
+    );
+    assert!(all.contains("docs: connected · docs-server 1.0.0"), "{all}");
+    assert!(all.contains("tools (1): docs__search"), "{all}");
+
+    rig.submit("/exit");
+    rig.finished().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn without_a_session_login_signs_in_and_opens_one() {
     let host = FakeHost::new();
     *host.login.lock().unwrap() = Login::Succeed(vec![
         "Open https://sign-in.example/authorize".into(),
         "Signed in with Claude.".into(),
     ]);
-    let mut rig = Rig::start(host.clone(), Some(HostError::new("no credentials found"))).await;
+    let mut rig = Rig::start(
+        host.clone(),
+        Some(HostError::sign_in_needed("no credentials found")),
+    )
+    .await;
     rig.wait_for("the first frame", Rig::idle).await;
     let all = rig.all();
     assert!(all.contains("no credentials found"), "{all}");
@@ -765,6 +870,7 @@ async fn a_failing_output_ends_the_loop_and_shuts_the_session_down() {
         colors: false,
         size: (WIDTH, HEIGHT),
         detect_paste: false,
+        close_wait: CLOSE_WAIT,
     };
     let result = tokio::time::timeout(PATIENCE, drive(host.clone(), startup, terminal))
         .await
@@ -782,6 +888,160 @@ async fn the_end_of_the_input_ends_the_loop() {
     rig.keys.close_channel();
     rig.finished().await.unwrap();
     assert!(closed(&host.handle(0)));
+}
+
+/// Waits for the session's event that `found` picks.
+async fn wait_for_event(
+    events: &mut mpsc::UnboundedReceiver<EventEnvelope>,
+    found: impl Fn(&Event) -> bool,
+) {
+    tokio::time::timeout(PATIENCE, async {
+        while let Some(envelope) = events.recv().await {
+            if found(&envelope.event) {
+                return;
+            }
+        }
+        panic!("the session ended first");
+    })
+    .await
+    .expect("the event arrives");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exit_gives_up_on_a_session_whose_tool_call_never_returns() {
+    let host = FakeHost::new();
+    host.provider.push(stuck_call());
+    let wait = Duration::from_millis(300);
+    let mut rig = Rig::launch(host.clone(), None, false, wait).await;
+    rig.wait_for("the first frame", Rig::idle).await;
+    let mut events = host.handle(0).subscribe();
+
+    rig.submit("go");
+    wait_for_event(&mut events, |event| {
+        matches!(event, Event::ToolCallStarted { .. })
+    })
+    .await;
+    let asked = Instant::now();
+    rig.key(Key::ctrl('d'));
+    rig.finished().await.unwrap();
+    let waited = asked.elapsed();
+    assert!(waited >= wait, "{waited:?}");
+    assert!(waited < CLOSE_WAIT, "{waited:?}");
+    // It returned because the wait ran out, not because the session closed.
+    assert!(!closed(&host.handle(0)));
+    // What was on screen is not left frozen there.
+    let screen = rig.screen().join("\n");
+    assert!(!screen.contains(en(Text::HintBusy)), "{screen}");
+    assert!(!screen.contains(en(Text::Working)), "{screen}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_that_does_not_close_in_time_is_not_opened_twice() {
+    let host = FakeHost::new();
+    host.provider.push(stuck_call());
+    let first = host.open(new_session()).await.unwrap();
+    let id = first.session.info().id.clone();
+    let startup = Startup {
+        version: "0.0.1".into(),
+        language: Language::En,
+        cwd: "~/project".into(),
+        allow_all: false,
+        initial: Ok(first),
+        notices: Vec::new(),
+    };
+    let (_keys, input) = channel::unbounded::<io::Result<Input>>();
+    let terminal = Terminal {
+        input,
+        out: Output::default(),
+        colors: false,
+        size: (WIDTH, HEIGHT),
+        detect_paste: false,
+        close_wait: Duration::from_millis(300),
+    };
+    let (mut driver, _input) = Driver::new(host.clone(), startup, terminal);
+    let old = host.handle(0);
+    let mut events = old.subscribe();
+    old.send(Command::SendInput { text: "go".into() }).unwrap();
+    wait_for_event(&mut events, |event| {
+        matches!(event, Event::ToolCallStarted { .. })
+    })
+    .await;
+    let refusal = HostError::new(en(Text::SessionStillClosing));
+
+    // Reopening it (`/model`) is refused without asking the host.
+    driver.apply(vec![Effect::Open {
+        request: OpenRequest {
+            target: OpenTarget::Current(id.clone()),
+            provider: None,
+            model: Some("other-model".into()),
+        },
+        close_current: true,
+    }]);
+    let Step::Done(Done::Opened { result, lingering }) = next_step(&mut driver.blocking).await
+    else {
+        panic!("an open");
+    };
+    assert_eq!(result.err(), Some(refusal.clone()));
+    assert!(lingering.is_some());
+    driver.blocking = None;
+    driver.done(Done::Opened {
+        result: Err(refusal.clone()),
+        lingering,
+    });
+    assert_eq!(host.requests().len(), 1);
+    assert_eq!(
+        driver
+            .session
+            .as_ref()
+            .map(|live| live.handle.info().id.clone()),
+        None
+    );
+    assert_eq!(driver.lingering.len(), 1);
+
+    // Resumed by a fragment of its id, it is opened, found to be the
+    // lingering one, and closed again unused.
+    let fragment = id.as_str()[id.as_str().len() - 8..].to_owned();
+    driver.apply(vec![Effect::Open {
+        request: OpenRequest {
+            target: OpenTarget::Resume(fragment),
+            provider: None,
+            model: None,
+        },
+        close_current: false,
+    }]);
+    let Step::Done(done) = next_step(&mut driver.blocking).await else {
+        panic!("an open");
+    };
+    driver.blocking = None;
+    let Done::Opened { result, lingering } = done else {
+        panic!("an open");
+    };
+    assert_eq!(result.err(), Some(refusal));
+    assert!(lingering.is_none());
+    assert_eq!(host.requests().len(), 2);
+    tokio::time::timeout(PATIENCE, host.handle(1).closed())
+        .await
+        .expect("the duplicate is closed");
+
+    // Another session opens as usual.
+    driver.apply(vec![Effect::Open {
+        request: new_session(),
+        close_current: false,
+    }]);
+    let Step::Done(done) = next_step(&mut driver.blocking).await else {
+        panic!("an open");
+    };
+    driver.blocking = None;
+    driver.done(done);
+    let opened = driver.session.as_ref().expect("a session").handle.clone();
+    assert_ne!(opened.info().id, id);
+
+    // Leaving closes the new one and gives up on the old one at once.
+    tokio::time::timeout(PATIENCE, driver.close())
+        .await
+        .expect("closing returns");
+    assert!(closed(&opened));
+    assert!(!closed(&old));
 }
 
 #[test]

@@ -39,12 +39,16 @@
 //!   send fails, call [`App::session_closed`].
 //! - [`Effect::Open`] `{ request, close_current }`: if `close_current`, first
 //!   stop forwarding the current session's events, send `Command::Shutdown`,
-//!   await `handle.closed()` and drop the handle and its subscription. Then
-//!   run `host.open(request)`. On `Ok(opened)`, split it with
-//!   [`Opened::into_parts`], keep and subscribe to the new handle, and give
-//!   the view to [`App::open_finished`]`(Ok(view))`; on `Err(e)`, call
-//!   [`App::open_finished`]`(Err(e))`. The app asks for at most one open at
-//!   a time.
+//!   await `handle.closed()` and drop the handle and its subscription. The
+//!   wait is bounded (a tool call that ignores being stopped would otherwise
+//!   hold the interface forever); a session that has not closed by then is
+//!   left to finish on its own, and until it has, opening that same saved
+//!   session again fails with an error instead (two running sessions would
+//!   both write to it). Then run `host.open(request)`. On `Ok(opened)`,
+//!   split it with [`Opened::into_parts`], keep and subscribe to the new
+//!   handle, and give the view to [`App::open_finished`]`(Ok(view))`; on
+//!   `Err(e)`, call [`App::open_finished`]`(Err(e))`. The app asks for at
+//!   most one open at a time.
 //! - [`Effect::ListSessions`] `{ all }`: `host.sessions(all)`, then
 //!   [`App::sessions_listed`]`(result, now_ms)` with the wall-clock time in
 //!   milliseconds since the Unix epoch (for "5m ago").
@@ -62,15 +66,18 @@
 //!   [`App::auth_status_received`].
 //! - [`Effect::SaveLanguage`]`(language)`: `host.save_language(language)`,
 //!   then [`App::language_saved`]. The app has already switched language.
+//! - [`Effect::McpStatus`]: `host.mcp_status()`, then
+//!   [`App::mcp_status_received`].
 //! - [`Effect::ClearScreen`]: clear the screen and the scrollback if the
 //!   terminal allows it, then redraw the live area (Ctrl+L).
 //! - [`Effect::Exit`]: render one last frame (it holds the "resume with"
-//!   line), then shut the session down (`Command::Shutdown`, await
-//!   `closed()`), restore the terminal and return.
+//!   line, for a session that is saved), then shut the session down
+//!   (`Command::Shutdown`, await `closed()` for a bounded time, as above),
+//!   restore the terminal and return.
 //!
 //! At most one of open, list, login and logout runs at a time; the app does
 //! not ask for another until the first has been answered or cancelled. Auth
-//! status and language saves may overlap with them. Host calls must run
+//! status, language saves and the MCP report may overlap with them. Host calls must run
 //! concurrently with input handling (as tasks or in a `select!`), so Esc can
 //! cancel a sign-in that waits for the browser.
 //!
@@ -103,6 +110,12 @@
 //! - Commands that replace the session (`/model`, `/provider`, `/resume`,
 //!   `/new`, `/login`, `/logout`) are refused while a turn runs, with a hint
 //!   to press Esc first; they are also refused while another host call runs.
+//! - `/compact` sends `Command::Compact` and is treated like a turn while it
+//!   runs (input is queued, Esc cancels it, the commands above are refused),
+//!   but it is no turn: it ends with the compaction's own ending event, and
+//!   does not count as one. Compactions inside a turn (automatic, or to
+//!   recover from a conversation that no longer fits) show the same status
+//!   line and closing note within that turn.
 //! - Replacing the session always closes the current one first; if opening
 //!   the new one fails, there is no session, and the old one's id is shown
 //!   for `/resume`.
@@ -116,14 +129,15 @@ mod tests;
 use std::time::{Duration, Instant};
 
 use yular_protocol::{
-    AccessInfo, ApprovalDecision, ApprovalRequest, Command, ErrorKind, Event, EventEnvelope,
-    GrantScope, SessionId, StopReason, ToolCall, Usage,
+    AccessInfo, ApprovalDecision, ApprovalRequest, Command, CompactionTrigger, ErrorKind, Event,
+    EventEnvelope, GrantScope, SessionId, StopReason, ToolCall, Usage,
 };
 
 use crate::editor::Editor;
 use crate::frame::Frame;
 use crate::host::{
-    AuthProvider, HostError, OpenRequest, OpenTarget, SessionSummary, SessionView, StartupView,
+    AuthProvider, HostError, HostErrorKind, McpServerState, McpStatus, OpenRequest, OpenTarget,
+    SessionSummary, SessionView, StartupView,
 };
 use crate::i18n::{Language, Text};
 use crate::input::{Input, Key, KeyCode};
@@ -176,6 +190,8 @@ pub enum Effect {
     AuthStatus,
     /// Save the interface language.
     SaveLanguage(Language),
+    /// Fetch the report on the MCP servers.
+    McpStatus,
     /// Drop the running login, logout or session listing.
     CancelHost,
     /// Clear the screen and redraw.
@@ -193,6 +209,7 @@ struct Session {
     credential: String,
     cwd: String,
     message_count: u64,
+    resumable: bool,
 }
 
 impl Session {
@@ -217,17 +234,48 @@ fn short_id(id: &SessionId) -> &str {
 enum Phase {
     Thinking,
     Working,
+    /// A model call failed for a temporary reason; the core makes it again
+    /// at `until`. Once that time has passed the next attempt is under way,
+    /// which reads as thinking until its first delta arrives.
+    Retrying {
+        until: Instant,
+        /// The attempt that comes next, counting from 1.
+        attempt: u32,
+        max_attempts: u32,
+    },
+    /// The core is replacing the older part of the conversation with a
+    /// summary.
+    Compacting,
 }
 
-/// A turn that was started and has not ended.
+/// A turn that was started and has not ended, or a compaction asked for
+/// with `/compact`: both keep the session busy in the same way (input is
+/// queued, Esc stops them, the session cannot be replaced meanwhile).
 #[derive(Debug, Clone)]
 struct Turn {
     started: Instant,
-    /// `TurnStarted` arrived; until then a rejection means it never began.
+    /// `TurnStarted` (or `CompactionStarted`) arrived; until then a
+    /// rejection means it never began.
     confirmed: bool,
     phase: Phase,
     output_tokens: u64,
     interrupting: bool,
+    /// This is a compaction asked for with `/compact`, not a turn: it ends
+    /// with the compaction's own ending event.
+    compaction: bool,
+}
+
+impl Turn {
+    fn new(now: Instant, confirmed: bool, phase: Phase, compaction: bool) -> Turn {
+        Turn {
+            started: now,
+            confirmed,
+            phase,
+            output_tokens: 0,
+            interrupting: false,
+            compaction,
+        }
+    }
 }
 
 /// Why a session is being opened.
@@ -398,6 +446,11 @@ pub struct App {
     /// When the app was made; the spinner counts from here.
     epoch: Instant,
     session: Option<Session>,
+    /// Without a session: whether signing in is the way to get one, because
+    /// the last attempt to open one found no credentials. Otherwise (no
+    /// session matched, the session closed by itself) the hints do not send
+    /// the user to `/login`.
+    sign_in_needed: bool,
     editor: Editor,
     /// The width the editor was last laid out at, for moving up and down.
     editor_width: usize,
@@ -441,6 +494,7 @@ impl App {
             now,
             epoch: now,
             session: None,
+            sign_in_needed: false,
             editor: Editor::new(),
             editor_width: 0,
             overlay: Overlay::None,
@@ -470,10 +524,15 @@ impl App {
             Ok(view) => view.cwd.clone(),
             Err(_) => app.cwd.clone(),
         };
+        app.sign_in_needed = startup
+            .initial
+            .as_ref()
+            .is_err_and(|error| error.kind == HostErrorKind::SignInNeeded);
         app.entries.push(Entry::Banner(Banner {
             version: app.version.clone(),
             session,
             cwd,
+            sign_in_needed: app.sign_in_needed,
         }));
         for notice in startup.notices {
             app.note_text(notice, Tone::Warning);
@@ -489,7 +548,9 @@ impl App {
                         .fill(Text::ErrorLine, &[("message", &error.message)]),
                     Tone::Danger,
                 );
-                app.note(Text::StartHint, Tone::Muted);
+                if error.kind == HostErrorKind::SignInNeeded {
+                    app.note(Text::StartHint, Tone::Muted);
+                }
             }
         }
         app
@@ -728,8 +789,10 @@ impl App {
         if self.session.is_none() {
             let key = if self.blocking.is_some() {
                 Text::BusyHost
-            } else {
+            } else if self.sign_in_needed {
                 Text::NoSessionPrompt
+            } else {
+                Text::NoSessionPromptOther
             };
             self.note(key, Tone::Warning);
             return;
@@ -747,13 +810,16 @@ impl App {
         self.entries
             .push(Entry::User(text.trim_end_matches('\n').to_owned()));
         self.effects.push(Effect::Send(Command::SendInput { text }));
-        self.turn = Some(Turn {
-            started: self.now,
-            confirmed: false,
-            phase: Phase::Thinking,
-            output_tokens: 0,
-            interrupting: false,
-        });
+        self.turn = Some(Turn::new(self.now, false, Phase::Thinking, false));
+    }
+
+    /// `/compact`: asks the session to summarise the older part of the
+    /// conversation. Until it ends, the app is busy as during a turn.
+    fn compact(&mut self) {
+        if self.can_switch(true) {
+            self.effects.push(Effect::Send(Command::Compact));
+            self.turn = Some(Turn::new(self.now, false, Phase::Compacting, true));
+        }
     }
 
     fn interrupt(&mut self) {
@@ -782,7 +848,8 @@ impl App {
     }
 
     fn exit(&mut self) {
-        if let Some(session) = &self.session {
+        // A session kept only in memory is gone once yular exits.
+        if let Some(session) = self.session.as_ref().filter(|session| session.resumable) {
             let text = self
                 .language
                 .fill(Text::ResumeHint, &[("id", session.short_id())]);
@@ -827,6 +894,8 @@ impl App {
             SlashCommand::Help => self.entries.push(Entry::Help),
             SlashCommand::Exit => self.exit(),
             SlashCommand::Status => self.status(),
+            SlashCommand::Mcp => self.effects.push(Effect::McpStatus),
+            SlashCommand::Compact => self.compact(),
             SlashCommand::Language(None) => {
                 let selected = Language::ALL
                     .iter()
@@ -892,8 +961,12 @@ impl App {
     /// Whether a command that replaces the session may run now; says why
     /// not if it may not.
     fn can_switch(&mut self, needs_session: bool) -> bool {
-        let refusal = if self.turn.is_some() {
-            Some(Text::BusyTurn)
+        let refusal = if let Some(turn) = &self.turn {
+            Some(if turn.compaction {
+                Text::BusyCompacting
+            } else {
+                Text::BusyTurn
+            })
         } else if self.blocking.is_some() {
             Some(Text::BusyHost)
         } else if needs_session && self.session.is_none() {
@@ -921,7 +994,12 @@ impl App {
         let mut lines = vec![language.fill(Text::StatusVersion, &[("version", &self.version)])];
         match &self.session {
             Some(session) => {
-                lines.push(language.fill(Text::StatusSession, &[("id", session.id.as_str())]));
+                let key = if session.resumable {
+                    Text::StatusSession
+                } else {
+                    Text::StatusSessionUnsaved
+                };
+                lines.push(language.fill(key, &[("id", session.id.as_str())]));
                 lines.push(language.fill(Text::StatusModel, &[("model", &session.model)]));
                 lines.push(language.fill(Text::StatusProvider, &[("provider", &session.provider)]));
                 lines.push(language.fill(
@@ -1216,15 +1294,66 @@ impl App {
             Event::TurnStarted { .. } => match &mut self.turn {
                 Some(turn) => turn.confirmed = true,
                 None => {
-                    self.turn = Some(Turn {
-                        started: self.now,
-                        confirmed: true,
-                        phase: Phase::Thinking,
-                        output_tokens: 0,
-                        interrupting: false,
-                    });
+                    self.turn = Some(Turn::new(self.now, true, Phase::Thinking, false));
                 }
             },
+            Event::CompactionStarted { trigger, .. } => {
+                self.flush_reply();
+                match &mut self.turn {
+                    Some(turn) => {
+                        turn.phase = Phase::Compacting;
+                        if turn.compaction {
+                            turn.confirmed = true;
+                        }
+                    }
+                    // Asked for by another front end of the same session.
+                    None => {
+                        self.turn = Some(Turn::new(self.now, true, Phase::Compacting, true));
+                    }
+                }
+                // A compaction the user did not ask for says why it happens.
+                match trigger {
+                    CompactionTrigger::Manual => {}
+                    CompactionTrigger::Automatic => {
+                        self.note(Text::CompactingAutomatic, Tone::Muted);
+                    }
+                    CompactionTrigger::Recovery => {
+                        self.note(Text::CompactingRecovery, Tone::Muted);
+                    }
+                }
+            }
+            Event::CompactionFinished {
+                messages_before,
+                messages_after,
+                usage,
+                ..
+            } => {
+                self.usage.add(&usage);
+                // The last step measured the history before it was replaced.
+                self.context = None;
+                let text = self.language.fill(
+                    Text::Compacted,
+                    &[
+                        ("before", &messages_before.to_string()),
+                        ("after", &messages_after.to_string()),
+                    ],
+                );
+                self.note_text(text, Tone::Muted);
+                self.end_compaction(true);
+            }
+            Event::CompactionFailed { error, usage, .. } => {
+                self.usage.add(&usage);
+                let text = self.language.fill(
+                    Text::CompactionFailed,
+                    &[("message", error.message.lines().next().unwrap_or(""))],
+                );
+                self.note_text(text, Tone::Danger);
+                self.end_compaction(false);
+            }
+            Event::CompactionInterrupted { .. } => {
+                self.note(Text::CompactionCancelled, Tone::Warning);
+                self.end_compaction(false);
+            }
             Event::TextDelta { text } => {
                 self.reply.text.push_str(&text);
                 let pieces = self.reply.take_finished();
@@ -1286,6 +1415,31 @@ impl App {
                 };
                 self.entries.push(Entry::Tool(entry));
             }
+            Event::Retrying {
+                attempt,
+                max_attempts,
+                delay_ms,
+                error,
+            } => {
+                // The failed attempt streamed nothing (the core retries only
+                // those), so there is no partial reply to take back.
+                self.flush_reply();
+                let next = attempt.saturating_add(1);
+                let text = self.language.fill(
+                    Text::RetryNote,
+                    &[
+                        ("message", error.message.lines().next().unwrap_or("")),
+                        ("attempt", &next.to_string()),
+                        ("max", &max_attempts.to_string()),
+                    ],
+                );
+                self.note_text(text, Tone::Muted);
+                self.set_phase(Phase::Retrying {
+                    until: self.now + Duration::from_millis(delay_ms),
+                    attempt: next,
+                    max_attempts,
+                });
+            }
             Event::StepFinished { usage } => {
                 self.usage.add(&usage);
                 self.context = Some(total_input(&usage) + usage.output_tokens);
@@ -1331,6 +1485,9 @@ impl App {
                     (ErrorKind::StepLimit, _) => {
                         Some(self.language.text(Text::HintStepLimit).to_owned())
                     }
+                    (ErrorKind::ContextOverflow, _) => {
+                        Some(self.language.text(Text::HintContextOverflow).to_owned())
+                    }
                     _ => None,
                 };
                 if let Some(hint) = hint {
@@ -1373,6 +1530,26 @@ impl App {
         self.entries.extend(pieces);
     }
 
+    /// After a compaction's ending event: a `/compact` is over, and like a
+    /// turn it sends the next queued message if it succeeded, or puts the
+    /// queue back into the input box if not. A compaction inside a turn
+    /// leaves the turn running.
+    fn end_compaction(&mut self, succeeded: bool) {
+        match &mut self.turn {
+            Some(turn) if turn.compaction => {
+                self.end_turn();
+                if !succeeded {
+                    self.restore_queue();
+                } else if !self.queue.is_empty() {
+                    let next = self.queue.remove(0);
+                    self.send_prompt(next);
+                }
+            }
+            Some(turn) => turn.phase = Phase::Thinking,
+            None => {}
+        }
+    }
+
     fn end_turn(&mut self) {
         self.flush_reply();
         if matches!(self.overlay, Overlay::Approval(_)) {
@@ -1399,6 +1576,7 @@ impl App {
     /// The session's event stream ended without the driver closing it.
     pub fn session_closed(&mut self) -> Vec<Effect> {
         if self.session.take().is_some() && !self.exiting {
+            self.sign_in_needed = false;
             self.end_turn();
             self.note(Text::SessionLost, Tone::Danger);
             self.restore_queue();
@@ -1420,6 +1598,7 @@ impl App {
         match result {
             Ok(view) => self.adopt(view, previous, true),
             Err(error) => {
+                self.sign_in_needed = error.kind == HostErrorKind::SignInNeeded;
                 let text = self
                     .language
                     .fill(Text::OpenFailed, &[("message", &error.message)]);
@@ -1429,7 +1608,7 @@ impl App {
                         .language
                         .fill(Text::PreviousSession, &[("id", short_id(&previous))]);
                     self.note_text(text, Tone::Muted);
-                } else {
+                } else if error.kind == HostErrorKind::SignInNeeded {
                     self.note(Text::StartHint, Tone::Muted);
                 }
             }
@@ -1453,6 +1632,7 @@ impl App {
             credential: view.credential,
             cwd: view.cwd,
             message_count: view.message_count,
+            resumable: view.resumable,
         };
         if announce {
             let id = session.short_id().to_owned();
@@ -1595,6 +1775,77 @@ impl App {
         self.take_effects()
     }
 
+    /// The result of [`Effect::McpStatus`], shown under `/mcp`: each server
+    /// with its tools or why it did not start, or, with none configured,
+    /// where they would be configured and how.
+    pub fn mcp_status_received(&mut self, status: McpStatus) -> Vec<Effect> {
+        let language = self.language;
+        let path = status.config_path.as_str();
+        if status.servers.is_empty() {
+            let key = if status.config_found {
+                Text::McpNoServers
+            } else {
+                Text::McpNotConfigured
+            };
+            self.note_text(language.fill(key, &[("path", path)]), Tone::Muted);
+        } else {
+            self.note_text(
+                language.fill(Text::McpHeading, &[("path", path)]),
+                Tone::Muted,
+            );
+        }
+        for server in &status.servers {
+            let name = server.name.as_str();
+            match &server.state {
+                McpServerState::Connected {
+                    server: own,
+                    version,
+                } => {
+                    let line = language.fill(
+                        Text::McpConnected,
+                        &[("name", name), ("server", own), ("version", version)],
+                    );
+                    self.note_text(format!("  {line}"), Tone::Success);
+                    let tools = if server.tools.is_empty() {
+                        language.text(Text::McpNoTools).to_owned()
+                    } else {
+                        language.fill(
+                            Text::McpTools,
+                            &[
+                                ("count", &server.tools.len().to_string()),
+                                ("tools", &server.tools.join(", ")),
+                            ],
+                        )
+                    };
+                    self.note_text(format!("    {tools}"), Tone::Muted);
+                }
+                McpServerState::Failed { reason } => {
+                    let line =
+                        language.fill(Text::McpFailed, &[("name", name), ("reason", reason)]);
+                    self.note_text(format!("  {line}"), Tone::Danger);
+                }
+                McpServerState::Disabled => {
+                    let line = language.fill(Text::McpDisabled, &[("name", name)]);
+                    self.note_text(format!("  {line}"), Tone::Muted);
+                }
+            }
+        }
+        for problem in &status.problems {
+            let text = language.fill(Text::WarningLine, &[("message", problem)]);
+            self.note_text(text, Tone::Warning);
+        }
+        let connected = status
+            .servers
+            .iter()
+            .any(|server| matches!(server.state, McpServerState::Connected { .. }));
+        if status.servers.is_empty() {
+            self.note(Text::McpAddHint, Tone::Muted);
+        } else if connected {
+            self.note(Text::McpApproval, Tone::Muted);
+        }
+        self.take_effects()
+    }
+
     /// The result of [`Effect::SaveLanguage`]. The language has already
     /// changed; a failure only means it will not be remembered.
     pub fn language_saved(&mut self, result: Result<(), HostError>) -> Vec<Effect> {
@@ -1732,10 +1983,38 @@ impl App {
         let language = self.language;
         let spin = view::spinner(self.now.saturating_duration_since(self.epoch));
         if let Some(turn) = &self.turn {
+            if let (
+                false,
+                Phase::Retrying {
+                    until,
+                    attempt,
+                    max_attempts,
+                },
+            ) = (turn.interrupting, turn.phase)
+            {
+                let left = until.saturating_duration_since(self.now);
+                if !left.is_zero() {
+                    // Rounded up, so the countdown never shows 0 while waiting.
+                    let seconds = left.as_millis().div_ceil(1000).to_string();
+                    let label = language.fill(Text::RetryingIn, &[("seconds", &seconds)]);
+                    let details = [
+                        language.fill(
+                            Text::RetryAttempt,
+                            &[
+                                ("attempt", &attempt.to_string()),
+                                ("max", &max_attempts.to_string()),
+                            ],
+                        ),
+                        language.text(Text::EscToInterrupt).to_owned(),
+                    ];
+                    return Some(view::status_line(spin, &label, &details, width, WARNING));
+                }
+            }
             let label = match (turn.interrupting, turn.phase) {
                 (true, _) => Text::Interrupting,
-                (false, Phase::Thinking) => Text::Thinking,
+                (false, Phase::Thinking | Phase::Retrying { .. }) => Text::Thinking,
                 (false, Phase::Working) => Text::Working,
+                (false, Phase::Compacting) => Text::Compacting,
             };
             let mut details = vec![view::elapsed(
                 self.now.saturating_duration_since(turn.started),
@@ -1749,7 +2028,13 @@ impl App {
             }
             // While the approval dialog is open, Esc answers it instead.
             if !turn.interrupting && !matches!(self.overlay, Overlay::Approval(_)) {
-                details.push(language.text(Text::EscToInterrupt).to_owned());
+                // Esc cancels a `/compact`; inside a turn it stops the turn.
+                let esc = if turn.compaction {
+                    Text::EscToCancel
+                } else {
+                    Text::EscToInterrupt
+                };
+                details.push(language.text(esc).to_owned());
             }
             return Some(view::status_line(
                 spin,

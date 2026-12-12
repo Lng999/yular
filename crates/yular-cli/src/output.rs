@@ -48,7 +48,7 @@ struct SessionHeader<'a> {
     cwd: String,
     resumed: bool,
     message_count: u64,
-    warnings: &'a [String],
+    warnings: Vec<&'a str>,
 }
 
 struct PrinterState {
@@ -145,7 +145,12 @@ impl PrinterState {
 impl Printer {
     /// Announces an opened session: its setup notes as progress lines, or the
     /// JSON header line.
-    pub fn session(&self, info: &SessionInfo) {
+    ///
+    /// `earlier_warnings` came before the session opened (MCP servers that
+    /// did not start, say). Text output has already shown them as progress
+    /// lines when they happened; JSON output shows no progress lines, so its
+    /// header carries them, ahead of the session's own.
+    pub fn session(&self, info: &SessionInfo, earlier_warnings: &[String]) {
         match self.format {
             Format::Text => {
                 for warning in &info.warnings {
@@ -169,7 +174,11 @@ impl Printer {
                     .to_string(),
                 resumed: info.resumed,
                 message_count: info.message_count,
-                warnings: &info.warnings,
+                warnings: earlier_warnings
+                    .iter()
+                    .chain(&info.warnings)
+                    .map(String::as_str)
+                    .collect(),
             }),
         }
     }
@@ -218,6 +227,34 @@ impl Printer {
             | Event::TurnInterrupted { usage, .. } => self.line(&text::turn_usage(&usage)),
             Event::Warning { message } => self.line(&text::warning(&message)),
             Event::CommandRejected { reason } => self.line(&text::rejected(&reason)),
+            Event::Retrying {
+                attempt,
+                max_attempts,
+                delay_ms,
+                error,
+            } => self.line(&text::retrying(
+                attempt,
+                max_attempts,
+                delay_ms,
+                &error.message,
+            )),
+            Event::CompactionStarted { trigger, messages } => {
+                self.line(&text::compaction_started(trigger, messages))
+            }
+            Event::CompactionFinished {
+                messages_before,
+                messages_after,
+                usage,
+                ..
+            } => self.line(&text::compaction_finished(
+                messages_before,
+                messages_after,
+                &usage,
+            )),
+            Event::CompactionFailed { error, .. } => {
+                self.line(&text::compaction_failed(&error.message))
+            }
+            Event::CompactionInterrupted { .. } => self.line(text::COMPACTION_INTERRUPTED),
             _ => {}
         }
     }
@@ -433,6 +470,87 @@ mod tests {
             assert_eq!(line.seq, seq);
             assert_eq!(line.event, event);
         }
+    }
+
+    #[test]
+    fn a_retry_is_one_progress_line_after_the_text_before_it() {
+        let capture = Capture::default();
+        let printer = capture.printer();
+        printer.event(Event::TextDelta {
+            text: "Reading".into(),
+        });
+        printer.event(Event::Retrying {
+            attempt: 1,
+            max_attempts: 5,
+            delay_ms: 1000,
+            error: yular_protocol::ErrorInfo {
+                kind: yular_protocol::ErrorKind::Overloaded,
+                message: "provider overloaded: Overloaded".into(),
+                retry_after_ms: None,
+            },
+        });
+        assert_eq!(
+            capture.writes(),
+            vec![
+                ("out", "Reading\n".to_owned()),
+                (
+                    "err",
+                    "retrying in 1s (attempt 2 of 5): provider overloaded: Overloaded\n".to_owned()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn each_compaction_event_is_one_progress_line() {
+        use yular_protocol::{CompactionTrigger, ErrorInfo, ErrorKind};
+        let capture = Capture::default();
+        let printer = capture.printer();
+        printer.event(Event::CompactionStarted {
+            trigger: CompactionTrigger::Manual,
+            messages: 124,
+        });
+        printer.event(Event::CompactionFinished {
+            trigger: CompactionTrigger::Manual,
+            messages_before: 124,
+            messages_after: 9,
+            usage: Usage {
+                input_tokens: 900,
+                output_tokens: 80,
+                ..Usage::default()
+            },
+        });
+        printer.event(Event::CompactionStarted {
+            trigger: CompactionTrigger::Automatic,
+            messages: 30,
+        });
+        printer.event(Event::CompactionFailed {
+            trigger: CompactionTrigger::Automatic,
+            error: ErrorInfo {
+                kind: ErrorKind::Network,
+                message: "network error: reset\nmore".into(),
+                retry_after_ms: None,
+            },
+            usage: Usage::default(),
+        });
+        printer.event(Event::CompactionStarted {
+            trigger: CompactionTrigger::Recovery,
+            messages: 31,
+        });
+        printer.event(Event::CompactionInterrupted {
+            trigger: CompactionTrigger::Recovery,
+        });
+        assert_eq!(
+            capture.stream("err"),
+            "compacting the conversation (124 messages)…\n\
+             compacted: 124 → 9 messages (tokens: 900 input, 0 cached, 80 output)\n\
+             the conversation is getting long; compacting it (30 messages)…\n\
+             compacting failed, the conversation is unchanged: network error: reset\n\
+             the conversation no longer fits in the model's context window; compacting it \
+             (31 messages)…\n\
+             compacting cancelled, the conversation is unchanged\n"
+        );
+        assert_eq!(capture.stream("out"), "");
     }
 
     #[test]

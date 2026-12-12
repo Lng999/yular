@@ -5,8 +5,15 @@ use serde_json::Value;
 
 use crate::{ApprovalDecision, SessionId, StopReason, ToolStatus, Usage};
 
-/// The first version of the command/event wire protocol.
-pub const PROTOCOL_VERSION: u32 = 1;
+/// The version of the command/event wire protocol.
+///
+/// Version 2 added [`Event::Retrying`]. Version 3 added
+/// [`Command::Compact`](crate::Command::Compact), the four compaction events
+/// ([`Event::CompactionStarted`] and its endings) and
+/// [`ErrorKind::ContextOverflow`]. Events have no catch-all variant, so a
+/// client built for an older version cannot read the newer events; the
+/// version tells it so before the first one arrives.
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// An event and its identity within one actor's lifetime.
 ///
@@ -32,6 +39,17 @@ pub struct EventEnvelope {
 /// was denied, was not run, or was cancelled. `ToolCallStarted` is emitted
 /// only for calls that actually run. An invalid provider response (including
 /// duplicate tool ids) is rejected as a whole before accepting its calls.
+/// `Retrying` never ends a turn: the same turn goes on with another attempt
+/// of the model call, or ends with `TurnInterrupted` if it is interrupted
+/// while waiting, or with `TurnFailed` if the attempts run out.
+///
+/// Every `CompactionStarted` is followed by exactly one of
+/// `CompactionFinished`, `CompactionFailed` or `CompactionInterrupted`,
+/// with only `Retrying` (for the summary call) in between. A compaction
+/// asked for with `Command::Compact` is not a turn: no turn event belongs to
+/// it. An automatic or recovery compaction happens inside a turn, between
+/// two model calls; its events come between the turn's start and its one
+/// ending, and the turn goes on (or ends) after it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
@@ -82,6 +100,25 @@ pub enum Event {
         /// The complete result content.
         content: String,
     },
+    /// A model call failed for a temporary reason (rate limit, overload,
+    /// network, a temporary server error) and will be made again after
+    /// `delay_ms`. Emitted before the wait starts.
+    ///
+    /// Only an attempt that failed before any `TextDelta`, `ReasoningDelta`
+    /// or tool request of its own was emitted is retried, so nothing a front
+    /// end has shown ever needs to be taken back. Retries belong to the same
+    /// step: they do not count as further steps.
+    Retrying {
+        /// The attempt that just failed, counting from 1; the next one is
+        /// `attempt + 1`.
+        attempt: u32,
+        /// The most attempts this call gets, the first included.
+        max_attempts: u32,
+        /// How long the core waits before the next attempt, in milliseconds.
+        delay_ms: u64,
+        /// Why the attempt failed.
+        error: ErrorInfo,
+    },
     /// A model response completed, before its content is processed or saved.
     StepFinished {
         /// Usage for this model call alone.
@@ -95,7 +132,8 @@ pub enum Event {
         stop_reason: StopReason,
         /// Usage summed over completed steps.
         usage: Usage,
-        /// Model calls attempted, including failed or interrupted calls.
+        /// Model calls attempted, including failed or interrupted calls. A
+        /// call that was retried counts once.
         steps: u32,
     },
     /// A turn failed.
@@ -118,6 +156,44 @@ pub enum Event {
         /// Model calls attempted.
         steps: u32,
     },
+    /// The core started replacing the older part of the history with a
+    /// summary (see [`CompactionTrigger`] for why). Nothing is saved until
+    /// it finishes.
+    CompactionStarted {
+        /// Why the history is being compacted.
+        trigger: CompactionTrigger,
+        /// How many messages the history holds now.
+        messages: u64,
+    },
+    /// The history was replaced and saved: a summary message followed by
+    /// the most recent messages, unchanged. The replaced messages stay in
+    /// the session store's archive.
+    CompactionFinished {
+        /// Why the history was compacted.
+        trigger: CompactionTrigger,
+        /// How many messages the history held before.
+        messages_before: u64,
+        /// How many it holds now, the summary included.
+        messages_after: u64,
+        /// What the summary call cost. It is added to the session's total,
+        /// but not to any turn's usage.
+        usage: Usage,
+    },
+    /// The history could not be compacted and was left as it was.
+    CompactionFailed {
+        /// Why the history was being compacted.
+        trigger: CompactionTrigger,
+        /// What went wrong.
+        error: ErrorInfo,
+        /// What the summary call cost, if it completed.
+        usage: Usage,
+    },
+    /// The compaction was cancelled (`Interrupt` or `Shutdown`); the
+    /// history was left as it was.
+    CompactionInterrupted {
+        /// Why the history was being compacted.
+        trigger: CompactionTrigger,
+    },
     /// A command cannot be acted on in the current state.
     CommandRejected {
         /// Why it was refused.
@@ -128,6 +204,21 @@ pub enum Event {
         /// An explanation for the user.
         message: String,
     },
+}
+
+/// Why a history is being compacted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum CompactionTrigger {
+    /// The user asked for it (`Command::Compact`), outside any turn.
+    Manual,
+    /// The last model call's input passed the session's threshold, so the
+    /// history was compacted before the next call of the turn.
+    Automatic,
+    /// The provider reported that the request no longer fits in the
+    /// model's context window; the core compacts once and makes the same
+    /// model call again.
+    Recovery,
 }
 
 /// A model tool use with the tool's human-readable summary.
@@ -229,6 +320,12 @@ pub enum ErrorKind {
     Overloaded,
     /// The request itself was rejected.
     InvalidRequest,
+    /// The conversation no longer fits in the model's context window. The
+    /// core compacts it once and tries again before reporting this (unless
+    /// automatic compaction is turned off). Compacting it again
+    /// (`Command::Compact`) or starting a new session helps; sending it
+    /// unchanged cannot.
+    ContextOverflow,
     /// The connection failed.
     Network,
     /// Another provider failure, including malformed responses.
@@ -269,6 +366,7 @@ mod tests {
                     reason: Some("another file".into()),
                 },
             },
+            Command::Compact,
             Command::Interrupt,
             Command::Shutdown,
         ];
@@ -331,6 +429,16 @@ mod tests {
                 status: ToolStatus::Denied,
                 content: "no".into(),
             },
+            Event::Retrying {
+                attempt: 1,
+                max_attempts: 5,
+                delay_ms: 1000,
+                error: ErrorInfo {
+                    kind: ErrorKind::Overloaded,
+                    message: "busy".into(),
+                    retry_after_ms: None,
+                },
+            },
             Event::StepFinished { usage },
             Event::TurnFinished {
                 turn: 1,
@@ -353,6 +461,28 @@ mod tests {
                 usage,
                 steps: 1,
             },
+            Event::CompactionStarted {
+                trigger: CompactionTrigger::Manual,
+                messages: 124,
+            },
+            Event::CompactionFinished {
+                trigger: CompactionTrigger::Automatic,
+                messages_before: 124,
+                messages_after: 9,
+                usage,
+            },
+            Event::CompactionFailed {
+                trigger: CompactionTrigger::Recovery,
+                error: ErrorInfo {
+                    kind: ErrorKind::ContextOverflow,
+                    message: "prompt is too long".into(),
+                    retry_after_ms: None,
+                },
+                usage,
+            },
+            Event::CompactionInterrupted {
+                trigger: CompactionTrigger::Manual,
+            },
             Event::CommandRejected {
                 reason: "running".into(),
             },
@@ -373,6 +503,80 @@ mod tests {
                 envelope
             );
         }
-        assert_eq!(PROTOCOL_VERSION, 1);
+        assert_eq!(PROTOCOL_VERSION, 3);
+    }
+
+    #[test]
+    fn compaction_events_and_the_command_have_a_stable_wire_shape() {
+        assert_eq!(
+            serde_json::to_value(Command::Compact).unwrap(),
+            json!({"type": "compact"})
+        );
+        let finished = Event::CompactionFinished {
+            trigger: CompactionTrigger::Recovery,
+            messages_before: 124,
+            messages_after: 9,
+            usage: Usage {
+                input_tokens: 1,
+                output_tokens: 2,
+                cache_read_input_tokens: 3,
+                cache_creation_input_tokens: 4,
+            },
+        };
+        assert_eq!(
+            serde_json::to_value(&finished).unwrap(),
+            json!({
+                "type": "compaction_finished",
+                "trigger": {"type": "recovery"},
+                "messages_before": 124,
+                "messages_after": 9,
+                "usage": {
+                    "input_tokens": 1,
+                    "output_tokens": 2,
+                    "cache_read_input_tokens": 3,
+                    "cache_creation_input_tokens": 4,
+                },
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(Event::CompactionStarted {
+                trigger: CompactionTrigger::Automatic,
+                messages: 3,
+            })
+            .unwrap(),
+            json!({"type": "compaction_started", "trigger": {"type": "automatic"}, "messages": 3})
+        );
+        assert_eq!(
+            serde_json::to_value(ErrorKind::ContextOverflow).unwrap(),
+            json!({"type": "context_overflow"})
+        );
+    }
+
+    #[test]
+    fn a_retrying_event_has_a_stable_wire_shape() {
+        let event = Event::Retrying {
+            attempt: 2,
+            max_attempts: 5,
+            delay_ms: 2000,
+            error: ErrorInfo {
+                kind: ErrorKind::RateLimited,
+                message: "slow down".into(),
+                retry_after_ms: Some(2000),
+            },
+        };
+        assert_eq!(
+            serde_json::to_value(&event).unwrap(),
+            json!({
+                "type": "retrying",
+                "attempt": 2,
+                "max_attempts": 5,
+                "delay_ms": 2000,
+                "error": {
+                    "kind": {"type": "rate_limited"},
+                    "message": "slow down",
+                    "retry_after_ms": 2000,
+                },
+            })
+        );
     }
 }

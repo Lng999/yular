@@ -3,16 +3,19 @@
 use std::any::Any;
 use std::collections::HashSet;
 use std::panic::AssertUnwindSafe;
+use std::time::Duration;
 
 use futures::{FutureExt, StreamExt};
 use yular_protocol::{
-    ContentBlock, ErrorInfo, ErrorKind, Event, Message, Role, StopReason, ToolCall, ToolResult,
-    ToolStatus, ToolUse, Usage, validate_history,
+    CompactionTrigger, ContentBlock, ErrorInfo, ErrorKind, Event, Message, Role, StopReason,
+    ToolCall, ToolResult, ToolStatus, ToolUse, Usage, validate_history,
 };
 use yular_providers::{Completion, ProviderError, Request, StreamEvent};
 use yular_store::{SessionUpdate, TurnRecord, TurnStatus};
 
+use crate::RetryPolicy;
 use crate::actor::Actor;
+use crate::compaction::Outcome;
 
 enum Ending {
     Finished(StopReason),
@@ -174,11 +177,22 @@ impl Actor {
     }
 
     async fn steps(&mut self, usage: &mut Usage, steps: &mut u32) -> Ending {
+        // Automatic compaction stops for the rest of the turn once it failed
+        // or did not help (the call after it was still over the threshold,
+        // as when the system prompt and tools alone are that large): the
+        // history still fits, as the threshold is below the window, and
+        // every further attempt would cost a model call for nothing.
+        let mut automatic_off = false;
+        // Set between an automatic compaction and the next completed call.
+        let mut just_compacted = false;
+        // Set while the same step is made again after a recovery
+        // compaction; a second overflow then ends the turn.
+        let mut recovering = false;
         loop {
             if self.control.cancel.is_cancelled() {
                 return Ending::Interrupted;
             }
-            if *steps >= self.setup.max_steps {
+            if !recovering && *steps >= self.setup.max_steps {
                 return Ending::Failed(error_info(
                     ErrorKind::StepLimit,
                     format!(
@@ -190,16 +204,55 @@ impl Actor {
             if let Err(error) = validate_history(&self.history) {
                 return Ending::Failed(invalid_history(error));
             }
-            *steps += 1;
-            let completion = match self.call_model().await {
+            if !recovering && !automatic_off && self.wants_automatic_compaction() {
+                match self.compact(CompactionTrigger::Automatic).await {
+                    Outcome::Compacted => just_compacted = true,
+                    Outcome::Nothing | Outcome::Failed { fatal: false, .. } => {
+                        automatic_off = true;
+                    }
+                    Outcome::Failed { error, fatal: true } => return Ending::Failed(error),
+                    Outcome::Interrupted => return Ending::Interrupted,
+                }
+            }
+            // The call made again after a recovery is the same step.
+            if !recovering {
+                *steps += 1;
+            }
+            let request = self.turn_request();
+            let completion = match self.call_model_with_retries(request, true).await {
                 Ok(Some(completion)) => completion,
                 Ok(None) => return Ending::Interrupted,
-                Err(error) => return Ending::Failed(provider_error(error)),
+                Err(error) if error.kind == ErrorKind::ContextOverflow => {
+                    if recovering || !self.setup.compaction.automatic {
+                        return Ending::Failed(overflow(error, recovering));
+                    }
+                    match self.compact(CompactionTrigger::Recovery).await {
+                        Outcome::Compacted => {
+                            recovering = true;
+                            continue;
+                        }
+                        Outcome::Failed { error, fatal: true } => return Ending::Failed(error),
+                        Outcome::Nothing | Outcome::Failed { fatal: false, .. } => {
+                            return Ending::Failed(overflow(error, false));
+                        }
+                        Outcome::Interrupted => return Ending::Interrupted,
+                    }
+                }
+                Err(error) => return Ending::Failed(error),
             };
+            recovering = false;
             self.control.hub.emit(Event::StepFinished {
                 usage: completion.usage,
             });
             usage.add(&completion.usage);
+            self.last_input_tokens = Some(
+                completion.usage.input_tokens
+                    + completion.usage.cache_read_input_tokens
+                    + completion.usage.cache_creation_input_tokens,
+            );
+            if std::mem::take(&mut just_compacted) && self.wants_automatic_compaction() {
+                automatic_off = true;
+            }
             let Completion {
                 mut message,
                 stop_reason,
@@ -298,14 +351,78 @@ impl Actor {
         }
     }
 
-    async fn call_model(&mut self) -> Result<Option<Completion>, ProviderError> {
-        let request = Request {
+    /// The next model call of a turn: the whole saved history, with tools.
+    fn turn_request(&self) -> Request {
+        Request {
             model: self.record.model.clone(),
             system: Some(self.record.system_prompt.clone()),
             messages: self.history.clone(),
             tools: self.specs.clone(),
             max_output_tokens: self.setup.max_output_tokens,
-        };
+        }
+    }
+
+    /// Makes one model call, retrying temporary failures as the session's
+    /// [`RetryPolicy`] allows. `Ok(None)` means the call, or a wait between
+    /// attempts, was interrupted. With `show`, its text and reasoning are
+    /// streamed to the front ends; the summary call of a compaction is not.
+    ///
+    /// Each attempt sends the same request, because a failed attempt adds
+    /// nothing to the history. An attempt that already streamed text or
+    /// reasoning is never retried: the front ends have shown that text, and a
+    /// second answer would appear after it rather than replace it.
+    pub(crate) async fn call_model_with_retries(
+        &mut self,
+        request: Request,
+        show: bool,
+    ) -> Result<Option<Completion>, ErrorInfo> {
+        let policy = self.setup.retry;
+        let mut attempt = 1;
+        loop {
+            let mut streamed = false;
+            let error = match self.call_model(request.clone(), show, &mut streamed).await {
+                Ok(outcome) => return Ok(outcome),
+                Err(error) => error,
+            };
+            let delay = if streamed || attempt >= policy.max_attempts {
+                None
+            } else {
+                retry_delay(&policy, attempt, &error)
+            };
+            let mut info = provider_error(error);
+            let Some(delay) = delay else {
+                if attempt > 1 {
+                    info.message = format!("{} (gave up after {attempt} attempts)", info.message);
+                }
+                return Err(info);
+            };
+            self.control.hub.emit(Event::Retrying {
+                attempt,
+                max_attempts: policy.max_attempts,
+                delay_ms: u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+                error: info,
+            });
+            if self
+                .control
+                .wait(tokio::time::sleep(delay), true)
+                .await
+                .is_none()
+            {
+                return Ok(None);
+            }
+            attempt += 1;
+        }
+    }
+
+    /// One attempt of a model call. `streamed` is set once a delta of this
+    /// attempt has been emitted to the front ends, which only happens with
+    /// `show`.
+    async fn call_model(
+        &mut self,
+        request: Request,
+        show: bool,
+        streamed: &mut bool,
+    ) -> Result<Option<Completion>, ProviderError> {
         let provider = self.setup.provider.clone();
         let Some(stream) = self.control.wait(provider.stream(request), true).await else {
             return Ok(None);
@@ -316,10 +433,13 @@ impl Actor {
                 return Ok(None);
             };
             match item {
+                Some(Ok(StreamEvent::TextDelta(_) | StreamEvent::ReasoningDelta(_))) if !show => {}
                 Some(Ok(StreamEvent::TextDelta(text))) => {
+                    *streamed = true;
                     self.control.hub.emit(Event::TextDelta { text })
                 }
                 Some(Ok(StreamEvent::ReasoningDelta(text))) => {
+                    *streamed = true;
                     self.control.hub.emit(Event::ReasoningDelta { text })
                 }
                 Some(Ok(StreamEvent::Completed(completion))) => return Ok(Some(completion)),
@@ -454,12 +574,72 @@ fn invalid_history(error: yular_protocol::HistoryError) -> ErrorInfo {
     error_info(ErrorKind::Internal, error.to_string())
 }
 
+/// The ending of a turn whose request did not fit in the context window, in
+/// the words of what was tried. The front ends add what the user can do
+/// (`/compact`, `/new`), as they do for other errors.
+fn overflow(error: ErrorInfo, after_compacting: bool) -> ErrorInfo {
+    let message = if after_compacting {
+        format!(
+            "the conversation was compacted, but the request still does not fit in the model's \
+             context window ({})",
+            error.message
+        )
+    } else {
+        error.message
+    };
+    ErrorInfo { message, ..error }
+}
+
+/// How long to wait before retrying after `attempt` (counting from 1)
+/// failed with `error`, or `None` if the call must not be retried.
+///
+/// The caller has already checked the attempt count and whether the attempt
+/// streamed anything; this only looks at the failure itself.
+fn retry_delay(policy: &RetryPolicy, attempt: u32, error: &ProviderError) -> Option<Duration> {
+    if !error.is_retryable() {
+        return None;
+    }
+    if let Some(requested) = error.retry_after() {
+        // The provider knows best when it will serve again. A wait longer
+        // than the limit is not worth hiding behind a status line: the turn
+        // fails with the provider's delay in its error instead.
+        return (requested <= policy.max_retry_after).then_some(requested);
+    }
+    Some(backoff(policy, attempt, jitter_fraction()))
+}
+
+/// The wait after `attempt` failed without the provider naming one:
+/// `base_delay` doubled for every earlier retry, raised by `jitter` (a
+/// fraction from 0 to 1) times a tenth of itself, and capped at `max_delay`.
+fn backoff(policy: &RetryPolicy, attempt: u32, jitter: f64) -> Duration {
+    let doublings = attempt.saturating_sub(1).min(31);
+    let exponential = policy
+        .base_delay
+        .saturating_mul(1u32 << doublings)
+        .min(policy.max_delay);
+    let spread = exponential.mul_f64(jitter.clamp(0.0, 1.0) / 10.0);
+    exponential.saturating_add(spread).min(policy.max_delay)
+}
+
+/// A number from 0 to 1 that differs from one call to the next.
+///
+/// Jitter only needs to keep clients that failed together from retrying in
+/// lockstep, not to be unpredictable, so the clock's nanoseconds are enough
+/// and no random number generator is needed.
+fn jitter_fraction() -> f64 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.subsec_nanos());
+    f64::from(nanos % 1_000) / 1_000.0
+}
+
 fn provider_error(error: ProviderError) -> ErrorInfo {
     let kind = match &error {
         ProviderError::Auth(_) => ErrorKind::Auth,
         ProviderError::RateLimited { .. } => ErrorKind::RateLimited,
         ProviderError::Overloaded(_) => ErrorKind::Overloaded,
         ProviderError::InvalidRequest(_) => ErrorKind::InvalidRequest,
+        ProviderError::ContextOverflow(_) => ErrorKind::ContextOverflow,
         ProviderError::Network(_) => ErrorKind::Network,
         ProviderError::Api { .. } | ProviderError::Protocol(_) => ErrorKind::Provider,
     };
@@ -483,4 +663,84 @@ fn now_ms() -> i64 {
         .map_or(0, |duration| {
             i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn secs(value: f64) -> Duration {
+        Duration::from_secs_f64(value)
+    }
+
+    #[test]
+    fn the_default_waits_double_from_one_second_and_stop_at_thirty() {
+        let policy = RetryPolicy::default();
+        let waits: Vec<_> = (1..=4)
+            .map(|attempt| backoff(&policy, attempt, 0.0))
+            .collect();
+        assert_eq!(waits, [secs(1.0), secs(2.0), secs(4.0), secs(8.0)]);
+        assert_eq!(backoff(&policy, 6, 0.0), secs(30.0));
+        assert_eq!(backoff(&policy, u32::MAX, 1.0), secs(30.0));
+    }
+
+    #[test]
+    fn jitter_adds_at_most_a_tenth_and_never_passes_the_cap() {
+        let policy = RetryPolicy::default();
+        assert_eq!(backoff(&policy, 2, 1.0), secs(2.2));
+        assert_eq!(backoff(&policy, 2, 0.5), secs(2.1));
+        assert_eq!(backoff(&policy, 5, 1.0), secs(17.6));
+        assert_eq!(backoff(&policy, 6, 1.0), secs(30.0));
+        for _ in 0..100 {
+            let fraction = jitter_fraction();
+            assert!((0.0..1.0).contains(&fraction), "{fraction}");
+        }
+    }
+
+    #[test]
+    fn only_temporary_failures_get_a_delay() {
+        let policy = RetryPolicy::default();
+        for error in [
+            ProviderError::Overloaded("busy".into()),
+            ProviderError::Network("reset".into()),
+            ProviderError::Api {
+                status: 502,
+                message: "bad gateway".into(),
+            },
+            ProviderError::RateLimited {
+                retry_after: None,
+                message: "slow".into(),
+            },
+        ] {
+            let delay = retry_delay(&policy, 1, &error).expect("retried");
+            assert!(
+                delay >= secs(1.0) && delay <= secs(1.1),
+                "{error}: {delay:?}"
+            );
+        }
+        for error in [
+            ProviderError::Auth("no".into()),
+            ProviderError::InvalidRequest("prompt is too long".into()),
+            ProviderError::Protocol("garbled".into()),
+            ProviderError::Api {
+                status: 418,
+                message: "teapot".into(),
+            },
+        ] {
+            assert_eq!(retry_delay(&policy, 1, &error), None, "{error}");
+        }
+    }
+
+    #[test]
+    fn a_requested_delay_is_used_as_is_up_to_the_limit() {
+        let policy = RetryPolicy::default();
+        let limited = |seconds: u64| ProviderError::RateLimited {
+            retry_after: Some(Duration::from_secs(seconds)),
+            message: "slow".into(),
+        };
+        // Longer than doubling would reach, shorter than the limit.
+        assert_eq!(retry_delay(&policy, 1, &limited(45)), Some(secs(45.0)));
+        assert_eq!(retry_delay(&policy, 1, &limited(60)), Some(secs(60.0)));
+        assert_eq!(retry_delay(&policy, 1, &limited(61)), None);
+    }
 }

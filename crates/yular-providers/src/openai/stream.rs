@@ -401,6 +401,10 @@ fn usage(wire: WireUsage) -> Usage {
     }
 }
 
+/// The error code of a request that does not fit in the model's context
+/// window, in HTTP error bodies and in streams alike.
+pub(crate) const CONTEXT_LENGTH_EXCEEDED: &str = "context_length_exceeded";
+
 /// Maps an error reported inside the stream to a [`ProviderError`].
 ///
 /// These errors arrive after the HTTP response started with status 200, so
@@ -434,13 +438,11 @@ pub(crate) fn stream_error(code: Option<&str>, message: Option<String>) -> Provi
         | "chatpass_v2_scope_not_authorized"
         | "chatpass_v2_invalid_authorization_context" => ProviderError::Auth(message),
         "subscription_sharing_unsupported_capability" => ProviderError::InvalidRequest(message),
-        // Problems with the input itself (bad prompt, bad image, too long,
-        // blocked by a usage policy): sending it again unchanged cannot work.
-        _ if code.starts_with("invalid_")
-            || code.contains("image")
-            || code.contains("policy")
-            || code == "context_length_exceeded" =>
-        {
+        // Too long: only a shorter conversation can work.
+        CONTEXT_LENGTH_EXCEEDED => ProviderError::ContextOverflow(message),
+        // Problems with the input itself (bad prompt, bad image, blocked by a
+        // usage policy): sending it again unchanged cannot work.
+        _ if code.starts_with("invalid_") || code.contains("image") || code.contains("policy") => {
             ProviderError::InvalidRequest(message)
         }
         // Everything else, `server_error` included, is a failure on the

@@ -9,7 +9,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
-use yular_core::{OpenMode, SessionHandle, SessionSetup, YularDirs, start_session};
+use yular_core::{
+    CompactionPolicy, OpenMode, RetryPolicy, SessionHandle, SessionSetup, YularDirs, start_session,
+};
 use yular_protocol::*;
 use yular_providers::{Completion, EventStream, Provider, ProviderError, Request, StreamEvent};
 use yular_store::{MemoryStore, SessionStore};
@@ -58,7 +60,16 @@ impl Provider for FakeProvider {
     }
     async fn stream(&self, request: Request) -> Result<EventStream, ProviderError> {
         validate_history(&request.messages).unwrap();
-        if let Some((store, id)) = self.checkpoint.lock().unwrap().as_ref() {
+        // A summary call of a compaction sends a transcript, not the
+        // history, and offers no tools; every turn's call offers some.
+        let turn_call = !request.tools.is_empty();
+        if let Some((store, id)) = self
+            .checkpoint
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|_| turn_call)
+        {
             // This comparison runs at every model-call boundary and proves
             // that a later call never races an uncommitted history write.
             assert_eq!(store.load_session(id).unwrap().messages, request.messages);
@@ -215,6 +226,8 @@ pub struct Fixture {
     pub read: Arc<FakeTool>,
     pub write: Arc<FakeTool>,
     pub shell: Arc<FakeTool>,
+    /// The compaction policy of sessions opened from now on.
+    pub compaction: CompactionPolicy,
 }
 
 impl Fixture {
@@ -238,6 +251,7 @@ impl Fixture {
             read: FakeTool::new("read", false),
             write: FakeTool::new("write", false),
             shell: FakeTool::new("shell", false),
+            compaction: CompactionPolicy::default(),
         }
     }
 
@@ -252,6 +266,10 @@ impl Fixture {
             max_output_tokens: 100,
             max_steps: 5,
             allow_all: false,
+            // Most tests script one failure per call; the retry tests set
+            // their own policy.
+            retry: RetryPolicy::disabled(),
+            compaction: self.compaction,
             open,
         }
     }

@@ -4,7 +4,8 @@
 //! The adaptation is thin on purpose. [`CliHost`] already does the work and
 //! words its errors; this module converts types, labels the credentials and
 //! shortens paths for display, and turns the line printer's output into the
-//! interface's progress lines.
+//! interface's progress lines. It also stops the MCP servers once the
+//! interface is done with them.
 
 use std::future::Future;
 use std::process::ExitCode;
@@ -12,13 +13,16 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use tokio::sync::mpsc;
+use yular_mcp::ServerStatus;
 use yular_tui::Language;
 use yular_tui::host::{
-    AuthProvider, HostError, OpenRequest, OpenTarget, Opened, SessionSummary, Startup,
+    AuthProvider, HostError, HostErrorKind, McpServerState, McpServerStatus, McpStatus,
+    OpenRequest, OpenTarget, Opened, SessionSummary, Startup,
 };
 
 use crate::args::{Args, SignInProvider};
 use crate::host::{self, CliHost};
+use crate::mcp::McpServers;
 use crate::output::Printer;
 use crate::setup::ProviderKind;
 use crate::text;
@@ -33,13 +37,16 @@ pub fn wanted(args: &Args, interactive: bool) -> bool {
 
 /// Runs the interface until the user leaves it. Opening the first session
 /// may fail (typically: no credentials yet); the interface starts anyway and
-/// says why, so the user can sign in with `/login`.
+/// says why, so the user can sign in with `/login`. The MCP servers, already
+/// started, are stopped on the way out, however the interface ended.
 pub async fn run(host: CliHost, args: &Args, printer: &Printer) -> ExitCode {
+    // An `--ephemeral` session lives in memory and is gone once yular exits.
+    let resumable = !args.ephemeral;
     let initial = host
         .open_startup(args)
         .await
-        .map(for_display)
-        .map_err(host_error);
+        .map(|opened| for_display(opened, resumable))
+        .map_err(open_error);
     let language = host
         .language()
         .and_then(|code| Language::from_code(&code))
@@ -48,6 +55,12 @@ pub async fn run(host: CliHost, args: &Args, printer: &Printer) -> ExitCode {
         .settings_warning()
         .map(str::to_owned)
         .into_iter()
+        .chain(
+            host.mcp()
+                .warnings()
+                .iter()
+                .map(|warning| text::warning(warning)),
+        )
         .collect();
     let startup = Startup {
         version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -57,8 +70,12 @@ pub async fn run(host: CliHost, args: &Args, printer: &Printer) -> ExitCode {
         initial,
         notices,
     };
-    let host: Arc<dyn yular_tui::Host> = Arc::new(Interface { host });
-    match yular_tui::run(host, startup).await {
+    let interface = Arc::new(Interface { host, resumable });
+    let shared: Arc<dyn yular_tui::Host> = interface.clone();
+    let result = yular_tui::run(shared, startup).await;
+    // The interface has closed its sessions by now, or given up waiting.
+    interface.host.shutdown_mcp().await;
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             // `run` has put the terminal back by now, so this is readable.
@@ -71,6 +88,8 @@ pub async fn run(host: CliHost, args: &Args, printer: &Printer) -> ExitCode {
 /// [`CliHost`] as the interface sees it.
 struct Interface {
     host: CliHost,
+    /// Whether the sessions it opens are saved (not `--ephemeral`).
+    resumable: bool,
 }
 
 #[async_trait]
@@ -88,8 +107,8 @@ impl yular_tui::Host for Interface {
         self.host
             .open(request)
             .await
-            .map(for_display)
-            .map_err(host_error)
+            .map(|opened| for_display(opened, self.resumable))
+            .map_err(open_error)
     }
 
     async fn sessions(&self, all: bool) -> Result<Vec<SessionSummary>, HostError> {
@@ -140,12 +159,50 @@ impl yular_tui::Host for Interface {
     async fn save_language(&self, language: Language) -> Result<(), HostError> {
         self.host.save_language(language.code()).map_err(host_error)
     }
+
+    async fn mcp_status(&self) -> McpStatus {
+        mcp_status(self.host.mcp())
+    }
+}
+
+/// The MCP servers as `/mcp` shows them: the file's path shortened for
+/// display, and each server's state and tool names.
+fn mcp_status(servers: &McpServers) -> McpStatus {
+    McpStatus {
+        config_path: text::display_path(servers.path()),
+        config_found: servers.found(),
+        problems: servers.problems(),
+        servers: servers
+            .servers()
+            .iter()
+            .map(|report| McpServerStatus {
+                name: report.name.clone(),
+                state: match &report.status {
+                    ServerStatus::Connected => McpServerState::Connected {
+                        server: report
+                            .info
+                            .as_ref()
+                            .map_or_else(|| "?".to_owned(), |info| info.name.clone()),
+                        version: report
+                            .info
+                            .as_ref()
+                            .map_or_else(|| "?".to_owned(), |info| info.version.clone()),
+                    },
+                    ServerStatus::Failed { reason } => McpServerState::Failed {
+                        reason: reason.clone(),
+                    },
+                    ServerStatus::Disabled => McpServerState::Disabled,
+                },
+                tools: report.tools.iter().map(|tool| tool.name.clone()).collect(),
+            })
+            .collect(),
+    }
 }
 
 /// The opened session with what the interface shows about it: the
 /// credentials as a label, and the session's directory (a resumed session
 /// keeps its own) with the home directory as `~`.
-fn for_display(opened: host::Opened) -> Opened {
+fn for_display(opened: host::Opened, resumable: bool) -> Opened {
     let credential = text::credential_label(opened.credentials, opened.account.as_deref());
     let cwd = text::display_path(&opened.session.info().cwd);
     Opened {
@@ -154,6 +211,7 @@ fn for_display(opened: host::Opened) -> Opened {
         cwd,
         history: opened.history,
         notice: opened.notice,
+        resumable,
     }
 }
 
@@ -164,6 +222,19 @@ fn host_error(message: String) -> HostError {
     match message.strip_prefix("error: ") {
         Some(rest) => HostError::new(rest),
         None => HostError::new(message),
+    }
+}
+
+/// An opening error as the interface shows it: as [`host_error`], and marked
+/// as one that signing in fixes when it is.
+fn open_error(error: host::OpenError) -> HostError {
+    let kind = match error {
+        host::OpenError::NoCredentials(_) => HostErrorKind::SignInNeeded,
+        host::OpenError::Other(_) => HostErrorKind::Other,
+    };
+    HostError {
+        kind,
+        ..host_error(error.into_message())
     }
 }
 
@@ -271,6 +342,7 @@ mod tests {
         assert!(!wanted(&args(&["-p", "fix it"]), true));
         assert!(!wanted(&args(&["--json"]), true));
         assert!(!wanted(&args(&["auth"]), true));
+        assert!(!wanted(&args(&["mcp"]), true));
         assert!(!wanted(&args(&["sessions"]), true));
         assert!(!wanted(&args(&["login", "openai"]), true));
     }
@@ -358,6 +430,10 @@ mod tests {
     }
 
     fn fixture(pairs: &[(&str, &str)]) -> Fixture {
+        fixture_with(pairs, true)
+    }
+
+    fn fixture_with(pairs: &[(&str, &str)], resumable: bool) -> Fixture {
         let temp = tempfile::tempdir().unwrap();
         let project = temp.path().join("project");
         std::fs::create_dir(&project).unwrap();
@@ -373,7 +449,7 @@ mod tests {
         let host = CliHost::new(HostSetup {
             env: Environment::from_pairs(&pairs),
             dirs: YularDirs {
-                config_dir,
+                config_dir: config_dir.clone(),
                 data_dir: temp.path().join("data"),
             },
             store: store.clone(),
@@ -382,12 +458,13 @@ mod tests {
             allow_all: false,
             provider: None,
             model: None,
+            mcp: crate::mcp::McpServers::not_started(&config_dir),
         });
         Fixture {
             _temp: temp,
             cwd,
             store,
-            interface: Interface { host },
+            interface: Interface { host, resumable },
         }
     }
 
@@ -416,8 +493,18 @@ mod tests {
         assert_eq!(opened.notice, None);
         let (handle, view) = opened.into_parts();
         assert_eq!(view.provider, "openai");
+        assert!(view.resumable);
         handle.send(Command::Shutdown).unwrap();
         handle.closed().await;
+    }
+
+    #[tokio::test]
+    async fn an_ephemeral_session_is_opened_as_one_that_cannot_be_resumed() {
+        let fixture = fixture_with(&[("OPENAI_API_KEY", "o-key")], false);
+        let opened = fixture.interface.open(new_session()).await.unwrap();
+        assert!(!opened.resumable);
+        opened.session.send(Command::Shutdown).unwrap();
+        opened.session.closed().await;
     }
 
     #[tokio::test]
@@ -452,6 +539,31 @@ mod tests {
         let error = fixture.interface.open(new_session()).await.err().unwrap();
         let line_mode = text::setup_error(&crate::setup::SetupError::NoApiKey);
         assert_eq!(format!("error: {}", error.message), line_mode);
+        assert_eq!(error.kind, HostErrorKind::SignInNeeded);
+    }
+
+    #[tokio::test]
+    async fn a_session_that_matches_nothing_is_not_an_error_signing_in_fixes() {
+        let fixture = fixture(&[("OPENAI_API_KEY", "o-key")]);
+        let error = fixture
+            .interface
+            .open(OpenRequest {
+                target: OpenTarget::Resume("zzzz".into()),
+                ..new_session()
+            })
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.kind, HostErrorKind::Other);
+        assert!(!error.message.starts_with("error: "), "{}", error.message);
+    }
+
+    #[test]
+    fn opening_errors_keep_their_words_and_say_whether_signing_in_fixes_them() {
+        let error = open_error(host::OpenError::NoCredentials("error: no key".into()));
+        assert_eq!(error, HostError::sign_in_needed("no key"));
+        let error = open_error(host::OpenError::Other("error: no session matches".into()));
+        assert_eq!(error, HostError::new("no session matches"));
     }
 
     #[cfg(debug_assertions)]
@@ -476,6 +588,40 @@ mod tests {
         let saved = futures::executor::block_on(fixture.interface.save_language(Language::Tr));
         assert_eq!(saved, Ok(()));
         assert_eq!(fixture.interface.host.language().as_deref(), Some("tr"));
+    }
+
+    #[tokio::test]
+    async fn the_mcp_report_gives_each_server_its_state_and_the_files_problems() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            crate::mcp::config_path(temp.path()),
+            "colour = 1\n[servers.broken]\ncommand = \"boyle-bir-komut-yok\"\n\
+             [servers.off]\ncommand = \"x\"\nenabled = false\n",
+        )
+        .unwrap();
+        let printer = crate::output::testing::Capture::default().printer();
+        let servers = McpServers::start(temp.path(), temp.path(), &printer).await;
+        let status = mcp_status(&servers);
+        assert_eq!(
+            status.config_path,
+            text::display_path(&crate::mcp::config_path(temp.path()))
+        );
+        assert!(status.config_found);
+        assert_eq!(status.problems.len(), 1);
+        assert!(status.problems[0].contains("`colour`"), "{status:?}");
+        assert_eq!(status.servers.len(), 2);
+        assert_eq!(status.servers[0].name, "broken");
+        assert!(
+            matches!(&status.servers[0].state, McpServerState::Failed { reason }
+                if reason.contains("boyle-bir-komut-yok")),
+            "{status:?}"
+        );
+        assert!(status.servers[0].tools.is_empty());
+        assert_eq!(status.servers[1].state, McpServerState::Disabled);
+
+        let none = mcp_status(&McpServers::not_started(temp.path()));
+        assert!(!none.config_found);
+        assert!(none.servers.is_empty() && none.problems.is_empty());
     }
 
     #[test]

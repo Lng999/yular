@@ -4,13 +4,15 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, watch};
 use yular_permissions::Engine;
 use yular_protocol::{
-    Command, Event, EventEnvelope, Message, SessionId, ToolSpec, validate_history,
+    Command, CompactionTrigger, Event, EventEnvelope, Message, SessionId, ToolSpec,
+    validate_history,
 };
 use yular_store::{
     NewSession, SessionRecord, SessionStore, SessionUpdate, StoreError, StoredSession,
 };
 
-use crate::control::Control;
+use crate::compaction::Outcome;
+use crate::control::{Activity, Control};
 use crate::{
     CoreError, OpenMode, SessionClosed, SessionInfo, SessionSetup, instructions,
     normalise_canonical_path, permissions,
@@ -113,6 +115,10 @@ pub(crate) struct Actor {
     pub specs: Vec<ToolSpec>,
     pub control: Control,
     pub next_turn: u64,
+    /// The whole input of the last model call that completed, as the
+    /// provider counted it: the only real measure of how full the context
+    /// is. Unknown after opening and after a compaction.
+    pub last_input_tokens: Option<u64>,
     // A conflict must never be merged. A reload failure also makes further
     // calls unsafe because the current saved state cannot be established.
     pub unavailable: bool,
@@ -216,6 +222,7 @@ pub(crate) async fn start(setup: SessionSetup) -> Result<SessionHandle, CoreErro
         specs: setup.tools.iter().map(|tool| tool.spec()).collect(),
         setup,
         control: Control::new(receiver, hub.clone()),
+        last_input_tokens: None,
         unavailable: false,
     };
     tokio::spawn(async move {
@@ -262,8 +269,25 @@ impl Actor {
                     self.control.reject("input must contain visible text");
                 }
                 Command::SendInput { text } => {
-                    self.control.begin_turn();
+                    self.control.begin(Activity::Turn);
                     self.run_turn(text).await;
+                    if self.control.shutdown {
+                        break;
+                    }
+                }
+                Command::Compact if self.unavailable => {
+                    self.control
+                        .reject("the session must be reopened before it can be compacted");
+                }
+                Command::Compact => {
+                    self.control.begin(Activity::Compaction);
+                    // Compacting outside a turn is no turn: the compaction
+                    // events alone report it.
+                    if let Outcome::Nothing = self.compact(CompactionTrigger::Manual).await {
+                        self.control.reject(
+                            "there is nothing to compact yet: the conversation is still short",
+                        );
+                    }
                     if self.control.shutdown {
                         break;
                     }

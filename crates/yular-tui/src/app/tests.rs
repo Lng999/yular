@@ -9,7 +9,7 @@ use yular_protocol::{
 };
 
 use super::*;
-use crate::host::SessionSummary;
+use crate::host::{McpServerStatus, SessionSummary};
 
 const WIDTH: usize = 80;
 const HEIGHT: usize = 30;
@@ -30,6 +30,7 @@ fn view(n: u32) -> SessionView {
         warnings: Vec::new(),
         history: Vec::new(),
         notice: None,
+        resumable: true,
     }
 }
 
@@ -740,6 +741,86 @@ fn esc_and_ctrl_c_interrupt_a_running_turn_once() {
     );
 }
 
+fn retrying(attempt: u32, delay_ms: u64) -> Event {
+    Event::Retrying {
+        attempt,
+        max_attempts: 5,
+        delay_ms,
+        error: ErrorInfo {
+            kind: ErrorKind::Overloaded,
+            message: "provider overloaded: Overloaded\nmore detail".into(),
+            retry_after_ms: None,
+        },
+    }
+}
+
+#[test]
+fn a_retry_counts_down_in_the_status_line_and_leaves_a_muted_note() {
+    let mut harness = Harness::session();
+    harness.start_turn("hello");
+    harness.event(retrying(1, 2_000));
+    let live = harness.live_text();
+    assert!(live.contains("Retrying in 2s…"), "{live}");
+    assert!(live.contains("attempt 2/5"), "{live}");
+    assert!(live.contains("esc to interrupt"), "{live}");
+    let committed = harness.committed_text();
+    assert!(
+        committed.contains(
+            "Temporary error: provider overloaded: Overloaded — retrying (attempt 2 of 5)"
+        ),
+        "{committed}"
+    );
+    assert!(!committed.contains("more detail"), "{committed}");
+
+    harness.advance(Duration::from_millis(1_200));
+    assert!(harness.live_text().contains("Retrying in 1s…"));
+    // Once the wait is over the next attempt is running.
+    harness.advance(Duration::from_secs(1));
+    let live = harness.live_text();
+    assert!(live.contains("Thinking…"), "{live}");
+    assert!(!live.contains("Retrying"), "{live}");
+
+    // A second retry, then the answer streams normally.
+    harness.event(retrying(2, 4_000));
+    assert!(harness.live_text().contains("attempt 3/5"));
+    harness.event(Event::TextDelta { text: "Hi".into() });
+    let live = harness.live_text();
+    assert!(live.contains("Working…"), "{live}");
+    assert!(!live.contains("Retrying"), "{live}");
+    harness.finish_turn();
+    assert!(!harness.app.is_busy());
+}
+
+#[test]
+fn a_retry_wait_can_be_interrupted_with_esc() {
+    let mut harness = Harness::session();
+    harness.start_turn("hello");
+    harness.event(retrying(1, 8_000));
+    assert_eq!(harness.key(esc()), [Effect::Send(Command::Interrupt)]);
+    let live = harness.live_text();
+    assert!(live.contains("Interrupting…"), "{live}");
+    assert!(!live.contains("Retrying"), "{live}");
+}
+
+#[test]
+fn a_retry_is_shown_in_turkish_too() {
+    let mut harness = Harness::with(StartupView {
+        language: Language::Tr,
+        ..startup(Ok(view(1)))
+    });
+    harness.start_turn("merhaba");
+    harness.event(retrying(1, 1_000));
+    let live = harness.live_text();
+    assert!(live.contains("1 sn sonra yeniden denenecek…"), "{live}");
+    assert!(live.contains("deneme 2/5"), "{live}");
+    assert!(live.contains("kesmek için esc"), "{live}");
+    assert!(
+        harness.committed_text().contains(
+            "Geçici hata: provider overloaded: Overloaded — yeniden denenecek (deneme 2/5)"
+        )
+    );
+}
+
 #[test]
 fn ctrl_c_clears_the_input_before_anything_else() {
     let mut harness = Harness::session();
@@ -1243,7 +1324,7 @@ fn logout_reopens_a_session_that_used_the_provider() {
 
 #[test]
 fn starting_without_a_session_then_signing_in_opens_one() {
-    let mut harness = Harness::new(Err(HostError::new("no credentials found")));
+    let mut harness = Harness::new(Err(HostError::sign_in_needed("no credentials found")));
     let text = harness.committed_text();
     assert!(text.contains("no session — sign in with /login"), "{text}");
     assert!(text.contains("Error: no credentials found"));
@@ -1331,6 +1412,78 @@ fn exit_prints_how_to_resume() {
     let mut harness = Harness::session();
     assert_eq!(harness.submit("/quit"), [Effect::Exit]);
     assert!(harness.committed_text().contains("yular --resume 00000001"));
+}
+
+#[test]
+fn exiting_a_session_that_is_not_saved_prints_no_way_to_resume_it() {
+    let mut harness = Harness::new(Ok(SessionView {
+        resumable: false,
+        ..view(1)
+    }));
+    assert_eq!(harness.submit("/exit"), [Effect::Exit]);
+    let text = harness.committed_text();
+    assert!(!text.contains("--resume"), "{text}");
+}
+
+#[test]
+fn status_says_when_the_session_is_not_saved() {
+    let mut harness = Harness::new(Ok(SessionView {
+        resumable: false,
+        ..view(1)
+    }));
+    harness.submit("/status");
+    let text = harness.committed_text();
+    assert!(
+        text.contains("Session: 0192f0c4-6b1e-7c3a-9d2f-000000000001 (not saved"),
+        "{text}"
+    );
+
+    let mut harness = Harness::session();
+    harness.submit("/status");
+    let text = harness.committed_text();
+    assert!(!text.contains("not saved"), "{text}");
+}
+
+#[test]
+fn a_startup_failure_signing_in_would_not_fix_shows_no_sign_in_hint() {
+    let harness = Harness::new(Err(HostError::new("no session matches yokboyle")));
+    let text = harness.committed_text();
+    assert!(
+        text.contains("Error: no session matches yokboyle"),
+        "{text}"
+    );
+    assert!(!text.contains(Language::En.text(Text::StartHint)), "{text}");
+
+    let harness = Harness::new(Err(HostError::sign_in_needed("no credentials found")));
+    assert!(
+        harness
+            .committed_text()
+            .contains(Language::En.text(Text::StartHint))
+    );
+}
+
+#[test]
+fn a_failed_open_without_a_session_hints_at_signing_in_only_when_that_fixes_it() {
+    let mut harness = Harness::new(Err(HostError::new("no session matches x")));
+    harness.submit("/resume ab12");
+    harness
+        .app
+        .open_finished(Err(HostError::new("no session matches ab12")));
+    harness.render();
+    let text = harness.committed_text();
+    assert!(text.contains("Could not open the session: no session matches ab12"));
+    assert!(!text.contains(Language::En.text(Text::StartHint)), "{text}");
+
+    harness.submit("/new");
+    harness
+        .app
+        .open_finished(Err(HostError::sign_in_needed("no credentials")));
+    harness.render();
+    assert!(
+        harness
+            .committed_text()
+            .contains(Language::En.text(Text::StartHint))
+    );
 }
 
 // --- Resumed history ------------------------------------------------------------------
@@ -1576,4 +1729,573 @@ fn every_size_renders_without_panicking_or_overflowing() {
     harness.type_text(&"z".repeat(2_000));
     harness.app.input(Input::Paste("p".repeat(5_000)));
     sweep(&mut harness);
+}
+
+// --- /mcp ----------------------------------------------------------------------------
+
+fn mcp_status() -> McpStatus {
+    McpStatus {
+        config_path: "~/.config/yular/mcp.toml".into(),
+        config_found: true,
+        problems: vec!["MCP configuration: unknown key `colour` (ignored).".into()],
+        servers: vec![
+            McpServerStatus {
+                name: "docs".into(),
+                state: McpServerState::Connected {
+                    server: "docs-server".into(),
+                    version: "1.2.3".into(),
+                },
+                tools: vec!["docs__search".into(), "docs__fetch".into()],
+            },
+            McpServerStatus {
+                name: "empty".into(),
+                state: McpServerState::Connected {
+                    server: "empty-server".into(),
+                    version: "0.1".into(),
+                },
+                tools: Vec::new(),
+            },
+            McpServerStatus {
+                name: "broken".into(),
+                state: McpServerState::Failed {
+                    reason: "`nope` could not be run: program not found.".into(),
+                },
+                tools: Vec::new(),
+            },
+            McpServerStatus {
+                name: "off".into(),
+                state: McpServerState::Disabled,
+                tools: Vec::new(),
+            },
+        ],
+    }
+}
+
+#[test]
+fn mcp_asks_the_host_and_lists_each_server_with_its_tools_or_why_it_failed() {
+    let mut harness = Harness::session();
+    assert_eq!(harness.submit("/mcp"), [Effect::McpStatus]);
+    assert!(harness.app.mcp_status_received(mcp_status()).is_empty());
+    harness.render();
+    let text = harness.committed_text();
+    for expected in [
+        "> /mcp",
+        "MCP servers (from ~/.config/yular/mcp.toml):",
+        "  docs: connected · docs-server 1.2.3",
+        "    tools (2): docs__search, docs__fetch",
+        "  empty: connected · empty-server 0.1",
+        "    it offers no tools",
+        "  broken: did not start: `nope` could not be run: program not found.",
+        "  off: disabled (enabled = false)",
+        "Warning: MCP configuration: unknown key `colour` (ignored).",
+        "MCP tools ask before every call",
+    ] {
+        assert!(text.contains(expected), "{expected} in {text}");
+    }
+    assert!(!text.contains("To add one"), "{text}");
+}
+
+#[test]
+fn mcp_works_during_a_turn_and_without_a_session() {
+    let mut harness = Harness::session();
+    harness.start_turn("x");
+    assert_eq!(harness.submit("/mcp"), [Effect::McpStatus]);
+
+    let mut harness = Harness::new(Err(HostError::sign_in_needed("no credentials")));
+    assert_eq!(harness.submit("/mcp"), [Effect::McpStatus]);
+}
+
+#[test]
+fn mcp_without_a_configuration_says_where_it_goes_and_how_to_add_a_server() {
+    let mut harness = Harness::session();
+    harness.submit("/mcp");
+    harness.app.mcp_status_received(McpStatus {
+        config_path: "~/.config/yular/mcp.toml".into(),
+        ..McpStatus::default()
+    });
+    harness.render();
+    let text = harness.committed_text();
+    assert!(
+        text.contains(
+            "No MCP servers are configured. yular reads them from ~/.config/yular/mcp.toml."
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("To add one, write a [servers.<name>] table"),
+        "{text}"
+    );
+    assert!(!text.contains("MCP tools ask before every call"), "{text}");
+
+    // A file that exists but configures nothing says so instead.
+    harness.submit("/mcp");
+    harness.app.mcp_status_received(McpStatus {
+        config_path: "~/mcp.toml".into(),
+        config_found: true,
+        problems: vec!["~/mcp.toml could not be used: not valid TOML".into()],
+        servers: Vec::new(),
+    });
+    harness.render();
+    let text = harness.committed_text();
+    assert!(
+        text.contains("~/mcp.toml configures no MCP servers."),
+        "{text}"
+    );
+    assert!(
+        text.contains("Warning: ~/mcp.toml could not be used"),
+        "{text}"
+    );
+}
+
+#[test]
+fn mcp_is_shown_in_turkish_too() {
+    let mut harness = Harness::session();
+    harness.submit("/language tr");
+    harness.submit("/mcp");
+    harness.app.mcp_status_received(mcp_status());
+    harness.render();
+    let text = harness.committed_text();
+    for expected in [
+        "MCP sunucuları (~/.config/yular/mcp.toml dosyasından):",
+        "  docs: bağlı · docs-server 1.2.3",
+        "    araçlar (2): docs__search, docs__fetch",
+        "    hiç araç sunmuyor",
+        "  broken: başlatılamadı: `nope` could not be run",
+        "  off: devre dışı (enabled = false)",
+        "Uyarı: MCP configuration",
+        "MCP araçları her çağrıdan önce sorar",
+    ] {
+        assert!(text.contains(expected), "{expected} in {text}");
+    }
+
+    harness.submit("/mcp");
+    harness.app.mcp_status_received(McpStatus {
+        config_path: "~/mcp.toml".into(),
+        ..McpStatus::default()
+    });
+    harness.render();
+    let text = harness.committed_text();
+    assert!(
+        text.contains(
+            "Yapılandırılmış MCP sunucusu yok. yular onları ~/mcp.toml dosyasından okur."
+        ),
+        "{text}"
+    );
+    assert!(text.contains("Eklemek için oraya"), "{text}");
+}
+
+#[test]
+fn mcp_is_in_the_slash_menu_and_in_help() {
+    let mut harness = Harness::session();
+    harness.type_text("/mc");
+    let live = harness.live_text();
+    assert!(live.contains("❯ /mcp"), "{live}");
+    assert!(
+        live.contains("Show the MCP servers and their tools"),
+        "{live}"
+    );
+    harness.key(Key::ctrl('c'));
+    harness.submit("/help");
+    let text = harness.committed_text();
+    assert!(text.contains("/mcp"), "{text}");
+    assert!(
+        text.contains("Show the MCP servers and their tools"),
+        "{text}"
+    );
+}
+
+#[test]
+fn an_mcp_tool_call_asks_with_the_server_the_tool_and_its_arguments() {
+    let mut harness = Harness::session();
+    harness.start_turn("search the docs");
+    harness.event(Event::ApprovalRequested {
+        request: ApprovalRequest {
+            request_id: "q1".into(),
+            tool_use_id: "t1".into(),
+            tool_name: "docs__search".into(),
+            summary: "docs: search {\"q\":\"retry\"}".into(),
+            input: json!({ "q": "retry" }),
+            access: AccessInfo::Unknown,
+            options: Vec::new(),
+        },
+    });
+    let live = harness.live_text();
+    assert!(live.contains("Use the docs__search tool"), "{live}");
+    assert!(live.contains("docs: search {\"q\":\"retry\"}"), "{live}");
+    assert!(!live.contains("remember"), "{live}");
+    assert_eq!(
+        harness.key(Key::char('y')),
+        resolve(ApprovalDecision::Allow)
+    );
+    assert!(
+        harness
+            .committed_text()
+            .contains("docs: search {\"q\":\"retry\"} — Allowed")
+    );
+}
+
+// --- Without a session, hints that fit the reason ------------------------------------
+
+#[test]
+fn without_a_session_for_a_reason_other_than_sign_in_nothing_points_only_to_login() {
+    let mut harness = Harness::new(Err(HostError::new("no session matches zzzz")));
+    let text = harness.committed_text();
+    assert!(
+        text.contains("no session — /resume, /new or /login"),
+        "{text}"
+    );
+    assert!(!text.contains("no session — sign in with /login"), "{text}");
+
+    assert!(harness.submit("hello").is_empty());
+    assert_eq!(harness.editor(), "hello");
+    let text = harness.committed_text();
+    assert!(
+        text.contains("No session is open. Open one with /resume or /new, or sign in with /login"),
+        "{text}"
+    );
+    assert!(!text.contains("Sign in with /login first"), "{text}");
+
+    // Once opening fails for want of credentials, the hint is about signing in.
+    harness.key(Key::ctrl('c'));
+    harness.submit("/new");
+    harness
+        .app
+        .open_finished(Err(HostError::sign_in_needed("no credentials")));
+    harness.render();
+    harness.submit("hello");
+    assert!(
+        harness
+            .committed_text()
+            .contains("No session is open. Sign in with /login first")
+    );
+}
+
+#[test]
+fn without_a_session_the_hints_are_in_turkish_too() {
+    let harness = Harness::with(StartupView {
+        language: Language::Tr,
+        ..startup(Err(HostError::new("eşleşen oturum yok")))
+    });
+    assert!(
+        harness
+            .committed_text()
+            .contains("oturum yok — /resume, /new ya da /login")
+    );
+    let mut harness = Harness::with(StartupView {
+        language: Language::Tr,
+        ..startup(Err(HostError::sign_in_needed("anahtar yok")))
+    });
+    assert!(
+        harness
+            .committed_text()
+            .contains("oturum yok — /login ile giriş yapın")
+    );
+    harness.submit("merhaba");
+    assert!(
+        harness
+            .committed_text()
+            .contains("Açık oturum yok. Önce /login ile giriş yapın")
+    );
+
+    let mut harness = Harness::with(StartupView {
+        language: Language::Tr,
+        ..startup(Err(HostError::new("eşleşen oturum yok")))
+    });
+    harness.submit("merhaba");
+    assert!(
+        harness
+            .committed_text()
+            .contains("Açık oturum yok. /resume ya da /new ile bir oturum açın")
+    );
+}
+
+#[test]
+fn a_session_that_closed_by_itself_does_not_send_the_user_to_sign_in() {
+    let mut harness = Harness::session();
+    harness.app.session_closed();
+    harness.render();
+    harness.submit("hello");
+    let text = harness.committed_text();
+    assert!(text.contains("Open one with /resume or /new"), "{text}");
+}
+
+// --- Compaction ----------------------------------------------------------------------
+
+fn compaction_started(trigger: CompactionTrigger) -> Event {
+    Event::CompactionStarted {
+        trigger,
+        messages: 124,
+    }
+}
+
+fn compaction_finished(trigger: CompactionTrigger) -> Event {
+    Event::CompactionFinished {
+        trigger,
+        messages_before: 124,
+        messages_after: 9,
+        usage: Usage {
+            input_tokens: 1_000,
+            output_tokens: 200,
+            ..Usage::default()
+        },
+    }
+}
+
+/// A harness whose `/compact` has been sent and has started.
+fn compacting() -> Harness {
+    let mut harness = Harness::session();
+    assert_eq!(harness.submit("/compact"), [Effect::Send(Command::Compact)]);
+    assert!(harness.app.is_busy());
+    harness.event(compaction_started(CompactionTrigger::Manual));
+    harness
+}
+
+#[test]
+fn compact_sends_the_command_and_shows_a_status_line_until_it_finishes() {
+    let mut harness = compacting();
+    let live = harness.live_text();
+    assert!(live.contains("Compacting the conversation…"), "{live}");
+    assert!(live.contains("esc to cancel"), "{live}");
+    // Nothing explains a compaction the user asked for.
+    assert!(!harness.committed_text().contains("getting long"));
+
+    let effects = harness.event(compaction_finished(CompactionTrigger::Manual));
+    assert!(effects.is_empty());
+    assert!(!harness.app.is_busy());
+    assert!(
+        harness
+            .committed_text()
+            .contains("Compacted: 124 → 9 messages")
+    );
+    assert!(!harness.live_text().contains("Compacting"));
+    // Its cost counts towards the session; the old context size is gone.
+    harness.submit("/status");
+    let text = harness.committed_text();
+    assert!(
+        text.contains("Tokens: 1.0k in · 200 out · last context 0"),
+        "{text}"
+    );
+}
+
+#[test]
+fn input_during_a_compaction_is_queued_and_sent_after_it() {
+    let mut harness = compacting();
+    assert!(harness.submit("next question").is_empty());
+    assert!(harness.live_text().contains("↳ next question  · queued"));
+    let effects = harness.event(compaction_finished(CompactionTrigger::Manual));
+    assert_eq!(
+        effects,
+        [Effect::Send(Command::SendInput {
+            text: "next question".into()
+        })]
+    );
+    assert!(harness.app.is_busy());
+}
+
+#[test]
+fn esc_cancels_a_compaction_and_the_queue_comes_back() {
+    let mut harness = compacting();
+    harness.submit("queued");
+    assert_eq!(harness.key(esc()), [Effect::Send(Command::Interrupt)]);
+    assert!(harness.live_text().contains("Interrupting…"));
+    harness.event(Event::CompactionInterrupted {
+        trigger: CompactionTrigger::Manual,
+    });
+    assert!(!harness.app.is_busy());
+    assert_eq!(harness.editor(), "queued");
+    assert!(
+        harness
+            .committed_text()
+            .contains("Compacting cancelled; the conversation is unchanged.")
+    );
+}
+
+#[test]
+fn a_failed_compaction_says_why_and_leaves_the_app_idle() {
+    let mut harness = compacting();
+    harness.event(Event::CompactionFailed {
+        trigger: CompactionTrigger::Manual,
+        error: ErrorInfo {
+            kind: ErrorKind::Network,
+            message: "network error: reset\nmore detail".into(),
+            retry_after_ms: None,
+        },
+        usage: Usage::default(),
+    });
+    assert!(!harness.app.is_busy());
+    let text = harness.committed_text();
+    assert!(
+        text.contains("Compacting failed, the conversation is unchanged: network error: reset"),
+        "{text}"
+    );
+    assert!(!text.contains("more detail"));
+}
+
+#[test]
+fn a_refused_compaction_leaves_the_app_idle() {
+    let mut harness = Harness::session();
+    harness.submit("/compact");
+    harness.event(Event::CommandRejected {
+        reason: "there is nothing to compact yet".into(),
+    });
+    assert!(!harness.app.is_busy());
+    assert!(
+        harness
+            .committed_text()
+            .contains("Not accepted: there is nothing to compact yet")
+    );
+}
+
+#[test]
+fn compact_is_refused_during_a_turn_and_session_commands_during_a_compaction() {
+    let mut harness = Harness::session();
+    harness.start_turn("x");
+    assert!(harness.submit("/compact").is_empty());
+    assert!(
+        harness
+            .committed_text()
+            .contains("A turn is running; press esc to interrupt it first.")
+    );
+
+    let mut harness = compacting();
+    assert!(harness.submit("/new").is_empty());
+    assert!(harness.submit("/compact").is_empty());
+    assert!(
+        harness
+            .committed_text()
+            .contains("The conversation is being compacted; press esc to cancel it first.")
+    );
+
+    let mut harness = Harness::new(Err(HostError::new("no session")));
+    assert!(harness.submit("/compact").is_empty());
+    assert!(!harness.app.is_busy());
+}
+
+#[test]
+fn a_compaction_inside_a_turn_says_why_and_the_turn_goes_on() {
+    let mut harness = Harness::session();
+    harness.start_turn("go");
+    harness.event(Event::TextDelta {
+        text: "Reading.\n\n".into(),
+    });
+    harness.event(compaction_started(CompactionTrigger::Automatic));
+    let live = harness.live_text();
+    assert!(live.contains("Compacting the conversation…"), "{live}");
+    assert!(live.contains("esc to interrupt"), "{live}");
+    assert!(
+        harness
+            .committed_text()
+            .contains("The conversation is getting long; compacting it to make room.")
+    );
+    harness.event(compaction_finished(CompactionTrigger::Automatic));
+    assert!(harness.app.is_busy(), "the turn is still running");
+    assert!(harness.live_text().contains("Thinking…"));
+    assert!(
+        harness
+            .committed_text()
+            .contains("Compacted: 124 → 9 messages")
+    );
+    harness.finish_turn();
+    assert!(!harness.app.is_busy());
+
+    harness.start_turn("again");
+    harness.event(compaction_started(CompactionTrigger::Recovery));
+    // Long notes wrap at the frame's width.
+    assert!(
+        harness
+            .committed_text()
+            .contains("The conversation no longer fits in the model's context window;")
+    );
+}
+
+#[test]
+fn a_conversation_too_long_for_the_model_points_to_compact_and_new() {
+    let mut harness = Harness::session();
+    harness.start_turn("x");
+    harness.event(Event::TurnFailed {
+        turn: 1,
+        error: ErrorInfo {
+            kind: ErrorKind::ContextOverflow,
+            message: "prompt is too long".into(),
+            retry_after_ms: None,
+        },
+        usage: Usage::default(),
+        steps: 1,
+    });
+    let text = harness.committed_text();
+    assert!(
+        text.contains(
+            "Error: prompt is too long\n  The conversation is too long for the model. Summarize it \
+             with /compact,"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("start over with /new."), "{text}");
+}
+
+#[test]
+fn compaction_is_shown_in_turkish_too() {
+    let mut harness = Harness::with(StartupView {
+        language: Language::Tr,
+        ..startup(Ok(view(1)))
+    });
+    harness.submit("/compact");
+    harness.event(compaction_started(CompactionTrigger::Manual));
+    let live = harness.live_text();
+    assert!(live.contains("Konuşma sıkıştırılıyor…"), "{live}");
+    assert!(live.contains("iptal için esc"), "{live}");
+    harness.event(compaction_finished(CompactionTrigger::Manual));
+    assert!(
+        harness
+            .committed_text()
+            .contains("Sıkıştırıldı: 124 → 9 mesaj")
+    );
+    harness.start_turn("devam");
+    harness.event(compaction_started(CompactionTrigger::Automatic));
+    harness.event(Event::CompactionFailed {
+        trigger: CompactionTrigger::Automatic,
+        error: ErrorInfo {
+            kind: ErrorKind::Network,
+            message: "reset".into(),
+            retry_after_ms: None,
+        },
+        usage: Usage::default(),
+    });
+    harness.event(Event::TurnFailed {
+        turn: 2,
+        error: ErrorInfo {
+            kind: ErrorKind::ContextOverflow,
+            message: "too long".into(),
+            retry_after_ms: None,
+        },
+        usage: Usage::default(),
+        steps: 1,
+    });
+    let text = harness.committed_text();
+    assert!(
+        text.contains("Konuşma uzuyor; yer açmak için sıkıştırılıyor."),
+        "{text}"
+    );
+    assert!(
+        text.contains("Sıkıştırma başarısız, konuşma değişmedi: reset"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Konuşma model için fazla uzun. /compact ile özetleyin ya da /new"),
+        "{text}"
+    );
+}
+
+#[test]
+fn compact_is_in_the_slash_menu_and_in_help() {
+    let mut harness = Harness::session();
+    harness.type_text("/comp");
+    let live = harness.live_text();
+    assert!(live.contains("❯ /compact"), "{live}");
+    assert!(live.contains("Summarize the older part"), "{live}");
+    harness.key(Key::ctrl('c'));
+    harness.submit("/help");
+    let text = harness.committed_text();
+    assert!(text.contains("/compact"), "{text}");
+    assert!(text.contains("Summarize the older part"), "{text}");
 }

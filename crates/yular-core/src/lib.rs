@@ -3,7 +3,9 @@
 //! One task owns each session's history, turn state and permission engine.
 //! Store operations run on blocking workers. Only durable history is used for
 //! later requests; an empty new session is the sole exception to the
-//! history validator's nonempty requirement.
+//! history validator's nonempty requirement. Compaction (see
+//! [`CompactionPolicy`]) is the one change that replaces history rather than
+//! extending it, and it too goes through the store before memory.
 //!
 //! Every known tool's Access goes through the permission engine, including
 //! read-only tools. Tool::is_read_only is descriptive metadata, not an
@@ -18,6 +20,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use yular_protocol::{HistoryError, SessionId};
 use yular_providers::Provider;
@@ -25,6 +28,7 @@ use yular_store::{SessionStore, StoreError};
 use yular_tools::Tool;
 
 mod actor;
+mod compaction;
 mod control;
 mod instructions;
 mod paths;
@@ -64,8 +68,163 @@ pub struct SessionSetup {
     pub max_steps: u32,
     /// Allow calls without asking, except protected paths and deny rules.
     pub allow_all: bool,
+    /// How model calls that fail for a temporary reason are retried.
+    pub retry: RetryPolicy,
+    /// When and how much of a long history is replaced by a summary.
+    pub compaction: CompactionPolicy,
     /// Create or resume a session.
     pub open: OpenMode,
+}
+
+/// When a long history is compacted, and how much of it is kept.
+///
+/// Every model call sends the whole history, and nothing else ever makes it
+/// shorter, so without compaction a session grows until the provider refuses
+/// it as too long for the model's context window. From then on every call
+/// is refused the same way: the session is stuck. Compaction replaces the
+/// older part of the history with a summary that the same model writes, and
+/// keeps the most recent messages word for word. The replaced messages are
+/// archived in the session store, not deleted.
+///
+/// It happens in three ways. `Command::Compact` asks for it at any idle
+/// moment. Automatically, when the last model call's input passed
+/// [`CompactionPolicy::threshold_tokens`], before the next model call of a
+/// turn (before its first call too). And as a recovery, when the provider
+/// reports that a request does not fit: the history is compacted once and
+/// the same model call is made again. Turning [`CompactionPolicy::automatic`]
+/// off stops the last two; `Command::Compact` always works.
+///
+/// Sizes are tokens. yular has no tokenizer, so the sizes it measures
+/// itself (the kept tail, the summary request) are estimates of about four
+/// bytes of JSON per token; only the threshold is compared with the
+/// provider's own count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompactionPolicy {
+    /// Compact on its own: before a model call when the threshold was
+    /// passed, and to recover from a request that does not fit.
+    pub automatic: bool,
+    /// The input size, as the provider counted it for the last model call
+    /// (cached tokens included), above which the history is compacted
+    /// before the next call.
+    pub threshold_tokens: u64,
+    /// About how much of the most recent history is kept word for word.
+    /// The kept part always starts at a message boundary that splits no
+    /// tool call from its result, so it may be somewhat smaller; a single
+    /// message larger than this is summarised with the rest.
+    pub keep_recent_tokens: u64,
+    /// About how large the request that asks for the summary may be. The
+    /// summary call must itself fit in the context window, so a longer
+    /// history is shortened for it: long tool outputs first, then the
+    /// oldest messages. If the provider still finds it too long, the limit
+    /// is halved and the call made again.
+    pub summary_input_tokens: u64,
+}
+
+impl CompactionPolicy {
+    /// The default [`CompactionPolicy::threshold_tokens`].
+    ///
+    /// yular does not know each model's context window, so the threshold is
+    /// one number for all of them, chosen for the common size of 200,000
+    /// tokens: 150,000 tokens of input, plus up to 32,000 for the answer
+    /// that yular allows, still leaves room for the tool results the next
+    /// call adds. Models with larger windows are compacted earlier than they
+    /// would need to be, never too late; for smaller windows, the recovery
+    /// on overflow steps in.
+    pub const DEFAULT_THRESHOLD_TOKENS: u64 = 150_000;
+    /// The default [`CompactionPolicy::keep_recent_tokens`]: enough for the
+    /// last few steps of work with their tool output, small enough that a
+    /// compacted history starts far below the threshold.
+    pub const DEFAULT_KEEP_RECENT_TOKENS: u64 = 20_000;
+    /// The default [`CompactionPolicy::summary_input_tokens`]: half of the
+    /// common 200,000-token window, which leaves room for the estimate
+    /// being off and for the summary itself.
+    pub const DEFAULT_SUMMARY_INPUT_TOKENS: u64 = 100_000;
+
+    /// A policy that never compacts on its own; `Command::Compact` still
+    /// works.
+    pub const fn manual_only() -> Self {
+        Self {
+            automatic: false,
+            ..Self::DEFAULT
+        }
+    }
+
+    const DEFAULT: Self = Self {
+        automatic: true,
+        threshold_tokens: Self::DEFAULT_THRESHOLD_TOKENS,
+        keep_recent_tokens: Self::DEFAULT_KEEP_RECENT_TOKENS,
+        summary_input_tokens: Self::DEFAULT_SUMMARY_INPUT_TOKENS,
+    };
+}
+
+impl Default for CompactionPolicy {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// How a model call that failed for a temporary reason is made again.
+///
+/// Rate limits, overload, network failures and the provider's temporary 5xx
+/// statuses ([`yular_providers::ProviderError::is_retryable`]) usually pass
+/// within seconds, so ending the turn at once would make the user repeat
+/// work by hand. Every wait is announced with `Event::Retrying` and can be
+/// interrupted. Only a call that failed before any of its text or reasoning
+/// reached the front ends is made again: front ends cannot take back text
+/// they have shown, so a stream that breaks halfway still ends the turn.
+/// Retries are part of one model call and do not count against
+/// [`SessionSetup::max_steps`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetryPolicy {
+    /// The most attempts of one model call, the first included. `1` turns
+    /// retrying off.
+    pub max_attempts: u32,
+    /// The wait before the first retry. It doubles for every further one, up
+    /// to [`RetryPolicy::max_delay`], plus up to a tenth on top so that many
+    /// clients failing together do not all come back at the same moment.
+    pub base_delay: Duration,
+    /// The longest wait that doubling may reach.
+    pub max_delay: Duration,
+    /// The longest wait a provider may ask for (`retry-after`). A longer one
+    /// is not waited for: the turn fails at once with the provider's delay
+    /// in the error, rather than leaving the user waiting silently.
+    pub max_retry_after: Duration,
+}
+
+impl RetryPolicy {
+    /// The default [`RetryPolicy::max_attempts`]: the first attempt and four
+    /// retries, about 15 seconds of waiting in total, which outlasts the
+    /// short overload spikes providers report without stalling a turn for
+    /// minutes.
+    pub const DEFAULT_MAX_ATTEMPTS: u32 = 5;
+    /// The default [`RetryPolicy::base_delay`]; the waits are then about 1,
+    /// 2, 4 and 8 seconds.
+    pub const DEFAULT_BASE_DELAY: Duration = Duration::from_secs(1);
+    /// The default [`RetryPolicy::max_delay`].
+    pub const DEFAULT_MAX_DELAY: Duration = Duration::from_secs(30);
+    /// The default [`RetryPolicy::max_retry_after`].
+    pub const DEFAULT_MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
+
+    /// A policy that never retries: every failure ends the turn at once.
+    pub const fn disabled() -> Self {
+        Self {
+            max_attempts: 1,
+            ..Self::DEFAULT
+        }
+    }
+
+    const DEFAULT: Self = Self {
+        max_attempts: Self::DEFAULT_MAX_ATTEMPTS,
+        base_delay: Self::DEFAULT_BASE_DELAY,
+        max_delay: Self::DEFAULT_MAX_DELAY,
+        max_retry_after: Self::DEFAULT_MAX_RETRY_AFTER,
+    };
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
 }
 
 /// Which history to open.

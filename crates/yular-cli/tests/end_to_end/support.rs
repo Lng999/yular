@@ -249,6 +249,9 @@ pub async fn run_yular(invocation: Invocation<'_>) -> Run {
     command
         .env("YULAR_TEST_CONFIG_DIR", invocation.project.config_dir())
         .env("YULAR_TEST_DATA_DIR", invocation.project.data_dir())
+        // Temporary errors are retried without waiting, so a test of one
+        // does not take seconds.
+        .env("YULAR_TEST_RETRY_DELAY_MS", "0")
         .args(invocation.args)
         .current_dir(invocation.project.path())
         // Real keys or servers from the developer's environment must never

@@ -14,6 +14,7 @@ mod claude_subscription;
 // only a debug build reads.
 #[cfg(debug_assertions)]
 mod chatgpt;
+mod mcp;
 mod openai;
 #[cfg(debug_assertions)]
 #[path = "../../../yular-providers/tests/support/sign_in.rs"]

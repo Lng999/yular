@@ -23,7 +23,8 @@ use crate::i18n::Language;
 #[async_trait]
 pub trait Host: Send + Sync + 'static {
     /// Opens a session. For `OpenTarget::Current` the caller has already shut
-    /// the old handle down and awaited `closed()`.
+    /// the old handle down and awaited `closed()`; if it did not close in
+    /// time, the caller does not ask.
     async fn open(&self, request: OpenRequest) -> Result<Opened, HostError>;
 
     /// The saved sessions, newest first: those of the working directory, or
@@ -52,6 +53,61 @@ pub trait Host: Send + Sync + 'static {
 
     /// Saves the interface language for the next start.
     async fn save_language(&self, language: Language) -> Result<(), HostError>;
+
+    /// The MCP servers of this run and their tools, for `/mcp`. They are
+    /// started once, before the interface opens, so this only reports.
+    async fn mcp_status(&self) -> McpStatus;
+}
+
+/// The MCP servers of this run, as `/mcp` shows them.
+///
+/// Plain data rather than finished sentences, so the interface can word it
+/// in its own language. Only what comes from elsewhere (the file's path,
+/// the problems found in it, why a server failed) arrives already worded.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct McpStatus {
+    /// The configuration file the servers are read from, ready to show.
+    pub config_path: String,
+    /// Whether that file exists. Without it no server is configured, and
+    /// `/mcp` says how to add one.
+    pub config_found: bool,
+    /// What was wrong with the file (it could not be read, a key is unknown,
+    /// a server entry was skipped), worded for the user.
+    pub problems: Vec<String>,
+    /// Every configured server, in the configuration's order.
+    pub servers: Vec<McpServerStatus>,
+}
+
+/// One configured MCP server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpServerStatus {
+    /// Its name in the configuration; its tools' names start with it.
+    pub name: String,
+    /// Whether it runs.
+    pub state: McpServerState,
+    /// The names the model sees for its tools (`docs__search`), in the
+    /// server's order. Empty unless it connected.
+    pub tools: Vec<String>,
+}
+
+/// Whether an MCP server runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpServerState {
+    /// It started and its tools are offered to the model.
+    Connected {
+        /// The server's own name for itself.
+        server: String,
+        /// Its version.
+        version: String,
+    },
+    /// It did not start.
+    Failed {
+        /// Why, worded for the user; may span several lines (the end of the
+        /// server's stderr).
+        reason: String,
+    },
+    /// Its configuration says `enabled = false`.
+    Disabled,
 }
 
 /// A request to open a session.
@@ -95,6 +151,10 @@ pub struct Opened {
     /// one: a plan sign-in says which plan pays for the requests, which the
     /// provider's guidelines ask to be shown wherever the plan is used.
     pub notice: Option<String>,
+    /// Whether the session is saved, so it can be resumed after yular exits.
+    /// `false` for one kept only in memory (`--ephemeral`): telling the user
+    /// how to resume it would send them looking for something that is gone.
+    pub resumable: bool,
 }
 
 impl Opened {
@@ -113,6 +173,7 @@ impl Opened {
             warnings: info.warnings.clone(),
             history: self.history,
             notice: self.notice,
+            resumable: self.resumable,
         };
         (self.session, view)
     }
@@ -142,6 +203,8 @@ pub struct SessionView {
     pub history: Vec<Message>,
     /// A line to show each time it opens, such as which plan is in use.
     pub notice: Option<String>,
+    /// Whether it is saved and can be resumed after yular exits.
+    pub resumable: bool,
 }
 
 /// One saved session, as the session picker lists it.
@@ -204,13 +267,39 @@ impl fmt::Display for AuthProvider {
 pub struct HostError {
     /// What to show.
     pub message: String,
+    /// What kind of failure it is. The message is shown the same either way;
+    /// the kind decides what the interface suggests next.
+    pub kind: HostErrorKind,
+}
+
+/// What kind of failure a [`HostError`] is.
+///
+/// Told by the host, which knows, rather than guessed from the message, which
+/// is worded for people and may change.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum HostErrorKind {
+    /// Anything signing in would not fix, such as no session matching an id.
+    #[default]
+    Other,
+    /// There are no credentials, or none for the provider asked for: signing
+    /// in (`/login`) is the way forward.
+    SignInNeeded,
 }
 
 impl HostError {
-    /// An error with this message.
+    /// An error with this message, of the [`HostErrorKind::Other`] kind.
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            kind: HostErrorKind::Other,
+        }
+    }
+
+    /// An error with this message that signing in would fix.
+    pub fn sign_in_needed(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            kind: HostErrorKind::SignInNeeded,
         }
     }
 }
@@ -236,7 +325,8 @@ pub struct Startup {
     /// The session opened at startup. An error (typically: no credentials)
     /// still starts the interface, without a session, so the user can sign in.
     pub initial: Result<Opened, HostError>,
-    /// Lines to show once at startup, such as a settings warning.
+    /// Lines to show once at startup, such as a settings warning or an MCP
+    /// server that did not start.
     pub notices: Vec<String>,
 }
 
@@ -295,6 +385,14 @@ mod tests {
     #[test]
     fn a_host_error_shows_its_message() {
         assert_eq!(HostError::new("no key").to_string(), "no key");
+    }
+
+    #[test]
+    fn a_host_error_is_of_another_kind_unless_made_as_needing_a_sign_in() {
+        assert_eq!(HostError::new("x").kind, HostErrorKind::Other);
+        let error = HostError::sign_in_needed("no key");
+        assert_eq!(error.kind, HostErrorKind::SignInNeeded);
+        assert_eq!(error.to_string(), "no key");
     }
 
     #[test]

@@ -3030,6 +3030,7 @@ dependencies = [
  "webbrowser",
  "wiremock",
  "yular-core",
+ "yular-mcp",
  "yular-protocol",
  "yular-providers",
  "yular-store",

@@ -4,6 +4,7 @@ mod approval;
 mod args;
 mod auth;
 mod host;
+mod mcp;
 mod output;
 mod sessions;
 mod settings;
@@ -25,6 +26,7 @@ use yular_protocol::{ApprovalDecision, Command as SessionCommand, Event, EventEn
 use crate::approval::{LineSource, StdinLines, TerminalApprover};
 use crate::args::{Args, Command, SignInProvider};
 use crate::host::{CliHost, HostSetup};
+use crate::mcp::McpServers;
 use crate::output::{Format, Printer};
 use crate::setup::{CredentialKind, Environment, resolve_cwd};
 // Sessions are opened by `host` now; the tests below still start their own.
@@ -96,9 +98,20 @@ async fn run(args: Args, printer: Arc<Printer>) -> ExitCode {
         Ok(cwd) => cwd,
         Err(error) => return fail(&printer, &text::setup_error(&error)),
     };
+    // Before the store opens: listing the servers needs no session database.
+    if let Some(Command::Mcp) = args.command {
+        return mcp::report(&dirs.config_dir, &cwd, &printer).await;
+    }
     let store = match sessions::open_store(&env, &dirs, args.ephemeral).await {
         Ok(store) => store,
         Err(error) => return fail(&printer, &text::start_error(error)),
+    };
+    // Started once, before any session opens, and stopped on every way out
+    // below. Listing the saved sessions needs no server.
+    let mcp = if matches!(args.command, Some(Command::Sessions { .. })) {
+        McpServers::not_started(&dirs.config_dir)
+    } else {
+        McpServers::start(&dirs.config_dir, &cwd, &printer).await
     };
     let host = CliHost::new(HostSetup {
         env,
@@ -109,6 +122,7 @@ async fn run(args: Args, printer: Arc<Printer>) -> ExitCode {
         allow_all: args.yes,
         provider: args.provider,
         model: args.model.clone(),
+        mcp,
     });
     if let Some(Command::Sessions { all }) = args.command {
         return match host.sessions(all).await {
@@ -132,13 +146,20 @@ async fn run(args: Args, printer: Arc<Printer>) -> ExitCode {
     if tui::wanted(&args, yular_tui::term::is_interactive()) {
         return tui::run(host, &args, &printer).await;
     }
+    let mcp_warnings = host.mcp().warnings();
+    for warning in &mcp_warnings {
+        printer.progress(&text::warning(warning));
+    }
     let opened = match host.open_line_mode(&args).await {
         Ok(opened) => opened,
-        Err(error) => return fail(&printer, &error),
+        Err(error) => {
+            host.shutdown_mcp().await;
+            return fail(&printer, &error);
+        }
     };
     let session = opened.session;
     let mut events = session.subscribe();
-    printer.session(session.info());
+    printer.session(session.info(), &mcp_warnings);
     if let Some(notice) = &opened.notice {
         printer.progress(notice);
     }
@@ -190,6 +211,7 @@ async fn run(args: Args, printer: Arc<Printer>) -> ExitCode {
     }
     let _ = session.send(SessionCommand::Shutdown);
     session.closed().await;
+    host.shutdown_mcp().await;
     exit_code(succeeded)
 }
 
@@ -449,6 +471,8 @@ mod turn_tests {
             max_output_tokens: 100,
             max_steps: 5,
             allow_all: true,
+            retry: yular_core::RetryPolicy::disabled(),
+            compaction: yular_core::CompactionPolicy::default(),
             open: OpenMode::New,
         })
         .await

@@ -36,6 +36,9 @@ tools, memory and limits, and keeps it pointed at the task.
 - **Project instructions:** user and project `AGENTS.md` files, with
   `CLAUDE.md` as the project fallback, are included in the system prompt.
 - **Interruption:** Ctrl-C stops a turn and leaves a valid saved history.
+- **MCP servers:** the tools of the MCP servers listed in your own `mcp.toml`
+  are offered next to the built-in ones, and every call asks first
+  ([details and limits below](#mcp-servers)).
 - **Interactive terminal interface:** typing plain `yular` in a terminal opens
   an inline interface with an input box, a status bar, slash commands, approval
   dialogs and a session picker, in English or Turkish
@@ -43,8 +46,12 @@ tools, memory and limits, and keeps it pointed at the task.
 - **One-shot, line and script modes:** give a prompt as an argument to run one
   task and exit; pipe input to read one prompt per line; or add `--json` for
   machine-readable output.
+- **Long sessions:** when the conversation grows too long for the model, its
+  older part is replaced by a summary the model writes, automatically or with
+  `/compact`, and the replaced messages stay in the database
+  ([details and limits below](#long-sessions-and-compaction)).
 
-The desktop app, sandbox and context compaction remain for later stages in the
+The desktop app and sandbox remain for later stages in the
 [roadmap](docs/ROADMAP.md).
 
 ## Building and running
@@ -125,9 +132,11 @@ other operation is in progress.
 | `/login [anthropic\|openai]` | | Sign in to a provider; without a name, a picker asks |
 | `/logout [anthropic\|openai] [--forget]` | | Sign out of a provider |
 | `/status` | | Show the session and sign-in status |
+| `/mcp` | | Show the MCP servers: each with its tools, or why it did not start |
 | `/model [id]` | | Show or change the model |
 | `/provider <anthropic\|openai> [model]` | | Switch the session to another provider |
 | `/resume [id]` | `/sessions` | Resume a saved session; without an id, a picker (press `a` to switch between this directory and all directories) |
+| `/compact` | | Summarize the older part of the conversation to free up context ([details](#long-sessions-and-compaction)) |
 | `/new` | `/clear` | Start a new session |
 | `/language [en\|tr]` | `/lang` | Change the interface language |
 | `/exit` | `/quit` | Exit yular |
@@ -146,7 +155,7 @@ uses the browser route only; for the paste-code route run
 | Shift+Enter, Alt+Enter, Ctrl+J, or `\` then Enter | New line |
 | ↑ / ↓ | Move between lines of a multi-line input; on the top or bottom line, browse earlier messages. With the slash menu open, choose a command |
 | Tab | Complete the selected slash command |
-| Esc | Interrupt the running turn; close the slash menu; cancel a sign-in or sign-out in progress; go back from a picker or the reason box |
+| Esc | Interrupt the running turn or cancel a `/compact`; close the slash menu; cancel a sign-in or sign-out in progress; go back from a picker or the reason box |
 | Ctrl+C | Clear the input if it has text; otherwise interrupt the running turn or cancel a sign-in. On an empty idle prompt, press it twice within two seconds to exit |
 | Ctrl+D | Exit when the input is empty; otherwise delete the character under the cursor |
 | Ctrl+L | Clear and redraw the screen |
@@ -215,6 +224,7 @@ prompt was answered, and not 0 when it failed or yular could not start.
 | `yular logout anthropic` | Remove yular's stored Claude tokens; server revocation is not available |
 | `yular auth` | Show which credentials are set up, without showing any secret |
 | `yular sessions [--all]` | List saved sessions in this directory, or all directories |
+| `yular mcp` | Start the MCP servers in `mcp.toml`, list each with its tools or why it did not start, and stop them; exits with 1 if one did not start |
 
 ### Saved sessions
 
@@ -285,6 +295,110 @@ hard links and Unicode-normalisation differences are also outside the engine's
 guarantees. Read the [permission crate documentation](crates/yular-permissions/src/lib.rs)
 for the decision order, matching details and limits.
 
+### MCP servers
+
+yular can offer the model the tools of [MCP](https://modelcontextprotocol.io)
+(Model Context Protocol) servers next to its own. The servers are listed in
+`mcp.toml` in yular's configuration directory, the same directory as
+`credentials.json` and `permissions.toml` (`%APPDATA%\yular` on Windows,
+`~/.config/yular` on Linux, `~/Library/Application Support/yular` on macOS).
+Without that file nothing changes. For example:
+
+```toml
+[servers.everything]
+command = "npx"                     # the program; looked up on PATH (.cmd too on Windows)
+args = ["-y", "@modelcontextprotocol/server-everything"]
+env = { API_TOKEN = "..." }         # optional: added to the server's environment
+cwd = "tools"                       # optional: relative to the working directory
+enabled = true                      # optional: false keeps it configured but off
+startup_timeout_secs = 120          # optional, default 30
+tool_timeout_secs = 120             # optional, default 120
+```
+
+Only `command` is required. Server names may contain ASCII letters, digits,
+`_` and `-`. A file that is not valid TOML is one warning and no server starts;
+an unknown key is a warning; an entry with a mistake (no `command`, a value of
+the wrong type) is skipped with a warning. None of this stops yular.
+
+**When they run.** The enabled servers start together when yular starts,
+before the first session opens; yular prints `Starting MCP servers: ...` on
+standard error while it waits (not with `--json`). They run as long as yular
+does: `/model`, `/provider`, `/resume` and `/new` keep the same servers, and the
+servers are not reread or restarted while yular runs. On exit they are stopped
+with every process they started, within a few seconds. `yular login`,
+`logout`, `auth` and `sessions` start no server. A server that cannot be started
+or does not finish its handshake in time costs only a warning: a progress line
+in line mode, an entry in the `warnings` of the `--json` session header, and a
+notice in the interactive interface. The session runs without its tools.
+
+A server started through `npx` may first have to be downloaded, which can take
+more than a minute on the first run. Give such a server a longer
+`startup_timeout_secs` (say 120); the default 30 seconds covers the handshake
+and the tool list together.
+
+**Tool names.** The tool `echo` of the server `everything` is offered to the
+model as `everything__echo` (server name, two underscores, tool name).
+Characters other than ASCII letters, digits, `_` and `-` become `_`; a name
+longer than 59 characters, or one that would clash with another, is shortened
+and given a fixed 8-digit suffix, the same in every run. `/mcp` and `yular mcp`
+show the exact names.
+
+**Approval.** yular cannot tell what an MCP tool will do, so every call asks,
+showing the server, the tool and its arguments (`everything: echo
+{"message":"hi"}`). There is no "remember" choice for these calls. To allow a
+tool for good, add an allow rule naming it to the `permissions.toml` of yular's
+configuration directory:
+
+```toml
+[[rule]]
+effect = "allow"
+tool = "everything__echo"
+```
+
+A rule without `command`, `command_prefix` or `path` matches every call of its
+tool. `-y` allows MCP calls too. As with every tool, allow rules in a
+project's `.yular/permissions.toml` are ignored, while its deny and ask rules
+apply (`effect = "deny"` with `tool = "everything__echo"` refuses that tool in
+that project).
+
+**Only your own configuration.** MCP servers are read only from the
+`mcp.toml` in your configuration directory, never from the project. A
+repository that could name a server would make yular run a program of its
+choosing on the machine of everyone who opens it, before any question is
+asked. Starting a server runs its command with your permissions; configure
+only programs you trust. A server inherits yular's environment except
+`ANTHROPIC_API_KEY` and `OPENAI_API_KEY`, which are removed as for `shell`
+commands; give it what it needs with `env`.
+
+**Untrusted output.** A server's tool descriptions, annotations and results
+come from a program yular does not control, and reach the model as they are.
+Treat them like any other content the model reads: they can try to steer the
+model. Hints such as `readOnlyHint` never change a permission decision. Only
+text is passed on; images, audio and binary resources are replaced by a short
+note, and results longer than 30,000 characters are shortened in the middle.
+
+**Protocol revisions.** yular speaks the MCP revisions that begin with the
+`initialize` handshake: `2025-11-25`, `2025-06-18`, `2025-03-26` and
+`2024-11-05`, over stdio only. The `2026-07-28` revision, which drops the
+handshake, is not supported: such a server fails to start with its error in the
+warning. yular uses only the servers' tools (no resources, prompts, sampling or
+roots), reads the tool list once at startup and ignores later changes to it.
+
+**Checking.** `yular mcp` starts the configured servers, prints each with the
+server's own name and version and its tools (or why it did not start), stops
+them and exits with 1 if any server did not start. Without `mcp.toml` it says
+where the file is expected. In the interactive interface, `/mcp` shows the same
+for the running servers.
+
+**What is verified.** Tests cover the configuration file, a server that cannot
+start and a configuration that cannot be used (end to end, with the real
+binary), and an in-memory server whose tool is offered to the model, asked
+about, called and answered, also after the session is reopened with another
+model. By hand, on Windows, `yular mcp` started
+`@modelcontextprotocol/server-everything` through `npx`, listed its 16 tools and
+stopped it. No MCP tool has been called by a live model yet, and Linux and
+macOS were not tried by hand.
+
 ### Project instructions
 
 A new prompt contains the default instructions, then `AGENTS.md` in yular's
@@ -309,6 +423,106 @@ Ctrl-C at an idle prompt exits. (This describes line mode; in the
 turn, and Ctrl+C at an empty idle prompt must be pressed twice.) A forced exit cannot guarantee that a running tool has finished cleanup. The CLI prints
 usage after successful, failed and interrupted turns.
 
+### Temporary errors
+
+When a model call fails for a reason that usually passes on its own (a rate
+limit with HTTP 429; an overloaded or temporarily unavailable provider with
+HTTP 500, 502, 503, 504 or 529; a broken connection or a network timeout),
+yular waits and makes the same call again, up to 5 attempts in all. The waits double from
+about one second (1, 2, 4 and 8 seconds, plus up to a tenth more so that
+clients do not all come back at once; never more than 30 seconds). When the
+provider says how long to wait (`retry-after`), that wait is used instead; if
+it asks for more than 60 seconds, yular does not wait and the turn fails with
+the requested delay in its message. Every wait is announced: line mode prints
+`retrying in 2s (attempt 3 of 5): <error>` on standard error, the interactive
+interface counts down in its status line and leaves a dim note in the
+transcript, and `--json` emits a `retrying` event. Ctrl-C (or Esc in the
+interactive interface) during a wait interrupts the turn as usual. Retries are
+part of one model call and do not count against `--max-steps`.
+
+Only a call that failed before any of its text or reasoning was shown is
+retried. If a connection breaks in the middle of an answer, the turn fails as
+before and the partial answer is discarded, because text already on the
+screen cannot be taken back. Rejected credentials (401, 403), an invalid
+request (400, 404, 413, 422) and a response yular cannot read are never
+retried. A conversation too long for the model's context window is not retried
+either; [compaction](#long-sessions-and-compaction) handles it instead. When
+every attempt fails, the turn fails with the last error and says how many
+attempts were made.
+
+### Long sessions and compaction
+
+Every model call sends the whole conversation, so a long session eventually
+fills the model's context window, and the provider refuses it as too long;
+every later call would be refused the same way. yular keeps such a session
+going by *compacting* it: the older part of the conversation is replaced by a
+summary that the same model writes, and the most recent messages are kept
+word for word.
+
+**When it happens.**
+
+- **By hand:** `/compact` in the interactive interface, whenever no turn is
+  running. It is not a turn: a status line says `Compacting the
+  conversation…`, Esc cancels it and leaves the conversation as it was, and
+  messages typed meanwhile are queued and sent after it.
+- **Automatically:** when the input of the last model call, as the provider
+  counted it (cached tokens included), was more than 150,000 tokens, before
+  the next model call: at the start of a turn or between two of its steps.
+- **To recover:** when the provider reports that a request does not fit in the
+  context window, yular compacts once and makes the same call again. If it
+  still does not fit, or compacting fails, the turn fails with an error that
+  says to run `/compact` or start over with `/new`. The session is not stuck:
+  `/compact` then summarizes further, the recent messages too if they are
+  what does not fit.
+
+Line mode prints a progress line when compacting starts and when it ends
+(`compacted: 124 → 9 messages (tokens: …)`), the interface shows a status line
+and a dim note, and `--json` emits the events described in
+[JSON output for scripts](#json-output-for-scripts). Line mode has no
+`/compact`; for that, open the session in the interface with
+`yular --continue`.
+
+**What is kept and what is summarized.** The kept part is about the last
+20,000 tokens of the conversation, cut where no tool call is separated from its
+result; it is sent exactly as before, reasoning and provider data included.
+The summary is asked to keep the user's goal and explicit instructions and
+preferences, the decisions made and why, the files read and changed and what
+changed, the commands run and their important results, the errors met, and the
+unfinished work and the next step. It comes first, in a message that tells the
+model it is a summary of the earlier conversation. The summary call sends the
+older part as plain text, without tools. If that is more than about 100,000
+tokens, long tool outputs are shortened first, then the oldest messages are
+left out; if the provider still finds the request too long, it is halved and
+sent again. The summary's tokens count towards the session's total (as
+`/status` shows), but not towards any turn.
+
+**Nothing is deleted.** The replaced messages move to an archive in the same
+session database (the `archived_messages` table), in the same write that saves
+the compacted conversation. A resumed session opens with the compacted
+conversation. There is no command to read the archive yet.
+
+**Limits.**
+
+- A summary is lossy: what it leaves out is gone from the model's view, though
+  not from the database.
+- Sizes are estimates: yular has no tokenizer and counts about four bytes per
+  token for the kept part and the summary request. Only the 150,000 threshold
+  is compared with the provider's own count.
+- The threshold is fixed, because yular does not know each model's context
+  window. 150,000 suits the common 200,000-token windows, with room for the
+  32,000-token answer yular allows; models with larger windows are compacted
+  earlier than they need to be, and for smaller windows the recovery steps in
+  when the provider refuses a request. There is no option yet to change the
+  threshold or turn automatic compaction off.
+- If an automatic compaction does not bring the input below the threshold (for
+  example because the system prompt and tool descriptions alone are that
+  large), it is not repeated in the same turn.
+- Tested against mock providers only. The "too long" errors yular recognizes
+  are Anthropic's `prompt is too long` (and the older `exceed context limit`)
+  and stop reason `model_context_window_exceeded`, and OpenAI's
+  `context_length_exceeded` error code; none was triggered against the live
+  services.
+
 ### JSON output for scripts
 
 With `--json`, standard output carries one JSON object per line instead of
@@ -318,22 +532,53 @@ every line of standard input is one prompt. It cannot be combined with the
 commands.
 
 The first line describes the session: `type` is `"session"`, then
-`protocol_version`, `session_id`, `provider`, `model`, `cwd`, `resumed`,
-`message_count` and `warnings` (setup warnings, otherwise an empty list). It
-is written once per run. Every following line is one event of the session
-protocol, unchanged: `session_id`, `seq` (from 1, increasing by exactly 1) and
-`event`, whose `type` is one of `turn_started`, `text_delta`,
+`protocol_version` (now `3`), `session_id`, `provider`, `model`, `cwd`,
+`resumed`, `message_count` and `warnings` (setup warnings, including MCP
+servers that did not start; otherwise an empty list). It is written once per run. Every following line is one event of the
+session protocol, unchanged: `session_id`, `seq` (from 1, increasing by
+exactly 1) and `event`, whose `type` is one of `turn_started`, `text_delta`,
 `reasoning_delta`, `tool_call_requested`, `approval_requested`,
-`approval_resolved`, `tool_call_started`, `tool_call_finished`,
+`approval_resolved`, `tool_call_started`, `tool_call_finished`, `retrying`,
 `step_finished`, `turn_finished`, `turn_failed`, `turn_interrupted`,
-`command_rejected` and `warning`. No event is left out. A turn ends with
-`turn_finished`, `turn_failed` or `turn_interrupted`.
+`compaction_started`, `compaction_finished`, `compaction_failed`,
+`compaction_interrupted`, `command_rejected` and `warning`. No event is left
+out. A turn ends with `turn_finished`, `turn_failed` or `turn_interrupted`;
+`retrying` and the compaction events never end one.
+
+Version 2 of the protocol added `retrying`, sent before each wait described in
+[Temporary errors](#temporary-errors): `attempt` is the attempt that just
+failed (from 1), `max_attempts` the most the call gets, `delay_ms` the wait
+before the next one and `error` why it failed, in the same shape as the error
+of `turn_failed`:
+
+```
+{"session_id":"01a26ac1-0f81-7153-8d5c-48f377c3e0e2","seq":2,"event":{"type":"retrying","attempt":1,"max_attempts":5,"delay_ms":1042,"error":{"kind":{"type":"overloaded"},"message":"provider overloaded: Overloaded","retry_after_ms":null}}}
+```
+
+Version 3 added the events of [compaction](#long-sessions-and-compaction).
+`compaction_started` (with `trigger` and the current number of `messages`) is
+followed by exactly one of `compaction_finished` (`trigger`,
+`messages_before`, `messages_after`, and the `usage` of the summary call),
+`compaction_failed` (`trigger`, `error`, `usage`; the conversation is
+unchanged) or `compaction_interrupted` (`trigger`). `trigger` is
+`{"type":"manual"}`, `{"type":"automatic"}` or `{"type":"recovery"}`. An
+automatic or recovery compaction happens inside a turn, between its
+`turn_started` and its ending; a manual one is not a turn. A turn that fails
+because the conversation does not fit has the error kind
+`{"type":"context_overflow"}`. The protocol's `compact` command starts a
+manual compaction; line mode never sends it. A turn that recovered, from the
+end-to-end tests:
+
+```
+{"session_id":"01a26ac1-0f81-7153-8d5c-48f377c3e0e2","seq":2,"event":{"type":"compaction_started","trigger":{"type":"recovery"},"messages":3}}
+{"session_id":"01a26ac1-0f81-7153-8d5c-48f377c3e0e2","seq":3,"event":{"type":"compaction_finished","trigger":{"type":"recovery"},"messages_before":3,"messages_after":1,"usage":{"input_tokens":1,"output_tokens":1,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}
+```
 
 A run with two prompts on standard input, from the end-to-end tests (`cwd`
 shortened):
 
 ```
-{"type":"session","protocol_version":1,"session_id":"01a26ac1-0f81-7153-8d5c-48f377c3e0e2","provider":"anthropic","model":"claude-opus-5-5","cwd":"/home/me/project","resumed":false,"message_count":0,"warnings":[]}
+{"type":"session","protocol_version":3,"session_id":"01a26ac1-0f81-7153-8d5c-48f377c3e0e2","provider":"anthropic","model":"claude-opus-5-5","cwd":"/home/me/project","resumed":false,"message_count":0,"warnings":[]}
 {"session_id":"01a26ac1-0f81-7153-8d5c-48f377c3e0e2","seq":1,"event":{"type":"turn_started","turn":1}}
 {"session_id":"01a26ac1-0f81-7153-8d5c-48f377c3e0e2","seq":2,"event":{"type":"text_delta","text":"first answer"}}
 {"session_id":"01a26ac1-0f81-7153-8d5c-48f377c3e0e2","seq":3,"event":{"type":"step_finished","usage":{"input_tokens":1,"output_tokens":1,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}
@@ -516,6 +761,9 @@ the model response. Line-mode output is in English.
 - The `shell` child environment removes `ANTHROPIC_API_KEY` and
   `OPENAI_API_KEY` so commands such as `env` do not hand those variables to
   the model. Other inherited secrets and files are not isolated.
+- MCP servers run as programs with your permissions, started from your own
+  `mcp.toml` only; their tool descriptions and results are untrusted content
+  for the model ([MCP servers](#mcp-servers)).
 - Operating-system keychain storage and sandboxing remain planned.
 
 ## What it is going to be
@@ -542,6 +790,7 @@ See the [roadmap](docs/ROADMAP.md) for the order things will be built in.
 | `yular-providers` | Model provider clients (HTTP + streaming) |
 | `yular-tools` | Built-in tools: read, write, edit, shell (search is planned) |
 | `yular-permissions` | Permission decisions and remembered grants (no sandbox) |
+| `yular-mcp` | The MCP client: runs MCP servers over stdio and offers their tools as yular tools |
 | `yular-store` | SQLite and in-memory session storage |
 | `yular-core` | The agent loop, session state, context management |
 | `yular-tui` | The inline interactive terminal interface (input box, slash commands, approval dialogs, session picker, English and Turkish); the CLI starts it |
